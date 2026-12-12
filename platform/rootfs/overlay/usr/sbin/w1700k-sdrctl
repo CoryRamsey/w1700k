@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Unified W1700K SDR CLI (Tier 1 libiio / Tier 2 soapyremote / Tier 3 wideband).
+# Delegates to the pure-C11 --sdrctl multicall in w1700k-hubd (atomic flock lease,
+# shared /run/w1700k/sdr-state.json, zero jq/python3/BusyBox flock -w dependency).
+set -u
+if [ -n "${W1700K_HUBD:-}" ]; then
+	HUBD=$W1700K_HUBD
+elif command -v w1700k-hubd >/dev/null 2>&1; then
+	HUBD=$(command -v w1700k-hubd)
+else
+	HUBD=/usr/sbin/w1700k-hubd
+fi
+exec "$HUBD" --sdrctl "$@"

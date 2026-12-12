@@ -28,6 +28,9 @@ enum soapy_stream_path {
 	SOAPY_PATH_USERSPACE_UDP = 2,
 	SOAPY_PATH_USERSPACE_TCP = 3,
 	SOAPY_PATH_MOCK = 4,
+	SOAPY_PATH_USERSPACE_DDC_UDP = 5,
+	SOAPY_PATH_USERSPACE_DDC_TCP = 6,
+	SOAPY_PATH_MOCK_DDC = 7,
 };
 
 struct soapy_stream_opts {
@@ -87,9 +90,11 @@ struct soapy_stream {
 	size_t burst_rem;	/* 0 = continuous, >0 = remaining elements in burst */
 	enum soapy_stream_path active_path;
 
-	/* Preallocated batch buffers (zero malloc in hot loop) */
+	/* Preallocated batch buffers & DDC accumulator (zero malloc in hot loop) */
 	uint8_t *batch_slab;
 	size_t batch_stride;
+	int16_t *ddc_accum;
+	size_t ddc_accum_cap;	/* in complex samples */
 
 	/* Stats */
 	_Atomic uint64_t dgrams_tx;

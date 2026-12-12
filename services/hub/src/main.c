@@ -46,6 +46,7 @@
 #include "hub_proxy.h"
 #include "net_info.h"
 #include "patrol.h"
+#include "sdrctl.h"
 
 extern const unsigned char hub_web_index_html[];
 extern const size_t hub_web_index_html_len;
@@ -63,7 +64,7 @@ extern const size_t hub_web_index_html_len;
 #define CPU_SAMPLE_MS 5000
 #define CPU_INIT_MS 1000
 #define MAX_CPUS 16
-#define NUM_SERVICES 17
+#define NUM_SERVICES 18
 
 enum svc_idx {
 	SVC_SNIFFER = 0,
@@ -82,7 +83,8 @@ enum svc_idx {
 	SVC_TAP = 13,
 	SVC_ISM = 14,
 	SVC_SDR = 15,
-	SVC_TX = 16
+	SVC_TX = 16,
+	SVC_SOAPYREMOTE = 17
 };
 
 struct service_cfg {
@@ -122,6 +124,9 @@ struct hub_cfg {
 	const char *ctl_device;
 	const char *reset_bin;
 	int ctl_dry_run;
+	const char *sdr_state_file;
+	const char *sdr_lock_file;
+	const char *soapy_ctl_sock;
 	struct service_cfg svcs[NUM_SERVICES];
 };
 
@@ -169,6 +174,9 @@ struct action_job {
 	int is_gps;
 	int is_efr32;		/* 1 when running w1700k-efr32 on|off [--keep] */
 	int is_patrol;		/* 1 when driven asynchronously by Patrol Mode */
+	int is_sdr_api;		/* 1 when driven by /api/sdr/{start,tune,stop} */
+	int clear_sdr_lease;	/* 1 to clear unified SDR lease in job_finish() after stop/non-SDR start */
+	char sdr_tier[24];
 	int need_radio_reset;	/* 1 to run mt7996-download <dev> --reset when radio is idle after stop */
 	int in_radio_reset;	/* 1 while running final mt7996-download --reset step */
 	int svc_idx;		/* single service index, or current index in all-stop */
@@ -1709,14 +1717,78 @@ static int job_try_spawn_radio_reset(struct hub_server *h)
 static int job_spawn_step(struct hub_server *h);
 static int find_svc_idx(const struct hub_server *h, const char *id);
 
+static void hub_fill_sdr_tier_paths(const struct hub_server *h, struct sdr_tier_paths *tp)
+{
+	memset(tp, 0, sizeof(*tp));
+	tp->ddc_script = h->cfg.svcs[SVC_DDC].script;
+	tp->ddc_run = h->cfg.svcs[SVC_DDC].run_dir;
+	tp->ddc_http_port = h->cfg.svcs[SVC_DDC].spa_port;
+	tp->soapy_script = h->cfg.svcs[SVC_SOAPYREMOTE].script;
+	tp->soapy_run = h->cfg.svcs[SVC_SOAPYREMOTE].run_dir;
+	tp->soapy_port = h->cfg.svcs[SVC_SOAPYREMOTE].pcap_port ? h->cfg.svcs[SVC_SOAPYREMOTE].pcap_port : 55132;
+	tp->soapy_ctl_sock = h->cfg.soapy_ctl_sock;
+	tp->sdr_script = h->cfg.svcs[SVC_SDR].script;
+	tp->sdr_run = h->cfg.svcs[SVC_SDR].run_dir;
+	tp->sdr_port = h->cfg.svcs[SVC_SDR].pcap_port ? h->cfg.svcs[SVC_SDR].pcap_port : 7700;
+	tp->radio_state_file = h->cfg.state_file;
+	sdr_state_paths_resolve(&tp->state_paths, h->cfg.sdr_state_file, h->cfg.sdr_lock_file);
+}
+
+static size_t hub_build_sdr_status_json(const struct hub_server *h, char *buf, size_t cap)
+{
+	struct sdr_tier_paths tp;
+	struct sdr_live_state st;
+
+	hub_fill_sdr_tier_paths(h, &tp);
+	sdr_state_read_snapshot(&tp.state_paths, tp.radio_state_file, &st);
+	sdr_overlay_daemon_status(&tp, &st);
+
+	char raw[4096];
+	size_t rlen = sdr_state_format_json(&st, raw, sizeof(raw));
+
+	if (rlen == 0)
+		return 0;
+	/* Strip trailing "}\n" so we can append installed tiers availability cleanly. */
+	while (rlen > 0 && (raw[rlen - 1] == '\n' || raw[rlen - 1] == '\r' || raw[rlen - 1] == ' '))
+		rlen--;
+	if (rlen == 0 || raw[rlen - 1] != '}')
+		return 0;
+	raw[rlen - 1] = '\0';
+
+	int has_libiio = (tp.ddc_script && access(tp.ddc_script, X_OK) == 0);
+	int has_soapy = (tp.soapy_script && access(tp.soapy_script, X_OK) == 0);
+	int has_wide = (tp.sdr_script && access(tp.sdr_script, X_OK) == 0);
+
+	int n = snprintf(buf, cap,
+			 "%s,\"tiers\":{\"libiio\":%s,\"soapyremote\":%s,\"wideband\":%s}}\n",
+			 raw,
+			 has_libiio ? "true" : "false",
+			 has_soapy ? "true" : "false",
+			 has_wide ? "true" : "false");
+	return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
+}
+
 static void job_finish(struct hub_server *h)
 {
 	struct action_job *j = &h->job;
 	int cidx = j->client_idx;
 	int was_patrol = j->is_patrol;
+	int was_sdr_api = j->is_sdr_api;
 	int rc = j->any_fail;
 
 	j->active = 0;
+	if (j->clear_sdr_lease) {
+		struct sdr_tier_paths tp;
+
+		hub_fill_sdr_tier_paths(h, &tp);
+		(void)sdr_lease_clear_if_match(&tp.state_paths,
+					       j->sdr_tier[0] ? j->sdr_tier : NULL, NULL, 0);
+	} else if (was_sdr_api && rc != 0 && j->cmd && strcmp(j->cmd, "start") == 0) {
+		struct sdr_tier_paths tp;
+
+		hub_fill_sdr_tier_paths(h, &tp);
+		(void)sdr_lease_clear_if_match(&tp.state_paths, j->sdr_tier, "webui", 1);
+	}
 	if (was_patrol) {
 		hub_patrol_on_job_done(h, rc, j->step_out);
 		if (!h->job.active && h->patrol.state == PATROL_IDLE && h->patrol_pending_stop[0]) {
@@ -1751,13 +1823,28 @@ static void job_finish(struct hub_server *h)
 		efr32_hw_poll(h, 1);
 
 	sb_init(&sb, resp, 8192);
-	sb_printf(&sb, "{\"ok\":%s,\"service\":", rc == 0 ? "true" : "false");
-	sb_put_json_str(&sb, svc_name);
-	sb_puts(&sb, ",\"action\":");
-	sb_put_json_str(&sb, j->cmd);
-	sb_printf(&sb, ",\"exit_code\":%d,\"output\":", rc);
-	sb_put_json_str(&sb, out_text);
-	sb_puts(&sb, "}\n");
+	if (was_sdr_api) {
+		char sdr_json[4608];
+		size_t slen = hub_build_sdr_status_json(h, sdr_json, sizeof(sdr_json));
+
+		while (slen > 0 && (sdr_json[slen - 1] == '\n' || sdr_json[slen - 1] == '\r'))
+			sdr_json[--slen] = '\0';
+		sb_printf(&sb, "{\"ok\":%s,\"tier\":", rc == 0 ? "true" : "false");
+		sb_put_json_str(&sb, j->sdr_tier);
+		sb_puts(&sb, ",\"action\":");
+		sb_put_json_str(&sb, j->cmd);
+		sb_printf(&sb, ",\"exit_code\":%d,\"output\":", rc);
+		sb_put_json_str(&sb, out_text);
+		sb_printf(&sb, ",\"sdr\":%s}\n", slen > 0 ? sdr_json : "null");
+	} else {
+		sb_printf(&sb, "{\"ok\":%s,\"service\":", rc == 0 ? "true" : "false");
+		sb_put_json_str(&sb, svc_name);
+		sb_puts(&sb, ",\"action\":");
+		sb_put_json_str(&sb, j->cmd);
+		sb_printf(&sb, ",\"exit_code\":%d,\"output\":", rc);
+		sb_put_json_str(&sb, out_text);
+		sb_puts(&sb, "}\n");
+	}
 	if (sb.truncated) {
 		sb_init(&sb, resp, 8192);
 		sb_printf(&sb, "{\"ok\":%s,\"service\":\"%s\",\"action\":\"%s\",\"exit_code\":%d,\"output\":\"(output truncated)\"}\n",
@@ -2120,8 +2207,9 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 
 	for (int i = 0; i < NUM_SERVICES; i++) {
 		const struct service_cfg *sc = &h->cfg.svcs[i];
-		/* Optional --with-tx, wfb, auracast, tap, and ism services are omitted when their wrapper is absent. */
-		if ((i == SVC_TX || i == SVC_WFB || i == SVC_AURACAST || i == SVC_TAP || i == SVC_ISM) &&
+		/* Optional --with-tx, wfb, auracast, tap, ism, and soapyremote services are omitted when their wrapper is absent. */
+		if ((i == SVC_TX || i == SVC_WFB || i == SVC_AURACAST || i == SVC_TAP || i == SVC_ISM ||
+		     i == SVC_SOAPYREMOTE) &&
 		    (!sc->script || access(sc->script, X_OK) != 0))
 			continue;
 		char status_path[PATH_MAX];
@@ -2318,10 +2406,16 @@ static int build_services_json(struct hub_server *h, char *buf, size_t cap)
 		sb_puts(&sb, ",\"efr32_hw\":{\"available\":false}");
 	}
 	int have_mesh = read_json_object_file(h->cfg.mesh_state_file, h->mesh_buf, 32768);
+	char sdr_json[4608];
+	size_t sdr_len = hub_build_sdr_status_json(h, sdr_json, sizeof(sdr_json));
 
-	sb_printf(&sb, ",\"network\":%s,\"mesh\":%s,\"ctld\":{\"enabled\":%s,\"port\":%d},\"requests\":%llu}\n",
+	while (sdr_len > 0 && (sdr_json[sdr_len - 1] == '\n' || sdr_json[sdr_len - 1] == '\r'))
+		sdr_json[--sdr_len] = '\0';
+
+	sb_printf(&sb, ",\"network\":%s,\"mesh\":%s,\"sdr\":%s,\"ctld\":{\"enabled\":%s,\"port\":%d},\"requests\":%llu}\n",
 		  have_net ? h->aux_buf : "null",
 		  have_mesh ? h->mesh_buf : "null",
+		  sdr_len > 0 ? sdr_json : "null",
 		  h->ctld.enabled ? "true" : "false",
 		  h->ctld.enabled ? h->ctld.bound_port : 0,
 		  (unsigned long long)h->requests);
@@ -2876,11 +2970,40 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 			return;
 		}
+		int force_all = 0, takeover_all = 0;
+
+		json_get_bool(body, "force", &force_all);
+		json_get_bool(body, "takeover", &takeover_all);
+		{
+			struct sdr_tier_paths tp;
+			struct sdr_conflict_info cinfo;
+
+			hub_fill_sdr_tier_paths(h, &tp);
+			if (sdr_lease_check_conflict(&tp.state_paths, NULL, "webui",
+						     force_all || takeover_all, &cinfo) == -EADDRINUSE) {
+				char resp[512];
+				struct sb sb;
+
+				sb_init(&sb, resp, sizeof(resp));
+				sb_puts(&sb, "{\"ok\":false,\"conflict\":true,\"owner\":");
+				sb_put_json_str(&sb, cinfo.owner);
+				sb_puts(&sb, ",\"tier\":");
+				sb_put_json_str(&sb, cinfo.tier);
+				sb_puts(&sb, ",\"daemon\":");
+				sb_put_json_str(&sb, cinfo.daemon);
+				sb_puts(&sb, ",\"error\":");
+				sb_put_json_str(&sb, cinfo.error);
+				sb_puts(&sb, "}\n");
+				set_response(c, 409, "Conflict", "application/json", (const uint8_t *)sb.buf, sb.len);
+				return;
+			}
+		}
 		hub_patrol_manual_override(h, "all", "stop");
 		memset(&h->job, 0, sizeof(h->job));
 		h->job.active = 1;
 		h->job.client_idx = cidx;
 		h->job.is_all = 1;
+		h->job.clear_sdr_lease = 1;
 		h->job.need_radio_reset = 1;
 		h->job.svc_idx = 0;
 		h->job.cmd = "stop";
@@ -2901,7 +3024,13 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 	if (idx < 0) {
-		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, fpv, wfb, auracast, tap, ism, sdr, tx, or all)\"}\n";
+		const char *err = "{\"ok\":false,\"error\":\"unknown service (expected sniffer, sigwatch, gpsview, spectrum, radar, elrs, esb, esb-video, droneid, ddc, soapyremote, fpv, wfb, auracast, tap, ism, sdr, tx, or all)\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
+		return;
+	}
+	if (idx == SVC_SOAPYREMOTE && (!h->cfg.svcs[SVC_SOAPYREMOTE].script || access(h->cfg.svcs[SVC_SOAPYREMOTE].script, X_OK) != 0)) {
+		const char *err = "{\"ok\":false,\"error\":\"soapyremote service is not installed (select package soapyremote)\"}\n";
 
 		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)err, strlen(err));
 		return;
@@ -2993,8 +3122,54 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 		}
 	}
 
-	if (svc_is_radio_owner(idx))
+	int defer_clear_sdr = 0;
+	char defer_clear_tier[24] = "";
+
+	if (svc_is_radio_owner(idx)) {
+		int force_act = 0, takeover_act = 0;
+
+		json_get_bool(body, "force", &force_act);
+		json_get_bool(body, "takeover", &takeover_act);
+		struct sdr_tier_paths tp;
+		struct sdr_conflict_info cinfo;
+
+		hub_fill_sdr_tier_paths(h, &tp);
+		if (sdr_lease_check_conflict(&tp.state_paths, NULL, "webui",
+					     force_act || takeover_act, &cinfo) == -EADDRINUSE) {
+			char resp[512];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":false,\"conflict\":true,\"owner\":");
+			sb_put_json_str(&sb, cinfo.owner);
+			sb_puts(&sb, ",\"tier\":");
+			sb_put_json_str(&sb, cinfo.tier);
+			sb_puts(&sb, ",\"daemon\":");
+			sb_put_json_str(&sb, cinfo.daemon);
+			sb_puts(&sb, ",\"error\":");
+			sb_put_json_str(&sb, cinfo.error);
+			sb_puts(&sb, "}\n");
+			set_response(c, 409, "Conflict", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return;
+		}
+		if (idx == SVC_DDC || idx == SVC_SOAPYREMOTE || idx == SVC_SDR) {
+			const char *tier_id = (idx == SVC_DDC) ? "libiio"
+					    : (idx == SVC_SOAPYREMOTE) ? "soapyremote" : "wideband";
+
+			if (is_start) {
+				struct sdr_live_state planned;
+
+				sdr_state_init_idle(&planned);
+				(void)sdr_lease_commit_starting(&tp.state_paths, tier_id, "webui", "webui", &planned);
+			} else if (is_stop) {
+				defer_clear_sdr = 1;
+				snprintf(defer_clear_tier, sizeof(defer_clear_tier), "%.23s", tier_id);
+			}
+		} else if (is_start) {
+			defer_clear_sdr = 1;
+		}
 		hub_patrol_manual_override(h, svc, action);
+	}
 
 	int want_reset = 0;
 
@@ -3009,6 +3184,9 @@ static void handle_action(struct hub_server *h, int cidx, const char *body)
 	}
 
 	memset(&h->job, 0, sizeof(h->job));
+	h->job.clear_sdr_lease = defer_clear_sdr;
+	if (defer_clear_tier[0])
+		snprintf(h->job.sdr_tier, sizeof(h->job.sdr_tier), "%.23s", defer_clear_tier);
 	h->job.active = 1;
 	h->job.client_idx = cidx;
 	h->job.is_all = 0;
@@ -4451,6 +4629,454 @@ static int try_handle_wireguard(struct hub_server *h, struct http_client *c,
 	return 1;
 }
 
+/* ---- Unified SDR API (/api/sdr/status, /api/sdr/start, /api/sdr/tune, /api/sdr/stop) --------- */
+
+static int json_get_dbl_val(const char *body, const char *key, double *out)
+{
+	const char *p = json_find_val(body, key);
+
+	if (!p || (*p != '-' && !isdigit((unsigned char)*p)))
+		return 0;
+	char *end = NULL;
+
+	errno = 0;
+	double v = strtod(p, &end);
+
+	if (end == p || errno == ERANGE || !isfinite(v))
+		return 0;
+	if (*end && !isspace((unsigned char)*end) && *end != ',' && *end != '}')
+		return 0;
+	*out = v;
+	return 1;
+}
+
+static void send_sdr_conflict_409(struct http_client *c, const struct sdr_conflict_info *ci)
+{
+	char resp[640];
+	struct sb sb;
+
+	sb_init(&sb, resp, sizeof(resp));
+	sb_puts(&sb, "{\"ok\":false,\"conflict\":true,\"owner\":");
+	sb_put_json_str(&sb, ci->owner);
+	sb_puts(&sb, ",\"tier\":");
+	if (ci->tier[0])
+		sb_put_json_str(&sb, ci->tier);
+	else
+		sb_puts(&sb, "null");
+	sb_puts(&sb, ",\"daemon\":");
+	if (ci->daemon[0])
+		sb_put_json_str(&sb, ci->daemon);
+	else
+		sb_puts(&sb, "null");
+	sb_puts(&sb, ",\"non_sdr_service\":");
+	if (ci->non_sdr_service[0])
+		sb_put_json_str(&sb, ci->non_sdr_service);
+	else
+		sb_puts(&sb, "null");
+	sb_puts(&sb, ",\"error\":");
+	sb_put_json_str(&sb, ci->error);
+	sb_puts(&sb, "}\n");
+	set_response(c, 409, "Conflict", "application/json", (const uint8_t *)sb.buf, sb.len);
+}
+
+static void parse_sdr_tune_req_json(const char *body, struct sdr_tune_req *req)
+{
+	memset(req, 0, sizeof(*req));
+	int64_t iv = 0;
+	double dv = 0.0;
+	int bv = 0;
+
+	if (json_get_i64(body, "band", &iv)) {
+		req->have_band = 1;
+		req->band = (int)iv;
+	}
+	if (json_get_dbl_val(body, "center_hz", &dv) || json_get_dbl_val(body, "freq_hz", &dv)) {
+		req->have_center = 1;
+		req->center_hz = dv;
+	}
+	if (json_get_dbl_val(body, "rf_lo_hz", &dv) || json_get_dbl_val(body, "lo_hz", &dv)) {
+		req->have_rf_lo = 1;
+		req->rf_lo_hz = dv;
+	}
+	if (json_get_dbl_val(body, "ddc_offset_hz", &dv) || json_get_dbl_val(body, "offset_hz", &dv)) {
+		req->have_offset = 1;
+		req->offset_hz = dv;
+	}
+	if (json_get_dbl_val(body, "rate_hz", &dv) || json_get_dbl_val(body, "out_rate_hz", &dv)) {
+		req->have_rate = 1;
+		req->rate_hz = dv;
+	} else if (json_get_dbl_val(body, "rate", &dv)) {
+		req->have_rate = 1;
+		req->rate_hz = (dv > 0.0 && dv <= 320.0) ? (dv * 1e6) : dv;
+	}
+	if (json_get_i64(body, "filter_mhz", &iv)) {
+		req->have_filter = 1;
+		req->filter_mhz = (int)iv;
+	}
+	if (json_get_bool(body, "rf_lo_pinned", &bv)) {
+		req->have_pin = 1;
+		req->rf_lo_pinned = bv;
+	}
+	if (json_get_str(body, "packing", req->packing, sizeof(req->packing)))
+		req->have_packing = 1;
+	if (json_get_str(body, "dst_ip", req->dst_ip, sizeof(req->dst_ip)))
+		req->have_dst_ip = 1;
+	if (json_get_str(body, "iface", req->iface, sizeof(req->iface)))
+		req->have_iface = 1;
+	if (json_get_i64(body, "link_mbps", &iv)) {
+		req->have_link_mbps = 1;
+		req->link_mbps = (int)iv;
+	}
+	if (json_get_i64(body, "piece", &iv)) {
+		req->have_piece = 1;
+		req->piece = (int)iv;
+	}
+	if (json_get_bool(body, "legacy", &bv)) {
+		req->have_legacy = 1;
+		req->legacy = bv;
+	}
+}
+
+static int try_handle_sdr(struct hub_server *h, int cidx, const char *method,
+			  const char *path, const char *body)
+{
+	struct http_client *c = &h->clients[cidx];
+
+	if (strcmp(path, "/api/sdr/status") == 0) {
+		if (strcmp(method, "GET") != 0) {
+			const char *e = "{\"ok\":false,\"error\":\"method not allowed\"}\n";
+
+			set_response(c, 405, "Method Not Allowed", "application/json", (const uint8_t *)e, strlen(e));
+			return 1;
+		}
+		char jbuf[4608];
+		size_t n = hub_build_sdr_status_json(h, jbuf, sizeof(jbuf));
+
+		if (n == 0) {
+			const char *e = "{\"ok\":false,\"error\":\"status overflow\"}\n";
+
+			set_response(c, 500, "Internal Server Error", "application/json", (const uint8_t *)e, strlen(e));
+		} else {
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)jbuf, n);
+		}
+		return 1;
+	}
+
+	int is_start = (strcmp(path, "/api/sdr/start") == 0);
+	int is_tune = (strcmp(path, "/api/sdr/tune") == 0);
+	int is_stop = (strcmp(path, "/api/sdr/stop") == 0);
+
+	if (!is_start && !is_tune && !is_stop)
+		return 0;
+
+	if (strcmp(method, "POST") != 0) {
+		const char *e = "{\"ok\":false,\"error\":\"method not allowed\"}\n";
+
+		set_response(c, 405, "Method Not Allowed", "application/json", (const uint8_t *)e, strlen(e));
+		return 1;
+	}
+
+	int force = 0, takeover = 0;
+
+	json_get_bool(body, "force", &force);
+	json_get_bool(body, "takeover", &takeover);
+	int allow_force = force || takeover;
+
+	struct sdr_tier_paths tp;
+
+	hub_fill_sdr_tier_paths(h, &tp);
+
+	if (is_tune) {
+		struct sdr_conflict_info cinfo;
+
+		if (sdr_lease_check_conflict(&tp.state_paths, tp.radio_state_file, "webui",
+					     allow_force, &cinfo) != 0) {
+			send_sdr_conflict_409(c, &cinfo);
+			return 1;
+		}
+		struct sdr_live_state cur;
+
+		sdr_state_read_snapshot(&tp.state_paths, tp.radio_state_file, &cur);
+		if (!cur.active) {
+			const char *e = "{\"ok\":false,\"error\":\"no active SDR tier to tune\"}\n";
+
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)e, strlen(e));
+			return 1;
+		}
+		struct sdr_tune_req req;
+
+		parse_sdr_tune_req_json(body, &req);
+		char rbuf[1600] = "", err[192] = "";
+		int rc = -1;
+
+		if (strcmp(cur.tier, "libiio") == 0) {
+			rc = sdr_live_tune_libiio(&tp, &req, rbuf, sizeof(rbuf), err, sizeof(err));
+		} else if (strcmp(cur.tier, "soapyremote") == 0) {
+			rc = sdr_live_tune_soapyremote(&tp, &req, rbuf, sizeof(rbuf), err, sizeof(err));
+		} else if (strcmp(cur.tier, "wideband") == 0) {
+			if (h->job.active) {
+				const char *e = "{\"ok\":false,\"error\":\"another control action is already in progress\"}\n";
+
+				set_response(c, 409, "Conflict", "application/json", (const uint8_t *)e, strlen(e));
+				return 1;
+			}
+			struct sdr_live_state planned;
+
+			if (!req.have_band) {
+				req.have_band = 1;
+				req.band = cur.band;
+			}
+			if (!req.have_rate) {
+				req.have_rate = 1;
+				req.rate_hz = (double)cur.rf_rate_hz;
+			}
+			if (!req.have_rf_lo && !req.have_center && cur.rf_lo_hz > 0) {
+				req.have_rf_lo = 1;
+				req.rf_lo_hz = (double)cur.rf_lo_hz;
+			}
+			if (!req.have_packing && cur.endpoint.packing[0]) {
+				req.have_packing = 1;
+				snprintf(req.packing, sizeof(req.packing), "%.15s", cur.endpoint.packing);
+			}
+			if (!req.have_dst_ip && cur.endpoint.dst_ip[0]) {
+				req.have_dst_ip = 1;
+				snprintf(req.dst_ip, sizeof(req.dst_ip), "%.47s", cur.endpoint.dst_ip);
+			}
+			if (!req.have_iface && cur.endpoint.iface[0]) {
+				req.have_iface = 1;
+				snprintf(req.iface, sizeof(req.iface), "%.31s", cur.endpoint.iface);
+			}
+			if (!req.have_link_mbps && cur.endpoint.link_mbps > 0) {
+				req.have_link_mbps = 1;
+				req.link_mbps = cur.endpoint.link_mbps;
+			}
+			if (sdr_plan_start_state("wideband", &req, &tp, &planned, err, sizeof(err)) != 0 ||
+			    sdr_write_wideband_override(tp.sdr_run, &planned, err, sizeof(err)) != 0) {
+				char resp[320];
+				struct sb sb;
+
+				sb_init(&sb, resp, sizeof(resp));
+				sb_puts(&sb, "{\"ok\":false,\"error\":");
+				sb_put_json_str(&sb, err);
+				sb_puts(&sb, "}\n");
+				set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+				return 1;
+			}
+			(void)sdr_lease_commit_starting(&tp.state_paths, "wideband", "webui", "webui", &planned);
+			memset(&h->job, 0, sizeof(h->job));
+			h->job.active = 1;
+			h->job.client_idx = cidx;
+			h->job.is_sdr_api = 1;
+			snprintf(h->job.sdr_tier, sizeof(h->job.sdr_tier), "wideband");
+			h->job.svc_idx = SVC_SDR;
+			h->job.cmd = "start";
+			h->job.pid = -1;
+			h->job.pipe_fd = -1;
+			c->mode = CLI_WAIT_ACTION;
+			c->mode_start_ms = now_ms();
+			job_spawn_step(h);
+			return 1;
+		}
+		if (rc != 0) {
+			char resp[320];
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_puts(&sb, "{\"ok\":false,\"error\":");
+			sb_put_json_str(&sb, err[0] ? err : "live tune failed");
+			sb_puts(&sb, "}\n");
+			set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return 1;
+		}
+		if (allow_force && strcmp(cur.owner, "webui") != 0) {
+			int lfd = sdr_lock_acquire(&tp.state_paths, SDR_LOCK_DEFAULT_TIMEOUT_MS);
+
+			if (lfd >= 0) {
+				struct sdr_live_state upd;
+
+				if (sdr_state_read_raw(tp.state_paths.state_path, &upd) == 0 && upd.active) {
+					snprintf(upd.owner, sizeof(upd.owner), "webui");
+					snprintf(upd.owner_detail, sizeof(upd.owner_detail), "webui");
+					upd.updated_at_ms = sdr_state_now_ms();
+					(void)sdr_state_write_atomic(&tp.state_paths, &upd);
+				}
+				sdr_lock_release(lfd);
+			}
+		}
+		char sdr_json[4608], resp[5120];
+		size_t slen = hub_build_sdr_status_json(h, sdr_json, sizeof(sdr_json));
+
+		while (slen > 0 && (sdr_json[slen - 1] == '\n' || sdr_json[slen - 1] == '\r'))
+			sdr_json[--slen] = '\0';
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_printf(&sb, "{\"ok\":true,\"tier\":");
+		sb_put_json_str(&sb, cur.tier);
+		sb_printf(&sb, ",\"sdr\":%s}\n", slen > 0 ? sdr_json : "null");
+		set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return 1;
+	}
+
+	if (h->job.active) {
+		const char *e = "{\"ok\":false,\"error\":\"another control action is already in progress\"}\n";
+
+		set_response(c, 409, "Conflict", "application/json", (const uint8_t *)e, strlen(e));
+		return 1;
+	}
+
+	if (is_stop) {
+		struct sdr_conflict_info cinfo;
+
+		if (sdr_lease_check_conflict(&tp.state_paths, NULL, "webui", allow_force, &cinfo) == -EADDRINUSE) {
+			send_sdr_conflict_409(c, &cinfo);
+			return 1;
+		}
+		struct sdr_live_state cur;
+
+		sdr_state_read_snapshot(&tp.state_paths, tp.radio_state_file, &cur);
+		int sidx = -1;
+
+		if (strcmp(cur.tier, "libiio") == 0)
+			sidx = SVC_DDC;
+		else if (strcmp(cur.tier, "soapyremote") == 0)
+			sidx = SVC_SOAPYREMOTE;
+		else if (strcmp(cur.tier, "wideband") == 0)
+			sidx = SVC_SDR;
+		else if (sdr_proc_find_daemon("w1700k-ddcd") > 1)
+			sidx = SVC_DDC;
+		else if (sdr_proc_find_daemon("w1700k-soapyremoted") > 1)
+			sidx = SVC_SOAPYREMOTE;
+		else if (sdr_proc_find_daemon("w1700k-sdrd") > 1 || sdr_proc_find_daemon("mt7996-stream") > 1)
+			sidx = SVC_SDR;
+
+		if (sidx < 0 || !h->cfg.svcs[sidx].script || access(h->cfg.svcs[sidx].script, X_OK) != 0) {
+			(void)sdr_lease_clear_if_match(&tp.state_paths,
+						       cur.tier[0] ? cur.tier : NULL, NULL, 0);
+			char sdr_json[4608], resp[5120];
+			size_t slen = hub_build_sdr_status_json(h, sdr_json, sizeof(sdr_json));
+
+			while (slen > 0 && (sdr_json[slen - 1] == '\n' || sdr_json[slen - 1] == '\r'))
+				sdr_json[--slen] = '\0';
+			struct sb sb;
+
+			sb_init(&sb, resp, sizeof(resp));
+			sb_printf(&sb, "{\"ok\":true,\"action\":\"stop\",\"sdr\":%s}\n",
+				  slen > 0 ? sdr_json : "null");
+			set_response(c, 200, "OK", "application/json", (const uint8_t *)sb.buf, sb.len);
+			return 1;
+		}
+		hub_patrol_manual_override(h, h->cfg.svcs[sidx].id, "stop");
+		memset(&h->job, 0, sizeof(h->job));
+		h->job.active = 1;
+		h->job.client_idx = cidx;
+		h->job.is_sdr_api = 1;
+		h->job.clear_sdr_lease = 1;
+		snprintf(h->job.sdr_tier, sizeof(h->job.sdr_tier), "%.23s", cur.tier);
+		h->job.need_radio_reset = 1;
+		h->job.svc_idx = sidx;
+		h->job.cmd = "stop";
+		h->job.pid = -1;
+		h->job.pipe_fd = -1;
+		c->mode = CLI_WAIT_ACTION;
+		c->mode_start_ms = now_ms();
+		job_spawn_step(h);
+		return 1;
+	}
+
+	/* POST /api/sdr/start */
+	char tier[24] = "";
+
+	if (!json_get_str(body, "tier", tier, sizeof(tier)) || !sdr_valid_tier(tier)) {
+		const char *e = "{\"ok\":false,\"error\":\"tier must be libiio, soapyremote, or wideband\"}\n";
+
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)e, strlen(e));
+		return 1;
+	}
+
+	int sidx = (strcmp(tier, "libiio") == 0) ? SVC_DDC
+		 : (strcmp(tier, "soapyremote") == 0) ? SVC_SOAPYREMOTE : SVC_SDR;
+
+	if (!h->cfg.svcs[sidx].script || access(h->cfg.svcs[sidx].script, X_OK) != 0) {
+		char resp[256];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_printf(&sb, "{\"ok\":false,\"error\":\"tier '%s' is not installed on this unit\"}\n", tier);
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return 1;
+	}
+
+	struct sdr_tune_req req;
+	struct sdr_live_state planned;
+	char err[192] = "";
+
+	parse_sdr_tune_req_json(body, &req);
+	if (sdr_plan_start_state(tier, &req, &tp, &planned, err, sizeof(err)) != 0) {
+		char resp[320];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, err);
+		sb_puts(&sb, "}\n");
+		set_response(c, 400, "Bad Request", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return 1;
+	}
+
+	struct sdr_conflict_info cinfo;
+	int arc = sdr_lease_acquire_starting(&tp.state_paths, tp.radio_state_file,
+					     tier, "webui", "webui", allow_force, &planned, &cinfo);
+
+	if (arc == -EADDRINUSE || arc == -EBUSY) {
+		send_sdr_conflict_409(c, &cinfo);
+		return 1;
+	}
+	if (arc != 0) {
+		const char *e = "{\"ok\":false,\"error\":\"failed to acquire shared SDR lease\"}\n";
+
+		set_response(c, 500, "Internal Server Error", "application/json", (const uint8_t *)e, strlen(e));
+		return 1;
+	}
+
+	int ov_rc = 0;
+
+	if (sidx == SVC_DDC)
+		ov_rc = sdr_write_ddc_override(h->cfg.svcs[SVC_DDC].run_dir, &planned, err, sizeof(err));
+	else if (sidx == SVC_SOAPYREMOTE)
+		ov_rc = sdr_write_soapy_override(h->cfg.svcs[SVC_SOAPYREMOTE].run_dir, &planned, err, sizeof(err));
+	else
+		ov_rc = sdr_write_wideband_override(h->cfg.svcs[SVC_SDR].run_dir, &planned, err, sizeof(err));
+	if (ov_rc != 0) {
+		(void)sdr_lease_clear_if_match(&tp.state_paths, tier, "webui", 1);
+		char resp[320];
+		struct sb sb;
+
+		sb_init(&sb, resp, sizeof(resp));
+		sb_puts(&sb, "{\"ok\":false,\"error\":");
+		sb_put_json_str(&sb, err);
+		sb_puts(&sb, "}\n");
+		set_response(c, 500, "Internal Server Error", "application/json", (const uint8_t *)sb.buf, sb.len);
+		return 1;
+	}
+
+	hub_patrol_manual_override(h, h->cfg.svcs[sidx].id, "start");
+
+	memset(&h->job, 0, sizeof(h->job));
+	h->job.active = 1;
+	h->job.client_idx = cidx;
+	h->job.is_sdr_api = 1;
+	snprintf(h->job.sdr_tier, sizeof(h->job.sdr_tier), "%.23s", tier);
+	h->job.svc_idx = sidx;
+	h->job.cmd = "start";
+	h->job.pid = -1;
+	h->job.pipe_fd = -1;
+	c->mode = CLI_WAIT_ACTION;
+	c->mode_start_ms = now_ms();
+	job_spawn_step(h);
+	return 1;
+}
+
 static void handle_request(struct hub_server *h, int cidx)
 {
 	struct http_client *c = &h->clients[cidx];
@@ -4541,6 +5167,9 @@ static void handle_request(struct hub_server *h, int cidx)
 		handle_action(h, cidx, hdr_end + 4);
 		return;
 	}
+
+	if (try_handle_sdr(h, cidx, method, path, hdr_end + 4))
+		return;
 
 	if (try_handle_captures(h, c, method, path, hdr_end + 4))
 		return;
@@ -5160,6 +5789,19 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 		} else if (!strcmp(a, "--sdr-port")) {
 			if (parse_port(a, v, &c->svcs[SVC_SDR].pcap_port))
 				return -1;
+		} else if (!strcmp(a, "--soapyremote-script")) {
+			c->svcs[SVC_SOAPYREMOTE].script = v;
+		} else if (!strcmp(a, "--soapyremote-run")) {
+			c->svcs[SVC_SOAPYREMOTE].run_dir = v;
+		} else if (!strcmp(a, "--soapyremote-port")) {
+			if (parse_port(a, v, &c->svcs[SVC_SOAPYREMOTE].pcap_port))
+				return -1;
+		} else if (!strcmp(a, "--soapyremote-ctl-sock")) {
+			c->soapy_ctl_sock = v;
+		} else if (!strcmp(a, "--sdr-state")) {
+			c->sdr_state_file = v;
+		} else if (!strcmp(a, "--sdr-lock")) {
+			c->sdr_lock_file = v;
 		} else if (!strcmp(a, "--tx-script")) {
 			c->svcs[SVC_TX].script = v;
 		} else if (!strcmp(a, "--tx-run")) {
@@ -5216,6 +5858,17 @@ static int parse_args(int argc, char **argv, struct hub_cfg *c)
 
 int main(int argc, char **argv)
 {
+	/* Multicall entry for on-unit SSH/CLI w1700k-sdrctl (zero extra binary bloat in SquashFS). */
+	if (argc >= 1 && argv[0]) {
+		const char *base = strrchr(argv[0], '/');
+
+		base = base ? base + 1 : argv[0];
+		if (strcmp(base, "w1700k-sdrctl") == 0)
+			return sdrctl_main(argc, argv);
+	}
+	if (argc >= 2 && strcmp(argv[1], "--sdrctl") == 0)
+		return sdrctl_main(argc - 1, argv + 1);
+
 	struct hub_server *h = calloc(1, sizeof(*h));
 
 	if (!h)
@@ -5423,6 +6076,16 @@ int main(int argc, char **argv)
 				.run_dir = "/run/w1700k-tx",
 				.spa_port = 7702,
 				.pcap_port = 7701,
+			},
+			[SVC_SOAPYREMOTE] = {
+				.id = "soapyremote",
+				.name = "SoapyRemote SDR (Tier 2)",
+				.daemon = "w1700k-soapyremoted",
+				.description = "General-purpose SoapyRemote v0x000400 RPC & UDP CS12/CS16 streaming (:55132) with kernel offload (40-320 Msps) and auto-DDC narrowband zoom (<=20 Msps)",
+				.script = "/usr/sbin/w1700k-soapyremote",
+				.run_dir = "/run/w1700k-soapyremote",
+				.spa_port = 0,
+				.pcap_port = 55132,
 			},
 		},
 	};

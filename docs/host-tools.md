@@ -52,6 +52,7 @@ Override path with `$W1700K_CONFIG` or `--config`. Every key is optional:
 | `occupancy [--seconds S] [--per-second N] [--threshold DB] [--keep]` | Run on-chip MT7996 DSP core 0 spectrum occupancy measurement beside the live stream |
 | `gps status\|on\|off\|check\|pty` | Control/stream the AG3352 GPS receiver (see [ble-zigbee-and-gps.md](ble-zigbee-and-gps.md)) |
 | `efr32 status\|on\|off\|identify\|pty` | Control/stream the EFR32MG21 BLE/Zigbee radio (see [ble-zigbee-and-gps.md](ble-zigbee-and-gps.md)) |
+| `sdr status\|start\|tune\|stop` | Unified 3-tier SDR control (`libiio`, `soapyremote`, `wideband`) with shared WebUI ↔ SSH state & interleaved DDC (see [sdr-streaming.md](sdr-streaming.md)) |
 | `serve` | Newline-delimited JSON control server on stdin/stdout (used by `w1700k-spectrum` and SoapySDR) |
 | `push [--from DIR] [--to DIR]` / `fw` | Development helpers: push driver/clients to `/tmp/w1700k` or inspect WM/WA status blocks |
 

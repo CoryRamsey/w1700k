@@ -30,6 +30,7 @@ RADAR = '/usr/sbin/w1700k-radar'       # the unit's Wi-Fi/OFDM micro-Doppler rad
 SDR = '/usr/sbin/w1700k-sdr'           # the unit's hub-launched wideband SDR stream, if active
 TX = '/usr/sbin/w1700k-tx'             # the unit's opt-in TX SDR daemon, if active
 DDC = '/usr/sbin/w1700k-ddc'           # the unit's on-unit DDC channelizer, if active
+SOAPYREMOTE = '/usr/sbin/w1700k-soapyremote'  # the unit's SoapyRemote SDR server, if active
 FPV = '/usr/sbin/w1700k-fpv'           # the unit's 5.8 GHz analog FPV receiver, if active
 AURACAST = '/usr/sbin/w1700k-auracast' # the unit's BLE Auracast receiver, if active
 ISM = '/usr/sbin/w1700k-ism'           # the unit's 2.4 GHz ISM sniffer, if active
@@ -250,6 +251,7 @@ class Radio:
                   f'if [ -x {SDR} ]; then {SDR} stop; fi\n'
                   f'if [ -x {TX} ]; then {TX} stop; fi\n'
                   f'if [ -x {DDC} ]; then {DDC} stop; fi\n'
+                  f'if [ -x {SOAPYREMOTE} ]; then {SOAPYREMOTE} stop; fi\n'
                   f'if [ -x {FPV} ]; then {FPV} stop; fi\n'
                   f'if [ -x {AURACAST} ]; then {AURACAST} stop; fi\n'
                   f'if [ -x {ISM} ]; then {ISM} stop; fi\n'

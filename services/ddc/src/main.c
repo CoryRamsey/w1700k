@@ -13,6 +13,8 @@
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
+#define SDR_STATE_IMPLEMENTATION
+#include "sdr_state.h"
 #include "w1700k_sdr.h"
 
 #include <arpa/inet.h>
@@ -98,8 +100,81 @@ static void write_file_atomic(const char *path, const char *text)
 	(void)rename(tmp, path);
 }
 
+static void publish_unified_sdr_state(struct ddc_app *app)
+{
+	struct sdr_state_paths paths;
+	struct sdr_live_state st;
+
+	sdr_state_paths_resolve(&paths, app->sdr_state_file, app->sdr_lock_file);
+	sdr_state_init_idle(&st);
+
+	pthread_mutex_lock(&app->cfg_lock);
+	uint64_t now = now_ms();
+	uint64_t iio_tx = atomic_load_explicit(&app->iiod.bytes_tx, memory_order_relaxed);
+	uint64_t iio_drops = atomic_load_explicit(&app->iiod.drops, memory_order_relaxed);
+	int iio_cli = atomic_load_explicit(&app->iiod.clients_connected, memory_order_relaxed);
+	int iio_stream = atomic_load_explicit(&app->iiod.streaming, memory_order_relaxed);
+	uint64_t total_tx = iio_tx + app->rtltcp.bytes_tx;
+	uint64_t total_drops = iio_drops + app->rtltcp.drops;
+	int total_cli = (iio_cli > 0 ? iio_cli : 0) + ((app->rtltcp.client.fd >= 0) ? 1 : 0);
+
+	for (int i = 0; i < DDC_MAX_VFOS; i++) {
+		total_tx += app->vfos[i].bytes_tx;
+		total_drops += app->vfos[i].drops;
+		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++)
+			if (app->vfos[i].clients[c].fd >= 0)
+				total_cli++;
+	}
+	if (app->prev_stat_ms > 0 && now > app->prev_stat_ms && total_tx >= app->prev_bytes_tx) {
+		uint64_t dt_ms = now - app->prev_stat_ms;
+		uint64_t db = total_tx - app->prev_bytes_tx;
+
+		app->throughput_bps = (db * 8000ull) / dt_ms;
+	}
+	app->prev_bytes_tx = total_tx;
+	app->prev_stat_ms = now;
+
+	snprintf(st.state, sizeof(st.state), "%.23s",
+		 app->error_str[0] ? "error" : (iio_stream ? "streaming" : (app->state_str[0] ? app->state_str : "ready")));
+	st.active = (strcmp(st.state, "error") != 0);
+	snprintf(st.tier, sizeof(st.tier), "libiio");
+	snprintf(st.daemon, sizeof(st.daemon), "w1700k-ddcd");
+	st.band = app->band;
+	st.rf_lo_hz = (uint64_t)llround(app->lo_hz);
+	st.rf_rate_hz = (uint64_t)llround(app->fs_in);
+	st.filter_mhz = app->filter_mhz;
+	snprintf(st.gain_mode, sizeof(st.gain_mode), "%s", (app->lna < 0) ? "agc" : "manual");
+	st.lna = app->lna;
+	st.lpf = app->lpf;
+	unsigned dec = app->iiod.decim ? app->iiod.decim : 1u;
+
+	st.ddc.engaged = 1;
+	st.ddc.auto_engaged = (app->iiod.sample_rate_hz <= 20000000u) ? 1 : 0;
+	st.ddc.bypassed = 0;
+	st.ddc.rf_lo_hz = st.rf_lo_hz;
+	st.ddc.offset_hz = (int64_t)llround(app->ddc_offset_hz);
+	st.ddc.center_hz = app->iiod.center_hz ? app->iiod.center_hz : (uint64_t)((int64_t)st.rf_lo_hz + st.ddc.offset_hz);
+	st.ddc.out_rate_hz = app->iiod.sample_rate_hz ? (uint64_t)app->iiod.sample_rate_hz : (st.rf_rate_hz / dec);
+	st.ddc.decim = dec;
+	st.ddc.rf_lo_pinned = app->rf_lo_pinned;
+
+	snprintf(st.endpoint.protocol, sizeof(st.endpoint.protocol), "iiod");
+	st.endpoint.port = app->iiod.port ? app->iiod.port : app->iiod_port;
+	snprintf(st.endpoint.transport, sizeof(st.endpoint.transport), "tcp");
+	st.legacy_endpoints = app->legacy_endpoints;
+	st.clients = total_cli;
+	st.throughput_bps = app->throughput_bps;
+	st.bytes_tx = total_tx;
+	st.drops = total_drops;
+	snprintf(st.error, sizeof(st.error), "%s", app->error_str);
+	pthread_mutex_unlock(&app->cfg_lock);
+
+	(void)sdr_state_daemon_publish(&paths, &st);
+}
+
 static void write_status_file(struct ddc_app *app)
 {
+	publish_unified_sdr_state(app);
 	if (!app->status_file[0])
 		return;
 	char *buf = malloc(16384);
@@ -275,7 +350,7 @@ static int state_owned_by_other(const char *state_file, const char *self_session
 {
 	static const char *const busy_sessions[] = {
 		"sniffer", "elrs", "esb", "droneid", "spectrum", "radar",
-		"sdr", "tx", "ddc", "fpv", "auracast", "ism", "load"
+		"sdr", "tx", "ddc", "soapyremote", "fpv", "auracast", "ism", "load"
 	};
 
 	if (owner_out && owner_cap > 0)
@@ -940,8 +1015,10 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 				ddc_dsp_init(&app->iiod.dsp, app->fs_in, iio_off,
 					     app->iiod.decim ? app->iiod.decim : 32u,
 					     DDC_FMT_CS16);
+				app->ddc_offset_hz = iio_off;
 				pthread_mutex_unlock(&app->cfg_lock);
 				write_radio_state(app);
+				write_status_file(app);
 			}
 		}
 		if (do_gain) {
@@ -989,7 +1066,8 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 		}
 		uint64_t now = now_ms();
 
-		if (now - last_st >= 1000u) {
+		if (atomic_exchange_explicit(&app->state_dirty, 0, memory_order_acq_rel) ||
+		    now - last_st >= 1000u) {
 			write_status_file(app);
 			last_st = now;
 		}
@@ -1062,7 +1140,8 @@ static int run_offline_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_b
 
 		uint64_t now = now_ms();
 
-		if (now - last_st >= 1000u) {
+		if (atomic_exchange_explicit(&app->state_dirty, 0, memory_order_acq_rel) ||
+		    now - last_st >= 1000u) {
 			write_status_file(app);
 			last_st = now;
 		}
@@ -1092,13 +1171,19 @@ static int usage(void)
 		"  --rate MSPS           input capture rate: 40, 80, or 160 (default 80)\n"
 		"  --filter MHZ          analog filter width in MHz (default 80)\n"
 		"  --decim D             default VFO0 decimation 1..128 power of 2 (default 16)\n"
-		"  --offset-hz HZ        default VFO0 offset in Hz (default 0)\n"
+		"  --offset-hz HZ        default DDC/VFO0 offset in Hz (default 0)\n"
+		"  --out-rate HZ         initial IIOD narrowband output rate in Hz (default 2.5e6)\n"
+		"  --rf-lo-pinned        pin wideband RF LO (tune via DDC offset only)\n"
+		"  --legacy              enable legacy rtl_tcp + raw VFO TCP endpoints\n"
+		"  --no-legacy           disable legacy rtl_tcp + raw VFO TCP endpoints (default)\n"
 		"  --format FMT          default VFO0 format: cs16|cf32|cu8 (default cs16)\n"
 		"  --pump-cpu N          CPU core for DMA pump thread (default 1)\n"
 		"  --load CMD            firmware load command run before radio bring-up\n"
 		"  --eeprom PATH         calibration EEPROM file\n"
 		"  --status PATH         status JSON file\n"
 		"  --state PATH          shared radio state JSON file\n"
+		"  --sdr-state PATH      unified SDR state JSON file (default /run/w1700k/sdr-state.json)\n"
+		"  --sdr-lock PATH       unified SDR flock file (default /run/w1700k/sdr.lock)\n"
 		"  --port-file PATH      write bound HTTP port to PATH\n");
 	return 2;
 }
@@ -1132,6 +1217,9 @@ int main(int argc, char **argv)
 	unsigned def_decim = 16u;
 	double def_offset = 0.0;
 	enum ddc_fmt def_fmt = DDC_FMT_CS16;
+	int explicit_legacy = 0;
+	int explicit_no_legacy = 0;
+	int explicit_legacy_port = 0;
 
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
@@ -1139,6 +1227,20 @@ int main(int argc, char **argv)
 		if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
 			free(app);
 			return usage();
+		}
+		if (strcmp(a, "--legacy") == 0) {
+			explicit_legacy = 1;
+			explicit_no_legacy = 0;
+			continue;
+		}
+		if (strcmp(a, "--no-legacy") == 0) {
+			explicit_no_legacy = 1;
+			explicit_legacy = 0;
+			continue;
+		}
+		if (strcmp(a, "--rf-lo-pinned") == 0) {
+			app->rf_lo_pinned = 1;
+			continue;
 		}
 		if (i + 1 >= argc) {
 			say("%s needs a value", a);
@@ -1161,8 +1263,10 @@ int main(int argc, char **argv)
 			app->http_port = atoi(v);
 		} else if (strcmp(a, "--vfo-base-port") == 0) {
 			app->vfo_base_port = atoi(v);
+			explicit_legacy_port = 1;
 		} else if (strcmp(a, "--rtltcp-port") == 0) {
 			app->rtltcp_port = atoi(v);
+			explicit_legacy_port = 1;
 		} else if (strcmp(a, "--iiod-port") == 0) {
 			app->iiod_port = atoi(v);
 		} else if (strcmp(a, "--band") == 0) {
@@ -1191,6 +1295,15 @@ int main(int argc, char **argv)
 			def_decim = d;
 		} else if (strcmp(a, "--offset-hz") == 0) {
 			def_offset = strtod(v, NULL);
+		} else if (strcmp(a, "--out-rate") == 0 || strcmp(a, "--iiod-rate") == 0) {
+			double r = strtod(v, NULL);
+
+			if (!isfinite(r) || r <= 0.0 || r > 160e6) {
+				say("--out-rate out of range");
+				free(app);
+				return 2;
+			}
+			app->iiod_init_rate_hz = (uint32_t)llround(r);
 		} else if (strcmp(a, "--format") == 0) {
 			if (ddc_fmt_parse(v, &def_fmt) != 0) {
 				say("--format must be cs16, cf32, or cu8");
@@ -1205,6 +1318,10 @@ int main(int argc, char **argv)
 			snprintf(app->status_file, sizeof(app->status_file), "%s", v);
 		} else if (strcmp(a, "--state") == 0) {
 			snprintf(app->state_file, sizeof(app->state_file), "%s", v);
+		} else if (strcmp(a, "--sdr-state") == 0) {
+			snprintf(app->sdr_state_file, sizeof(app->sdr_state_file), "%s", v);
+		} else if (strcmp(a, "--sdr-lock") == 0) {
+			snprintf(app->sdr_lock_file, sizeof(app->sdr_lock_file), "%s", v);
 		} else if (strcmp(a, "--port-file") == 0) {
 			snprintf(app->port_file, sizeof(app->port_file), "%s", v);
 		} else if (strcmp(a, "--load") == 0) {
@@ -1215,6 +1332,15 @@ int main(int argc, char **argv)
 			return usage();
 		}
 	}
+	if (explicit_legacy)
+		app->legacy_endpoints = 1;
+	else if (explicit_no_legacy)
+		app->legacy_endpoints = 0;
+	else if (app->src_mode != DDC_SRC_RADIO && explicit_legacy_port)
+		app->legacy_endpoints = 1;
+	else
+		app->legacy_endpoints = 0;
+	app->ddc_offset_hz = def_offset;
 
 	if (app->band < 0 || app->band > 2 || !ddc_valid_lo_for_band(app->band, app->lo_hz)) {
 		say("invalid --band %d or --lo %.0f", app->band, app->lo_hz);
@@ -1244,28 +1370,31 @@ int main(int argc, char **argv)
 	sigaction(SIGUSR1, &sa_usr1, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
-	/* Initialize 4 VFO channels & TCP/UDP sockets */
+	/* Initialize 4 VFO channels & legacy TCP/UDP sockets (opt-in via --legacy) */
 	for (int i = 0; i < DDC_MAX_VFOS; i++) {
 		struct ddc_vfo_chan *v = &app->vfos[i];
 
 		v->id = i;
-		v->enabled = (i == 0) ? 1 : 0;
+		v->enabled = (app->legacy_endpoints && i == 0) ? 1 : 0;
 		v->offset_hz = (i == 0) ? def_offset : 0.0;
 		v->decim = def_decim;
 		v->fmt = def_fmt;
 		v->listen_fd = -1;
-		v->udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		v->udp_fd = -1;
 		for (int c = 0; c < DDC_MAX_CLIENTS_PER_VFO; c++)
 			ddc_tcp_client_reset(&v->clients[c], -1);
 		ddc_dsp_init(&v->dsp, app->fs_in, v->offset_hz, v->decim, v->fmt);
-		int req_p = (app->vfo_base_port > 0) ? (app->vfo_base_port + i) : 0;
-		int bound_p = 0;
+		if (app->legacy_endpoints) {
+			v->udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+			int req_p = (app->vfo_base_port > 0) ? (app->vfo_base_port + i) : 0;
+			int bound_p = 0;
 
-		v->listen_fd = open_tcp_listener(app->listen_addr, req_p, &bound_p);
-		v->tcp_port = bound_p;
+			v->listen_fd = open_tcp_listener(app->listen_addr, req_p, &bound_p);
+			v->tcp_port = bound_p;
+		}
 	}
 
-	/* Initialize rtl_tcp listener */
+	/* Initialize rtl_tcp listener (legacy opt-in via --legacy) */
 	app->rtltcp.listen_fd = -1;
 	ddc_tcp_client_reset(&app->rtltcp.client, -1);
 	app->rtltcp.center_hz = (uint64_t)llround(app->lo_hz);
@@ -1273,7 +1402,7 @@ int main(int argc, char **argv)
 
 	app->rtltcp.sample_rate_hz = (uint32_t)llround(app->fs_in / (double)rtl_dec);
 	ddc_dsp_init(&app->rtltcp.dsp, app->fs_in, 0.0, rtl_dec, DDC_FMT_CU8);
-	if (app->rtltcp_port > 0 || app->src_mode != DDC_SRC_RADIO) {
+	if (app->legacy_endpoints && (app->rtltcp_port > 0 || app->src_mode != DDC_SRC_RADIO)) {
 		int bp = 0;
 
 		app->rtltcp.listen_fd = open_tcp_listener(app->listen_addr, app->rtltcp_port, &bp);
@@ -1305,6 +1434,12 @@ int main(int argc, char **argv)
 	}
 
 	atomic_store(&app->stopping, 1);
+	{
+		struct sdr_state_paths sp;
+
+		sdr_state_paths_resolve(&sp, app->sdr_state_file, app->sdr_lock_file);
+		(void)sdr_state_daemon_release(&sp, "libiio");
+	}
 	iiod_stop(app);
 	if (http_ok)
 		pthread_join(http_thr, NULL);

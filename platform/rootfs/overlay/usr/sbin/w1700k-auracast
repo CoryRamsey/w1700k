@@ -21,6 +21,7 @@ DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
 SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
 RADAR=${W1700K_RADAR:-/usr/sbin/w1700k-radar}
 DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
+SOAPYREMOTE=${W1700K_SOAPYREMOTE:-/usr/sbin/w1700k-soapyremote}
 FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 ISM=${W1700K_ISM:-/usr/sbin/w1700k-ism}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
@@ -91,7 +92,7 @@ EOF
 running() { pidof "$DAEMON" > /dev/null 2>&1; }
 
 radio_busy_other() {
-	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-ddcd w1700k-fpvd w1700k-ismd w1700k-sdrd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
+	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-ddcd w1700k-soapyremoted w1700k-fpvd w1700k-ismd w1700k-sdrd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
 	if [ -r "$STATE" ]; then
 		grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
@@ -100,6 +101,7 @@ radio_busy_other() {
 		grep -q '"session"[[:space:]]*:[[:space:]]*"spectrum"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"radar"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"ddc"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"soapyremote"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"fpv"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"ism"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"sdr"' "$STATE" 2>/dev/null && return 0
@@ -149,7 +151,7 @@ stop() {
 }
 
 start() {
-	for svc in "$SNIFFER" "$ELRS" "$ESB" "$DRONEID" "$SPECTRUM" "$RADAR" "$DDC" "$FPV" "$ISM" "$SDR" "$TX"; do
+	for svc in "$SNIFFER" "$ELRS" "$ESB" "$DRONEID" "$SPECTRUM" "$RADAR" "$DDC" "$SOAPYREMOTE" "$FPV" "$ISM" "$SDR" "$TX"; do
 		if [ -x "$svc" ]; then
 			"$svc" stop || die "could not stop $svc"
 		fi

@@ -23,6 +23,9 @@
                                     what is in the air around the LO, from the radio's own DSP
                                     core beside the stream that runs: per bin and per Wi-Fi
                                     channel, how strong and what share of the time (occupancy.py)
+    w1700k sdr status|start|tune|stop ...
+                                    unified 3-tier SDR control (libiio / soapyremote / wideband)
+                                    with shared WebUI <-> SSH state and interleaved DDC
     w1700k serve [--packing P]      JSON requests on stdin, replies and events on stdout
     w1700k push [--from DIR] [--to DIR]
                                     development: copy a fresh driver and clients to the unit
@@ -34,6 +37,7 @@ import argparse
 import json
 from dataclasses import replace
 import re
+import shlex
 import signal
 import sys
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
@@ -67,6 +71,75 @@ def frequency(text):
         return int((Decimal(match.group(1)) * scale).to_integral_value(ROUND_HALF_EVEN))
     except InvalidOperation:
         raise argparse.ArgumentTypeError(f'not a frequency: {text}')
+
+
+def signed_frequency(text):
+    """Signed Hz from '-5M', '+2.5M', '0', '-1500000'."""
+    match = re.fullmatch(r'\s*([+-]?[0-9.]+(?:e[0-9]+)?)\s*([kKmMgG]?)(?:[hH][zZ])?\s*', text)
+    if not match:
+        raise argparse.ArgumentTypeError(f'not a signed frequency: {text}')
+    scale = {'': 1, 'k': 10 ** 3, 'm': 10 ** 6, 'g': 10 ** 9}[match.group(2).lower()]
+    try:
+        return int((Decimal(match.group(1)) * scale).to_integral_value(ROUND_HALF_EVEN))
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(f'not a signed frequency: {text}')
+
+
+def sdr_command(config, args, unit=None):
+    """`w1700k sdr ...`: unified 3-tier SDR control delegated over SSH to on-unit `w1700k-sdrctl`."""
+    own_unit = unit is None
+    if unit is None:
+        unit = Unit(config.unit)
+    try:
+        argv = ['/usr/sbin/w1700k-sdrctl', args.sdr_cmd]
+        if args.sdr_cmd == 'start':
+            argv.append(args.tier)
+        argv += ['--owner', 'ssh']
+        if getattr(args, 'json', False):
+            argv.append('--json')
+        if getattr(args, 'force', False):
+            argv.append('--force')
+        if args.sdr_cmd in ('start', 'tune'):
+            if args.band is not None:
+                argv += ['--band', str(args.band)]
+            if args.freq is not None:
+                argv += ['--freq', str(args.freq)]
+            if args.rf_lo is not None:
+                argv += ['--rf-lo', str(args.rf_lo)]
+            if args.ddc is not None:
+                argv += ['--ddc', str(args.ddc)]
+            if args.rate is not None:
+                argv += ['--rate', str(args.rate)]
+            if getattr(args, 'rf_lo_pin', False):
+                argv.append('--rf-lo-pin')
+            if getattr(args, 'no_rf_lo_pin', False):
+                argv.append('--no-rf-lo-pin')
+        if args.sdr_cmd == 'start':
+            if args.packing:
+                argv += ['--packing', args.packing]
+            if args.dst_ip:
+                argv += ['--dst-ip', args.dst_ip]
+            if args.link_mbps is not None:
+                argv += ['--link-mbps', str(args.link_mbps)]
+            if args.iface:
+                argv += ['--iface', args.iface]
+            if args.legacy:
+                argv.append('--legacy')
+        cmd = ' '.join(shlex.quote(a) for a in argv)
+        res = unit.run(cmd, timeout=60)
+        if res.stdout:
+            sys.stdout.write(res.stdout.decode(errors='replace'))
+            sys.stdout.flush()
+        if res.stderr:
+            sys.stderr.write(res.stderr.decode(errors='replace'))
+            sys.stderr.flush()
+        return int(res.returncode)
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f'w1700k sdr {args.sdr_cmd}: {exc}', file=sys.stderr)
+        return 1
+    finally:
+        if own_unit:
+            unit.close()
 
 
 def _print_event(event):
@@ -159,6 +232,7 @@ def build_parser():
     sub = ap.add_subparsers(dest='command', required=True)
     p = sub.add_parser('load', help='load our firmware and bring the radio up')
     p.add_argument('--band', type=int, choices=(0, 1, 2), help='band to capture afterwards')
+    p.add_argument('--force', action='store_true', help='take over even if WebUI/SSH holds an active SDR session')
     p = sub.add_parser('band', help='capture another band, sample rate or LO')
     p.add_argument('band', type=int, choices=(0, 1, 2))
     p.add_argument('--rate', choices=RATE_CHOICES, help='Msps; 640/2: band 2 at 640 Msps, every other sample')
@@ -168,6 +242,7 @@ def build_parser():
                    help='set the packing by hand, instead of the one the sample rate and the link give')
     p.add_argument('--channels', type=int, choices=(1, 2), default=1,
                    help='2: two receive chains of the band (0 and 1), sampled together, each at the sample rate')
+    p.add_argument('--force', action='store_true', help='take over even if WebUI/SSH holds an active SDR session')
     sub.add_parser('stop', help='stop streaming')
     p = sub.add_parser('status', help='print the receiver state')
     p.add_argument('--rf', action='store_true', help="also read the active band's RF registers")
@@ -200,6 +275,38 @@ def build_parser():
     p.add_argument('--threshold', type=float, default=occupancy.THRESHOLD_DB,
                    help='dB above the noise floor from which a bin is busy')
     p.add_argument('--keep', action='store_true', help='leave it running afterwards')
+    p = sub.add_parser('sdr', help='unified 3-tier SDR control (libiio / soapyremote / wideband) with interleaved DDC')
+    sdr_sub = p.add_subparsers(dest='sdr_cmd', required=True)
+    q = sdr_sub.add_parser('status', help='show live unified SDR state (shared with WebUI)')
+    q.add_argument('--json', action='store_true', help='emit raw JSON')
+    q = sdr_sub.add_parser('start', help='start one of the 3 SDR streaming tiers')
+    q.add_argument('tier', choices=('libiio', 'soapyremote', 'wideband'))
+    q.add_argument('--band', type=int, choices=(0, 1, 2))
+    q.add_argument('--freq', '--center', dest='freq', type=frequency, help='effective center frequency (Hz, M, G)')
+    q.add_argument('--rf-lo', dest='rf_lo', type=frequency, help='pin wideband RF LO (Hz, M, G)')
+    q.add_argument('--ddc', '--offset', dest='ddc', type=signed_frequency, help='signed DDC offset from RF LO (Hz, M)')
+    q.add_argument('--rate', type=frequency, help='requested sample rate (<=20M auto-engages DDC on libiio/soapyremote)')
+    q.add_argument('--rf-lo-pin', dest='rf_lo_pin', action='store_true', help='keep RF LO pinned while retuning DDC')
+    q.add_argument('--packing', choices=PACKINGS, help='wideband packing schedule (wideband tier only)')
+    q.add_argument('--dst-ip', dest='dst_ip', help='wideband UDP destination IP (wideband tier only)')
+    q.add_argument('--link-mbps', dest='link_mbps', type=int, help='wideband link speed Mbps')
+    q.add_argument('--iface', help='wideband export interface (e.g. eth1)')
+    q.add_argument('--legacy', action='store_true', help='opt-in legacy rtl_tcp/raw VFO ports on libiio tier')
+    q.add_argument('--force', action='store_true', help='take over even if WebUI or another radio service holds the radio')
+    q.add_argument('--json', action='store_true', help='emit raw JSON')
+    q = sdr_sub.add_parser('tune', help='live tune active SDR tier (glitch-free DDC offset when inside span)')
+    q.add_argument('--band', type=int, choices=(0, 1, 2))
+    q.add_argument('--freq', '--center', dest='freq', type=frequency, help='effective center frequency (Hz, M, G)')
+    q.add_argument('--rf-lo', dest='rf_lo', type=frequency, help='wideband RF LO (Hz, M, G)')
+    q.add_argument('--ddc', '--offset', dest='ddc', type=signed_frequency, help='signed DDC offset from RF LO (Hz, M)')
+    q.add_argument('--rate', type=frequency, help='requested sample rate')
+    q.add_argument('--rf-lo-pin', dest='rf_lo_pin', action='store_true')
+    q.add_argument('--no-rf-lo-pin', '--unpin-rf-lo', dest='no_rf_lo_pin', action='store_true')
+    q.add_argument('--force', action='store_true')
+    q.add_argument('--json', action='store_true', help='emit raw JSON')
+    q = sdr_sub.add_parser('stop', help='stop active SDR tier')
+    q.add_argument('--force', action='store_true', help='stop even if owned by WebUI')
+    q.add_argument('--json', action='store_true', help='emit raw JSON')
     p = sub.add_parser('serve', help='JSON control protocol on stdin/stdout')
     p.add_argument('--packing', choices=PACKINGS,
                    help="set every stream's packing by hand (as export.packing in the configuration)")
@@ -248,6 +355,8 @@ def main(argv=None):
         return radio_command(config, args)
     if args.command == 'gps':
         return gps_command(config, args)
+    if args.command == 'sdr':
+        return sdr_command(config, args)
     if args.command == 'serve':
         if args.packing:
             config = replace(config, export=replace(config.export, packing=args.packing))
@@ -269,12 +378,12 @@ def main(argv=None):
 def run_command(controller, args):
     command = args.command
     if command == 'load':
-        controller.load(args.band)
+        controller.load(args.band, force=getattr(args, 'force', False))
     elif command == 'band':
         rate, capture = RATE_CHOICES.get(args.rate, (None, None))
         controller.configure(args.band, rate, args.lo, capture)
     elif command == 'start':
-        controller.start(args.packing, args.channels)
+        controller.start(args.packing, args.channels, force=getattr(args, 'force', False))
     elif command == 'stop':
         controller.stop()
     elif command == 'status':

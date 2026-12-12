@@ -58,6 +58,7 @@ from .service import announce_channels
 from .unit import Unit
 
 STATE_FILE = '/tmp/w1700k-state.json'
+SDR_STATE_FILE = '/run/w1700k/sdr-state.json'
 # The unit's boot id, its uptime in seconds, then the state file: what a controller follows.
 READ_STATE = f'cat /proc/sys/kernel/random/boot_id; cut -d" " -f1 /proc/uptime; cat {STATE_FILE} 2>/dev/null; true'
 # Another session's long operation is waited for this long, and believed for as long: a session
@@ -67,7 +68,7 @@ BUSY_WAIT = 120.0
 # every second). `load()` takes over immediately because Radio.replace_module() stops them; other
 # operations refuse immediately rather than stalling for BUSY_WAIT and colliding.
 SNIFFER_SESSIONS = frozenset({'sniffer', 'elrs', 'esb', 'droneid', 'spectrum', 'radar', 'sdr', 'tx',
-                              'ddc', 'fpv', 'auracast', 'ism'})
+                              'ddc', 'soapyremote', 'fpv', 'auracast', 'ism'})
 BANDS = (0, 1, 2)
 DEFAULT_BAND = 1
 PACKINGS = config.PACKINGS
@@ -160,6 +161,9 @@ class Controller:
         self.busy_other = None            # another session's long operation, and when it began
         self._busy_other_since = None     # (the unit's uptime)
         self._busy_is_sniffer = False     # True when an on-unit sniffer daemon holds the radio
+        self.sdr_state = None             # unified /run/w1700k/sdr-state.json snapshot, when present
+        self._host_sdr_owned = False      # True while this controller owns the unified SDR state
+        self._host_sdr_started_ms = 0
         self.busy = None
         self.error = None
         self._reset()
@@ -189,7 +193,7 @@ class Controller:
 
     def state(self):
         cfg, rfs = self.bands[self.band], self.rf[self.band]
-        return {
+        out = {
             'busy': self.busy or self.busy_other,
             'radio': {'loaded': self.loaded, 'band': self.band, 'rf_band': cfg.rf_band, 'lo_hz': cfg.lo_hz,
                       'sample_rate': cfg.sample_rate, 'capture_rate': cfg.capture_rate,
@@ -202,6 +206,9 @@ class Controller:
                        filter_follows_rate=self.filter_follows_rate, relocks=self.relocks[self.band]),
             'error': self.error,
         }
+        if self.sdr_state is not None:
+            out['sdr'] = self.sdr_state
+        return out
 
     def _changed(self):
         self.snapshot = self.state()
@@ -252,8 +259,14 @@ class Controller:
         except ValueError:
             pass
         if boot_id == self.boot_id and saved == self._seen:
+            new_sdr = self._read_sdr_state()
+            changed_sdr = new_sdr != self.sdr_state
+            self.sdr_state = new_sdr
             if self.busy_other and not self._busy_fresh():      # that session went away mid-operation
                 self.busy_other = None
+                self._changed()
+                return True
+            if changed_sdr:
                 self._changed()
                 return True
             return False
@@ -261,10 +274,12 @@ class Controller:
             self._log('warn', 'the unit has rebooted: its radio is not loaded')
             self._close_ctl()
             self._reset()
+            self._host_sdr_owned = False
         elif not saved and self.loaded:
             self._close_ctl()
             self._reset()
         self.boot_id, self._seen = boot_id, saved
+        self.sdr_state = self._read_sdr_state()
         self.busy_other = None
         self._busy_is_sniffer = False
         try:
@@ -275,6 +290,169 @@ class Controller:
             self._log('warn', 'ignoring an unreadable receiver state on the unit')
         self._changed()
         return True
+
+    def _read_sdr_state(self):
+        """Read unified /run/w1700k/sdr-state.json when present on the unit."""
+        try:
+            raw = self.unit.read(SDR_STATE_FILE, missing_ok=True)
+        except Exception:
+            return None
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if self.boot_id and data.get('boot_id') and data.get('boot_id') != self.boot_id:
+            return None
+        return data
+
+    def _sdr_conflict_reason(self):
+        """Non-None reason when another control surface (WebUI or SSH) holds an active SDR lease."""
+        st = self.sdr_state
+        if not isinstance(st, dict):
+            return None
+        is_active = bool(st.get('active')) or st.get('state') in ('starting', 'ready', 'streaming', 'running')
+        if not is_active:
+            return None
+        owner = st.get('owner')
+        tier = st.get('tier')
+        if owner in ('webui', 'ssh') and tier in ('libiio', 'soapyremote', 'wideband'):
+            daemon = st.get('daemon') or tier
+            return (f'SDR is in use by {owner} ({tier} / {daemon}); '
+                    'pass --force to take over or run `w1700k sdr stop`')
+        return None
+
+    def _publish_sdr_state(self, running):
+        """Publish host-driven wideband stream state in canonical sdr_state.h schema to /run/w1700k/sdr-state.json."""
+        cfg, rfs = self.bands[self.band], self.rf[self.band]
+        lo_hz = int(rfs.get('lo_hz') or cfg.lo_hz)
+        rate_hz = int(cfg.sample_rate)
+        now_ms = int(time.time() * 1000)
+        filter_mhz = int(rfs.get('filter_mhz') or DEFAULT_FILTER_MHZ)
+        gain_mode = 'agc' if rfs.get('agc', True) else 'manual'
+        lna = -1 if rfs.get('lna') is None else int(rfs['lna'])
+        lpf = 0 if rfs.get('lpf') is None else int(rfs['lpf'])
+        if running:
+            bps = 0
+            if self.packing:
+                try:
+                    bps = int(round(wire_rate(self.packing, rate_hz, self.config.export.piece)))
+                except Exception:
+                    bps = 0
+            if not self._host_sdr_owned or self._host_sdr_started_ms <= 0:
+                self._host_sdr_started_ms = now_ms
+            payload = {
+                'schema': 1,
+                'boot_id': self.boot_id or '',
+                'state': 'streaming',
+                'active': True,
+                'tier': 'wideband',
+                'daemon': 'mt7996-stream',
+                'owner': 'host',
+                'owner_detail': 'host',
+                'owner_pid': 0,
+                'daemon_pid': 0,
+                'non_sdr_service': None,
+                'band': self.band,
+                'rf_lo_hz': lo_hz,
+                'rf_rate_hz': rate_hz,
+                'filter_mhz': filter_mhz,
+                'gain_mode': gain_mode,
+                'lna': lna,
+                'lpf': lpf,
+                'ddc': {
+                    'engaged': False,
+                    'auto': False,
+                    'bypassed': True,
+                    'rf_lo_hz': lo_hz,
+                    'offset_hz': 0,
+                    'center_hz': lo_hz,
+                    'out_rate_hz': rate_hz,
+                    'decim': 1,
+                    'rf_lo_pinned': False,
+                },
+                'endpoint': {
+                    'protocol': 'wideband-udp',
+                    'port': int(self.config.export.port),
+                    'transport': 'udp',
+                    'packing': self.packing or 'auto',
+                    'dst_ip': self.config.export.dst_ip,
+                    'iface': self.config.export.interface,
+                    'link_mbps': int(self.link_mbps or 0),
+                    'mtu': 0,
+                },
+                'legacy_endpoints': False,
+                'clients': 1,
+                'throughput_bps': bps,
+                'bytes_tx': 0,
+                'drops': 0,
+                'error': '',
+                'started_at_ms': self._host_sdr_started_ms,
+                'updated_at_ms': now_ms,
+            }
+            self._host_sdr_owned = True
+        else:
+            if not self._host_sdr_owned:
+                return
+            payload = {
+                'schema': 1,
+                'boot_id': self.boot_id or '',
+                'state': 'idle',
+                'active': False,
+                'tier': None,
+                'daemon': None,
+                'owner': 'none',
+                'owner_detail': '',
+                'owner_pid': 0,
+                'daemon_pid': 0,
+                'non_sdr_service': None,
+                'band': self.band,
+                'rf_lo_hz': lo_hz,
+                'rf_rate_hz': rate_hz,
+                'filter_mhz': filter_mhz,
+                'gain_mode': gain_mode,
+                'lna': lna,
+                'lpf': lpf,
+                'ddc': {
+                    'engaged': False,
+                    'auto': False,
+                    'bypassed': False,
+                    'rf_lo_hz': lo_hz,
+                    'offset_hz': 0,
+                    'center_hz': lo_hz,
+                    'out_rate_hz': rate_hz,
+                    'decim': 1,
+                    'rf_lo_pinned': False,
+                },
+                'endpoint': {
+                    'protocol': None,
+                    'port': 0,
+                    'transport': None,
+                    'packing': None,
+                    'dst_ip': '',
+                    'iface': '',
+                    'link_mbps': 0,
+                    'mtu': 0,
+                },
+                'legacy_endpoints': False,
+                'clients': 0,
+                'throughput_bps': 0,
+                'bytes_tx': 0,
+                'drops': 0,
+                'error': '',
+                'started_at_ms': 0,
+                'updated_at_ms': now_ms,
+            }
+            self._host_sdr_owned = False
+            self._host_sdr_started_ms = 0
+        self.sdr_state = payload
+        try:
+            self.unit.push((json.dumps(payload) + '\n').encode('utf-8'), SDR_STATE_FILE)
+        except Exception as exc:
+            self._log('warn', f'unified SDR state was not saved: {exc}')
 
     def _busy_fresh(self):
         if self._busy_is_sniffer:
@@ -317,14 +495,14 @@ class Controller:
 
     # --- operations ---
 
-    def run(self, busy, operation, *args):
+    def run(self, busy, operation, *args, force=False):
         """Run one operation with the busy flag set and errors recorded in the state. A request
         that is refused (Refused: the receiver stays as it was) is logged, not recorded: the
         state's error is what is wrong with the receiver, and it keeps the one it had."""
         before = self.error
         had_sniffer = False
         try:
-            had_sniffer = self._wait_turn(allow_sniffer_takeover=(busy == 'loading'))
+            had_sniffer = self._wait_turn(allow_sniffer_takeover=(busy == 'loading'), force=force, busy=busy)
         except Refused as exc:
             self._log('error', str(exc))
             raise
@@ -357,10 +535,14 @@ class Controller:
                     self._log('warn', f'the receiver state was not saved: {exc}')
             self._changed()
 
-    def _wait_turn(self, allow_sniffer_takeover=False):
+    def _wait_turn(self, allow_sniffer_takeover=False, force=False, busy=None):
         """The receiver as the unit holds it now, once no other session is in the middle of a long
         operation on it. Returns True if an on-unit sniffer is being taken over by load()."""
         self._follow()
+        if not force and busy in ('loading', 'starting'):
+            conflict = self._sdr_conflict_reason()
+            if conflict:
+                raise Refused(conflict)
         if self.busy_other and self._busy_is_sniffer:
             if allow_sniffer_takeover:
                 self.busy_other = None
@@ -394,9 +576,9 @@ class Controller:
             return self.radio.unit_firmware()
         return firmware.load(directory)
 
-    def load(self, band=None):
+    def load(self, band=None, force=False):
         """Download our firmware and bring the radio up from cold, every band at its LO and sample rate."""
-        return self.run('loading', self._load, band)
+        return self.run('loading', self._load, band, force=force)
 
     def configure(self, band, sample_rate=None, lo_hz=None, capture_rate=None):
         """Capture `band`, optionally at another sample rate (RATE) and LO (TUNE); what is not given
@@ -413,7 +595,7 @@ class Controller:
         self._check_lock_range(band, cfg.lo_hz)
         return self.run('configuring', self._configure, cfg)
 
-    def start(self, packing=None, channels=1):
+    def start(self, packing=None, channels=1, force=False):
         """Start streaming; `packing` sets it by hand, as export.packing does for every stream.
         `channels` 2 streams two receive chains of the band (chains 0 and 1, the radio's two
         capture paths), sampled at the same instants, each at the band's sample rate: together
@@ -423,7 +605,7 @@ class Controller:
             raise ValueError(f'packing: one of {", ".join(PACKINGS)}')
         if channels not in (1, 2):
             raise ValueError('channels: 1 or 2')
-        return self.run('starting', self._start, packing, channels)
+        return self.run('starting', self._start, packing, channels, force=force)
 
     def stop(self):
         return self.run('stopping', self._stop_asked)
@@ -587,6 +769,8 @@ class Controller:
         self.rf[b]['lo_hz'] = actual
         self.bands[b] = replace(self.bands[b], lo_hz=actual)
         self._save()
+        if self._host_sdr_owned and self.packing:
+            self._publish_sdr_state(True)
         return True
 
     def _check_lock_range(self, band, hz):
@@ -643,6 +827,8 @@ class Controller:
         self.bands[b] = replace(self.bands[b], lo_hz=actual)
         self.synth_locked[b] = True
         self._save()
+        if self._host_sdr_owned and self.packing:
+            self._publish_sdr_state(True)
 
     def _check_locks(self):
         """Every band's synthesizer lock; an unlocked band is an error that only a power cycle
@@ -755,11 +941,19 @@ class Controller:
         self._close_ctl()
         fw = self._firmware()
         eeprom = self._eeprom()
+        had_sdr_lease = bool(
+            isinstance(self.sdr_state, dict)
+            and (self.sdr_state.get('active')
+                 or self.sdr_state.get('state') in ('starting', 'ready', 'streaming', 'running'))
+        )
         self._sniffer_taken_over = True
         self.loaded, self.bands_ready, self.lo_lock = False, [], {}
         self._save()
         self._progress('loading our firmware', 0.0)
         wm.load(self.radio, fw, self.config.unit.module, self.config.unknown_rom)
+        if had_sdr_lease:
+            self._host_sdr_owned = True
+            self._publish_sdr_state(False)
         self._save()  # re-assert loading lock after replace_module() stops any sniffer
         w = self._wm()
         w.wait_running()
@@ -927,6 +1121,7 @@ class Controller:
         except Exception:
             self._abort_start()
             raise
+        self._publish_sdr_state(True)
         self._check_locks()
 
     def _wait_producer(self):
@@ -999,6 +1194,7 @@ class Controller:
             result = Result(0, 0, 0.0, False, None)
         self.packing = self.packing_manual = None
         self._save()
+        self._publish_sdr_state(False)
         return result
 
     def _rf_session(self):

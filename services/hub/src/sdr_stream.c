@@ -40,6 +40,8 @@
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
+#define SDR_STATE_IMPLEMENTATION
+#include "sdr_state.h"
 #include "w1700k_sdr.h"
 
 #define STREAM_SECONDS_STR "604800"
@@ -64,6 +66,8 @@ struct sdr_opts {
 	const char *packing;
 	const char *status_path;
 	const char *state_path;
+	const char *sdr_state_path;
+	const char *sdr_lock_path;
 	const char *hold_path;
 	const char *net_dir;
 	int port;
@@ -508,6 +512,53 @@ static void json_escape(const char *s, char *out, size_t cap)
 	out[w] = '\0';
 }
 
+static void publish_unified_sdr_state(const struct sdr_opts *o, const char *state,
+				      const char *packing, const char *transport,
+				      int link_mbps, int mtu, const char *err)
+{
+	if (o->dry_run && (!o->sdr_state_path || !o->sdr_state_path[0]))
+		return;
+	struct sdr_state_paths sp;
+	struct sdr_live_state u;
+
+	sdr_state_paths_resolve(&sp, o->sdr_state_path, o->sdr_lock_path);
+	sdr_state_init_idle(&u);
+	snprintf(u.state, sizeof(u.state), "%.23s", state ? state : "streaming");
+	u.active = (strcmp(u.state, "error") != 0 && strcmp(u.state, "stopped") != 0);
+	snprintf(u.tier, sizeof(u.tier), "wideband");
+	snprintf(u.daemon, sizeof(u.daemon), "w1700k-sdrd");
+	u.band = o->band;
+	u.rf_lo_hz = o->lo_hz;
+	u.rf_rate_hz = (uint64_t)o->rate_msps * 1000000ull;
+	u.filter_mhz = o->filter_mhz;
+	snprintf(u.gain_mode, sizeof(u.gain_mode), "%s", o->agc ? "agc" : "manual");
+	u.lna = o->agc ? -1 : o->lna;
+	u.lpf = o->agc ? 0 : o->lpf;
+	/* Wideband Tier 3 transparently bypasses DDC. */
+	u.ddc.engaged = 0;
+	u.ddc.auto_engaged = 0;
+	u.ddc.bypassed = 1;
+	u.ddc.rf_lo_hz = o->lo_hz;
+	u.ddc.offset_hz = 0;
+	u.ddc.center_hz = o->lo_hz;
+	u.ddc.out_rate_hz = u.rf_rate_hz;
+	u.ddc.decim = 1u;
+	u.ddc.rf_lo_pinned = 0;
+	snprintf(u.endpoint.protocol, sizeof(u.endpoint.protocol), "wideband-udp");
+	u.endpoint.port = o->port;
+	snprintf(u.endpoint.transport, sizeof(u.endpoint.transport), "%.31s", transport ? transport : "");
+	snprintf(u.endpoint.packing, sizeof(u.endpoint.packing), "%.15s", packing ? packing : "");
+	snprintf(u.endpoint.dst_ip, sizeof(u.endpoint.dst_ip), "%.47s", o->dst_ip ? o->dst_ip : "");
+	snprintf(u.endpoint.iface, sizeof(u.endpoint.iface), "%.31s", o->iface ? o->iface : "");
+	u.endpoint.link_mbps = link_mbps;
+	u.endpoint.mtu = mtu;
+	u.clients = (strcmp(u.state, "streaming") == 0) ? 1 : 0;
+	if (strcmp(u.state, "streaming") == 0 && packing && packing[0])
+		u.throughput_bps = (uint64_t)llround(wire_rate_bps(packing, o->rate_msps, o->piece));
+	snprintf(u.error, sizeof(u.error), "%.191s", err ? err : "");
+	(void)sdr_state_daemon_publish(&sp, &u);
+}
+
 static void write_status(const struct sdr_opts *o, const char *state, const char *packing,
 			 const char *transport, int link_mbps, int mtu, int eff_piece, const char *err)
 {
@@ -519,7 +570,7 @@ static void write_status(const struct sdr_opts *o, const char *state, const char
 		 "\"rate_msps\":%d,\"filter_mhz\":%d,\"packing\":\"%s\",\"packing_req\":\"%s\","
 		 "\"transport\":\"%s\",\"iface\":\"%s\",\"src_ip\":\"%s\",\"dst_ip\":\"%s\","
 		 "\"port\":%d,\"ports\":%d,\"piece\":%d,\"link_mbps\":%d,\"link_mbps_cap\":%d,"
-		 "\"mtu\":%d,\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d}\n",
+		 "\"mtu\":%d,\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"ddc_bypassed\":true}\n",
 		 state, e_esc, o->band, (unsigned long long)o->lo_hz, o->rate_msps, o->filter_mhz,
 		 packing ? packing : "", o->packing ? o->packing : "auto",
 		 transport ? transport : "",
@@ -527,6 +578,7 @@ static void write_status(const struct sdr_opts *o, const char *state, const char
 		 link_mbps, o->link_mbps_cap, mtu, o->agc ? "agc" : "fixed",
 		 o->agc ? -1 : o->lna, o->agc ? -1 : o->lpf);
 	write_file_atomic(o->status_path, buf);
+	publish_unified_sdr_state(o, state, packing, transport, link_mbps, mtu, err);
 }
 
 static void publish_state(const struct sdr_opts *o, const char *packing, int link_mbps, const int locked[3])
@@ -975,6 +1027,10 @@ static int parse_args(int argc, char **argv, struct sdr_opts *o)
 		} else if (!strcmp(a, "--state")) {
 			o->state_path = v;
 			o->state_given = 1;
+		} else if (!strcmp(a, "--sdr-state")) {
+			o->sdr_state_path = v;
+		} else if (!strcmp(a, "--sdr-lock")) {
+			o->sdr_lock_path = v;
 		} else if (!strcmp(a, "--hold")) {
 			o->hold_path = v;
 		} else {
@@ -1319,5 +1375,11 @@ int main(int argc, char **argv)
 	}
 	if (o.status_path)
 		unlink(o.status_path);
+	{
+		struct sdr_state_paths sp;
+
+		sdr_state_paths_resolve(&sp, o.sdr_state_path, o.sdr_lock_path);
+		(void)sdr_state_daemon_release(&sp, "wideband");
+	}
 	return 0;
 }

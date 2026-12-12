@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "soapy_radio.h"
+#include "ddc_decim.h"
 #include "hw/mt7996/probe_page.h"
 #include "radio.h"
 #include "radio/radio_cmd.h"
@@ -55,23 +56,6 @@ static uint32_t rate_to_bw_class(double rate_hz)
 	if (rate_hz >= 60e6)
 		return 1U;	/* 80 Msps (BW40) */
 	return 0U;		/* 40 Msps (BW20) */
-}
-
-static double snap_rate(double rate_hz)
-{
-	static const double rates[] = { 40e6, 80e6, 160e6, 320e6 };
-	double best = rates[0];
-	double best_d = fabs(rate_hz - best);
-
-	for (size_t i = 1; i < sizeof(rates) / sizeof(rates[0]); i++) {
-		double d = fabs(rate_hz - rates[i]);
-
-		if (d < best_d) {
-			best_d = d;
-			best = rates[i];
-		}
-	}
-	return best;
 }
 
 static double snap_bw(double bw_hz)
@@ -416,10 +400,37 @@ void soapy_radio_init(struct soapy_radio *r, const struct soapy_radio_cfg *cfg)
 	r->kernel_export_raw_cs16 = cfg->kernel_export_raw_cs16;
 	r->mock_tone_hz = cfg->mock_tone_hz;
 
-	r->band = 0;
-	r->lo_hz = k_band_def[0];
+	int b = (cfg->init_band >= 0 && cfg->init_band < SOAPY_RADIO_BANDS) ? cfg->init_band : 0;
+
+	r->band = b;
+	r->lo_hz = (cfg->init_rf_lo_hz > 0.0 && isfinite(cfg->init_rf_lo_hz) &&
+		    band_for_freq(b, cfg->init_rf_lo_hz) >= 0)
+		   ? cfg->init_rf_lo_hz : k_band_def[b];
+	if (cfg->init_rf_lo_hz > 0.0 && band_for_freq(b, cfg->init_rf_lo_hz) >= 0)
+		r->band = band_for_freq(b, cfg->init_rf_lo_hz);
 	r->rate_hz = 40e6;
 	r->bw_hz = 40e6;
+	r->ddc_engaged = false;
+	r->ddc_auto = false;
+	r->rf_lo_pinned = cfg->init_rf_lo_pinned;
+	r->ddc_offset_hz = 0.0;
+	r->ddc_decim = 1u;
+	r->out_rate_hz = 40e6;
+	atomic_store_explicit(&r->ddc_gen, 1u, memory_order_relaxed);
+	if (cfg->init_rate_hz > 0.0 || fabs(cfg->init_ddc_offset_hz) > 1.0) {
+		struct ddc_rate_plan plan;
+		double req_r = (cfg->init_rate_hz > 0.0) ? cfg->init_rate_hz : 40e6;
+
+		if (ddc_plan_rate(req_r, cfg->init_ddc_offset_hz, 0.0, 0, &plan) == 0) {
+			r->rate_hz = plan.rf_rate_hz;
+			r->bw_hz = plan.rf_rate_hz;
+			r->ddc_engaged = (plan.engaged != 0);
+			r->ddc_auto = (plan.auto_engaged != 0);
+			r->ddc_offset_hz = plan.offset_hz;
+			r->ddc_decim = plan.decim;
+			r->out_rate_hz = plan.out_rate_hz;
+		}
+	}
 	r->agc = true;
 	r->lna = 2;
 	r->lpf = 5;
@@ -660,17 +671,11 @@ const char *soapy_radio_get_antenna(struct soapy_radio *r)
 	return ant;
 }
 
-int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t errcap)
+static int apply_rf_lo_locked(struct soapy_radio *r, double hz, char *errbuf, size_t errcap)
 {
-	if (!isfinite(hz) || hz <= 0.0) {
-		set_err(errbuf, errcap, "invalid frequency");
-		return -1;
-	}
-	pthread_mutex_lock(&r->lock);
 	int nb = band_for_freq(r->band, hz);
 
 	if (nb < 0) {
-		pthread_mutex_unlock(&r->lock);
 		set_err(errbuf, errcap, "frequency %.3f MHz outside W1700K bands", hz / 1e6);
 		return -1;
 	}
@@ -680,11 +685,9 @@ int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t 
 	if (r->mock) {
 		r->band = nb;
 		r->synth_locked = true;
-		pthread_mutex_unlock(&r->lock);
 		return 0;
 	}
 	if (same_band && r->band_ready[nb] && !r->config_dirty && r->radio_up) {
-		/* Fast live synthesizer retune (works even while pump runs!). */
 		struct radio_io io = make_radio_io(r);
 		struct radio_err rerr;
 		uint64_t f = (uint64_t)llround(hz);
@@ -693,10 +696,8 @@ int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t 
 		if (radio_rf(&io, MT7996_PROBE_CTL_RF_TUNE, (uint32_t)nb,
 			     (uint32_t)f, (uint32_t)(f >> 32), NULL, &rerr) < 0) {
 			set_err(errbuf, errcap, "live retune failed: %s", rerr.text);
-			pthread_mutex_unlock(&r->lock);
 			return -1;
 		}
-		pthread_mutex_unlock(&r->lock);
 		return 0;
 	}
 	bool was_pumping = r->pumping;
@@ -713,35 +714,18 @@ int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t 
 		rc = start_pump_locked(r, had_exp ? &saved_exp : NULL, errbuf, errcap);
 	else if (r->radio_up)
 		rc = apply_band_config_locked(r, errbuf, errcap);
-	pthread_mutex_unlock(&r->lock);
 	return rc;
 }
 
-double soapy_radio_get_freq(struct soapy_radio *r)
+static int apply_rf_rate_locked(struct soapy_radio *r, double new_rf_rate, char *errbuf, size_t errcap)
 {
-	pthread_mutex_lock(&r->lock);
-	double v = r->lo_hz;
+	bool changed = (fabs(r->rate_hz - new_rf_rate) > 1.0);
 
-	pthread_mutex_unlock(&r->lock);
-	return v;
-}
-
-int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, size_t errcap)
-{
-	if (!isfinite(rate_hz) || rate_hz <= 0.0) {
-		set_err(errbuf, errcap, "invalid sample rate");
-		return -1;
-	}
-	double snapped = snap_rate(rate_hz);
-
-	pthread_mutex_lock(&r->lock);
-	bool changed = (fabs(r->rate_hz - snapped) > 1.0);
-
-	r->rate_hz = snapped;
-	if (!changed || r->mock) {
-		pthread_mutex_unlock(&r->lock);
+	r->rate_hz = new_rf_rate;
+	if (r->bw_hz > new_rf_rate || r->bw_hz < 20e6)
+		r->bw_hz = new_rf_rate;
+	if (!changed || r->mock)
 		return 0;
-	}
 	bool was_pumping = r->pumping;
 	struct w1700k_sdr_stream_export saved_exp = r->pump_rx.export;
 	bool had_exp = r->pumping_export;
@@ -755,6 +739,183 @@ int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, si
 		rc = start_pump_locked(r, had_exp ? &saved_exp : NULL, errbuf, errcap);
 	else if (r->radio_up)
 		rc = apply_band_config_locked(r, errbuf, errcap);
+	return rc;
+}
+
+int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t errcap)
+{
+	if (!isfinite(hz) || hz <= 0.0) {
+		set_err(errbuf, errcap, "invalid frequency");
+		return -1;
+	}
+	pthread_mutex_lock(&r->lock);
+	if (r->ddc_engaged || r->rf_lo_pinned) {
+		double diff = hz - r->lo_hz;
+		double max_off = r->rate_hz * DDC_DECIM_NYQUIST_MARGIN;
+
+		if (fabs(diff) <= max_off + 1.0) {
+			/* Glitch-free narrowband retune inside captured wideband span! */
+			bool next_engaged = r->ddc_engaged || (fabs(diff) > 1.0);
+
+			if (r->pumping && r->pumping_export && next_engaged != r->ddc_engaged) {
+				pthread_mutex_unlock(&r->lock);
+				set_err(errbuf, errcap,
+					"cannot engage DDC while kernel export stream is active; restart stream");
+				return -1;
+			}
+			r->ddc_offset_hz = diff;
+			r->ddc_engaged = next_engaged;
+			atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+			pthread_mutex_unlock(&r->lock);
+			return 0;
+		}
+		if (r->rf_lo_pinned) {
+			pthread_mutex_unlock(&r->lock);
+			set_err(errbuf, errcap,
+				"center %.3f MHz outside pinned RF LO %.3f MHz (+/- %.1f MHz)",
+				hz / 1e6, r->lo_hz / 1e6, max_off / 1e6);
+			return -1;
+		}
+		r->ddc_offset_hz = 0.0;
+		atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+	}
+	int rc = apply_rf_lo_locked(r, hz, errbuf, errcap);
+
+	pthread_mutex_unlock(&r->lock);
+	return rc;
+}
+
+double soapy_radio_get_freq(struct soapy_radio *r)
+{
+	pthread_mutex_lock(&r->lock);
+	double v = r->lo_hz + r->ddc_offset_hz;
+
+	pthread_mutex_unlock(&r->lock);
+	return v;
+}
+
+int soapy_radio_set_rf_lo(struct soapy_radio *r, double hz, char *errbuf, size_t errcap)
+{
+	if (!isfinite(hz) || hz <= 0.0) {
+		set_err(errbuf, errcap, "invalid RF LO frequency");
+		return -1;
+	}
+	pthread_mutex_lock(&r->lock);
+	int rc = apply_rf_lo_locked(r, hz, errbuf, errcap);
+
+	if (rc == 0) {
+		double max_off = r->rate_hz * DDC_DECIM_NYQUIST_MARGIN;
+
+		if (fabs(r->ddc_offset_hz) > max_off)
+			r->ddc_offset_hz = 0.0;
+		atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+	}
+	pthread_mutex_unlock(&r->lock);
+	return rc;
+}
+
+double soapy_radio_get_rf_lo(struct soapy_radio *r)
+{
+	pthread_mutex_lock(&r->lock);
+	double v = r->lo_hz;
+
+	pthread_mutex_unlock(&r->lock);
+	return v;
+}
+
+int soapy_radio_set_ddc_offset(struct soapy_radio *r, double offset_hz, char *errbuf, size_t errcap)
+{
+	if (!isfinite(offset_hz)) {
+		set_err(errbuf, errcap, "invalid DDC offset");
+		return -1;
+	}
+	pthread_mutex_lock(&r->lock);
+	struct ddc_rate_plan plan;
+	double target_out = r->ddc_engaged ? r->out_rate_hz : r->rate_hz;
+	int force_ddc = (fabs(offset_hz) > 1.0 || r->ddc_engaged) ? 1 : 0;
+
+	if (ddc_plan_rate(target_out, offset_hz, r->rate_hz, force_ddc, &plan) != 0) {
+		pthread_mutex_unlock(&r->lock);
+		set_err(errbuf, errcap, "DDC offset %.3f MHz exceeds Nyquist margin", offset_hz / 1e6);
+		return -1;
+	}
+	if (r->pumping && r->pumping_export && (plan.engaged != 0) != r->ddc_engaged) {
+		pthread_mutex_unlock(&r->lock);
+		set_err(errbuf, errcap,
+			"cannot toggle DDC while kernel export stream is active; restart stream");
+		return -1;
+	}
+	int rc = apply_rf_rate_locked(r, plan.rf_rate_hz, errbuf, errcap);
+
+	if (rc == 0) {
+		r->ddc_engaged = (plan.engaged != 0);
+		r->ddc_auto = (plan.auto_engaged != 0);
+		r->ddc_offset_hz = plan.offset_hz;
+		r->ddc_decim = plan.decim;
+		r->out_rate_hz = plan.out_rate_hz;
+		atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+	}
+	pthread_mutex_unlock(&r->lock);
+	return rc;
+}
+
+double soapy_radio_get_ddc_offset(struct soapy_radio *r)
+{
+	pthread_mutex_lock(&r->lock);
+	double v = r->ddc_offset_hz;
+
+	pthread_mutex_unlock(&r->lock);
+	return v;
+}
+
+void soapy_radio_set_rf_lo_pinned(struct soapy_radio *r, bool pinned)
+{
+	pthread_mutex_lock(&r->lock);
+	r->rf_lo_pinned = pinned;
+	pthread_mutex_unlock(&r->lock);
+}
+
+bool soapy_radio_get_rf_lo_pinned(struct soapy_radio *r)
+{
+	pthread_mutex_lock(&r->lock);
+	bool v = r->rf_lo_pinned;
+
+	pthread_mutex_unlock(&r->lock);
+	return v;
+}
+
+int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, size_t errcap)
+{
+	if (!isfinite(rate_hz) || rate_hz <= 0.0) {
+		set_err(errbuf, errcap, "invalid sample rate");
+		return -1;
+	}
+	pthread_mutex_lock(&r->lock);
+	struct ddc_rate_plan plan;
+	double use_off = (rate_hz <= DDC_DECIM_AUTO_MAX_RATE_HZ + 1.0) ? r->ddc_offset_hz : 0.0;
+
+	if (ddc_plan_rate(rate_hz, use_off, r->rate_hz, 0, &plan) != 0) {
+		pthread_mutex_unlock(&r->lock);
+		set_err(errbuf, errcap, "rate %.3f Msps incompatible with DDC offset %.3f MHz",
+			rate_hz / 1e6, use_off / 1e6);
+		return -1;
+	}
+	if (r->pumping && r->pumping_export && (plan.engaged != 0) != r->ddc_engaged) {
+		pthread_mutex_unlock(&r->lock);
+		set_err(errbuf, errcap,
+			"cannot switch between wideband kernel export and DDC while streaming; restart stream");
+		return -1;
+	}
+	int rc = apply_rf_rate_locked(r, plan.rf_rate_hz, errbuf, errcap);
+
+	if (rc == 0) {
+		r->ddc_engaged = (plan.engaged != 0);
+		r->ddc_auto = (plan.auto_engaged != 0);
+		r->ddc_offset_hz = plan.offset_hz;
+		r->ddc_decim = plan.decim;
+		r->out_rate_hz = plan.out_rate_hz;
+		atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+	}
 	pthread_mutex_unlock(&r->lock);
 	return rc;
 }
@@ -762,10 +923,49 @@ int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, si
 double soapy_radio_get_rate(struct soapy_radio *r)
 {
 	pthread_mutex_lock(&r->lock);
+	double v = r->out_rate_hz;
+
+	pthread_mutex_unlock(&r->lock);
+	return v;
+}
+
+double soapy_radio_get_rf_rate(struct soapy_radio *r)
+{
+	pthread_mutex_lock(&r->lock);
 	double v = r->rate_hz;
 
 	pthread_mutex_unlock(&r->lock);
 	return v;
+}
+
+bool soapy_radio_ddc_engaged(struct soapy_radio *r)
+{
+	pthread_mutex_lock(&r->lock);
+	bool v = r->ddc_engaged;
+
+	pthread_mutex_unlock(&r->lock);
+	return v;
+}
+
+void soapy_radio_get_ddc_snapshot(struct soapy_radio *r, struct soapy_ddc_snapshot *out)
+{
+	pthread_mutex_lock(&r->lock);
+	out->band = r->band;
+	out->rf_lo_hz = r->lo_hz;
+	out->rf_rate_hz = r->rate_hz;
+	out->bw_hz = r->bw_hz;
+	out->ddc_engaged = r->ddc_engaged;
+	out->ddc_auto = r->ddc_auto;
+	out->rf_lo_pinned = r->rf_lo_pinned;
+	out->ddc_offset_hz = r->ddc_offset_hz;
+	out->center_hz = r->lo_hz + r->ddc_offset_hz;
+	out->out_rate_hz = r->out_rate_hz;
+	out->ddc_decim = r->ddc_decim ? r->ddc_decim : 1u;
+	out->agc = r->agc;
+	out->lna = r->lna;
+	out->lpf = r->lpf;
+	out->synth_locked = r->synth_locked;
+	pthread_mutex_unlock(&r->lock);
 }
 
 int soapy_radio_set_bw(struct soapy_radio *r, double bw_hz, char *errbuf, size_t errcap)

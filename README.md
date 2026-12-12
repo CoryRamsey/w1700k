@@ -38,7 +38,8 @@ All project documentation is centralized under [`docs/`](docs/):
 | --- | --- |
 | [**Quickstart**](docs/quickstart.md) | End-to-end build, first-time install (Linux/macOS/Windows), SSH OTA updates, Control Hub, and Wideband IQ capture |
 | [**Architecture**](docs/architecture.md) | Hardware (AN7581 + MT7996 + MT7976/7977), bring-up, 1 GiB DMA ring, 10 GbE data path, control mailbox, and service coexistence |
-| [**On-Unit Services**](docs/services.md) | Complete reference for all on-unit daemons (`hub`, `netd`, `mesh`, `sniffer`, `sigwatch`, `gpsview`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `ddc`, `fpv`, `wfb`, `auracast`, `tap`, `ism`, optional `tx`) and `services/common/` |
+| [**Unified SDR Streaming & DDC**](docs/sdr-streaming.md) | 3-tier SDR model (`libiio`, `soapyremote`, `wideband`), WebUI ↔ SSH/CLI shared state & conflict protection, and interleaved DDC |
+| [**On-Unit Services**](docs/services.md) | Complete reference for all on-unit daemons (`hub`, `netd`, `mesh`, `sniffer`, `sigwatch`, `gpsview`, `elrs`, `esb`, `esb-video`, `droneid`, `spectrum`, `radar`, `ddc`, `soapyremote`, `fpv`, `wfb`, `auracast`, `tap`, `ism`, optional `tx`) and `services/common/` |
 | [**AG3352 GNSS, RTK & RF Jamming**](docs/ag3352.md) | Airoha AG3352Q datasheet pinout, 1PPS hardware audit, `$PAIR` command set, WAAS/RTK/PPK RTCM3 streaming, 1 Hz AGC, AIC, and L1 Jamming scanner |
 | [**Full-Duplex 3-Band TX SDR**](docs/tx-sdr.md) | Opt-in `--with-tx` arbitrary-IQ TX architecture across 2.4 / 5 / 6 GHz (up to 17.78 Msps on the 3 DSP cores), loopback autocal, VNA, FMCW radar, relay, and `:7701`/`:7702` streaming API |
 | [**Wi-Fi Silicon Offload & Optimization**](docs/wifi-silicon-offload.md) | All-channel wardriving NEON/DSP optimizations, Hybrid HW-MAC + Wideband ICAP (Approach #1), zero-PLL subband switching (Approach #2), and DSP/NPU roadmap |

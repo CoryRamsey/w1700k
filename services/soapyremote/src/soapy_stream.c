@@ -9,6 +9,8 @@
  */
 #define _GNU_SOURCE
 #include "soapy_stream.h"
+#define DDC_DECIM_IMPLEMENTATION
+#include "ddc_decim.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -242,6 +244,22 @@ static void apply_thread_priority(double priority)
 	}
 }
 
+static void convert_chunk_iq14(enum soapy_sample_fmt fmt, const int16_t *iq14,
+			       size_t elems, uint8_t *dst)
+{
+	switch (fmt) {
+	case SOAPY_FMT_CS12:
+		ddc_decim_pack_cs12(iq14, elems, dst);
+		break;
+	case SOAPY_FMT_CS16:
+		ddc_decim_pack_cs16(iq14, elems, (int16_t *)dst);
+		break;
+	case SOAPY_FMT_CF32:
+		ddc_decim_pack_cf32(iq14, elems, (float *)dst);
+		break;
+	}
+}
+
 static void convert_chunk(enum soapy_sample_fmt fmt, const uint32_t *words,
 			  size_t elems, uint8_t *dst)
 {
@@ -359,7 +377,9 @@ static void *stream_worker_main(void *arg)
 	size_t batch_lens[SOAPY_STREAM_BATCH_MAX];
 	uint32_t batch_elems[SOAPY_STREAM_BATCH_MAX];
 	uint32_t mock_words[SOAPY_RADIO_SLICE_ELEMS];
+	int16_t ddc_slice_out[SOAPY_RADIO_SLICE_ELEMS * 2U];
 	struct soapy_mock_gen mock_gen;
+	struct ddc_decim_engine ddc_eng;
 
 	apply_thread_priority(st->priority);
 
@@ -403,15 +423,25 @@ static void *stream_worker_main(void *arg)
 			continue;
 		}
 
-		/* Fast-path 2: Userspace mmap DMA ring OR deterministic --mock generator. */
+		/* Fast-path 2: Userspace mmap DMA ring OR deterministic --mock generator (+ optional DDC). */
 		uint64_t ring_seq = 0;
 
 		if (!st->radio->mock && st->radio->completed)
 			ring_seq = __atomic_load_n(st->radio->completed, __ATOMIC_ACQUIRE);
 
-		double fs = soapy_radio_get_rate(st->radio);
+		struct soapy_ddc_snapshot snap;
 
-		soapy_mock_gen_init(&mock_gen, fs, st->radio->mock_tone_hz);
+		soapy_radio_get_ddc_snapshot(st->radio, &snap);
+		uint32_t seen_ddc_gen = atomic_load_explicit(&st->radio->ddc_gen, memory_order_acquire);
+		bool use_ddc = snap.ddc_engaged;
+		double rf_fs = snap.rf_rate_hz;
+		double out_fs = snap.out_rate_hz;
+		unsigned cur_decim = snap.ddc_decim;
+		size_t ddc_accum_len = 0;
+
+		ddc_decim_init(&ddc_eng, rf_fs, snap.ddc_offset_hz, cur_decim);
+		/* Always generate mock tone at wideband RF rate so DDC offset shifts the tone accurately! */
+		soapy_mock_gen_init(&mock_gen, rf_fs, st->radio->mock_tone_hz);
 		int64_t mock_start_ns = now_monotonic_ns();
 		uint64_t mock_sent_elems = 0;
 
@@ -425,11 +455,48 @@ static void *stream_worker_main(void *arg)
 			if (!wait_flow_window(st))
 				break;
 
+			/* Check for live DDC retune / rate change via atomic generation counter. */
+			uint32_t cur_gen = atomic_load_explicit(&st->radio->ddc_gen, memory_order_acquire);
+
+			if (cur_gen != seen_ddc_gen) {
+				struct soapy_ddc_snapshot ns;
+
+				soapy_radio_get_ddc_snapshot(st->radio, &ns);
+				seen_ddc_gen = cur_gen;
+				if (ns.ddc_engaged == use_ddc &&
+				    fabs(ns.rf_rate_hz - rf_fs) < 1.0 &&
+				    ns.ddc_decim == cur_decim) {
+					/* Glitch-free phase-continuous NCO offset update! */
+					ddc_decim_set_offset(&ddc_eng, ns.ddc_offset_hz);
+				} else {
+					use_ddc = ns.ddc_engaged;
+					rf_fs = ns.rf_rate_hz;
+					out_fs = ns.out_rate_hz;
+					cur_decim = ns.ddc_decim;
+					pthread_mutex_lock(&st->state_lock);
+					if (st->active) {
+						if (st->radio->mock)
+							st->active_path = use_ddc ? SOAPY_PATH_MOCK_DDC : SOAPY_PATH_MOCK;
+						else if (st->datagram_mode)
+							st->active_path = use_ddc ? SOAPY_PATH_USERSPACE_DDC_UDP : SOAPY_PATH_USERSPACE_UDP;
+						else
+							st->active_path = use_ddc ? SOAPY_PATH_USERSPACE_DDC_TCP : SOAPY_PATH_USERSPACE_TCP;
+					}
+					pthread_mutex_unlock(&st->state_lock);
+					ddc_decim_init(&ddc_eng, rf_fs, ns.ddc_offset_hz, cur_decim);
+					ddc_accum_len = 0;
+					soapy_mock_gen_init(&mock_gen, rf_fs, st->radio->mock_tone_hz);
+					mock_start_ns = now_monotonic_ns();
+					mock_sent_elems = 0;
+				}
+			}
+
 			size_t batch_cnt = 0;
 
 			if (st->radio->mock) {
-				/* Pace mock mode smoothly to configured sample rate without starving burst tests. */
-				double target_ns = (double)mock_sent_elems * (1e9 / (fs > 1e6 ? fs : 40e6));
+				/* Pace mock mode smoothly to configured output sample rate without starving burst tests. */
+				double pace_fs = (out_fs > 1e4) ? out_fs : 40e6;
+				double target_ns = (double)mock_sent_elems * (1e9 / pace_fs);
 				int64_t elapsed_ns = now_monotonic_ns() - mock_start_ns;
 
 				if (!finite_burst && target_ns > (double)elapsed_ns + 200000.0) {
@@ -443,56 +510,127 @@ static void *stream_worker_main(void *arg)
 
 				soapy_mock_gen_raw14(&mock_gen, mock_words, SOAPY_RADIO_SLICE_ELEMS);
 				int64_t ts = now_monotonic_ns();
-				size_t off = 0;
 
-				while (off < SOAPY_RADIO_SLICE_ELEMS) {
-					size_t n = SOAPY_RADIO_SLICE_ELEMS - off;
-
-					if (n > st->chunk_elems)
-						n = st->chunk_elems;
-					int32_t dflags = SOAPY_SDR_HAS_TIME;
-
-					if (finite_burst) {
-						if (n >= burst_rem) {
-							n = burst_rem;
-							dflags |= SOAPY_SDR_END_BURST;
-						}
-						burst_rem -= n;
+				if (use_ddc && st->ddc_accum) {
+					size_t got = ddc_decim_process_raw14(&ddc_eng, mock_words,
+									     SOAPY_RADIO_SLICE_ELEMS,
+									     ddc_slice_out,
+									     SOAPY_RADIO_SLICE_ELEMS);
+					if (ddc_accum_len + got <= st->ddc_accum_cap) {
+						memcpy(st->ddc_accum + 2U * ddc_accum_len, ddc_slice_out,
+						       got * 2U * sizeof(int16_t));
+						ddc_accum_len += got;
 					}
-					uint32_t pay = (uint32_t)(n * st->elem_bytes);
-					uint32_t tot = SOAPY_REMOTE_DGRAM_HDR_BYTES + pay;
-					uint8_t *dst = st->batch_slab + batch_cnt * st->batch_stride;
+					/* Accumulate into full MTU chunks (or flush final partial burst). */
+					while (ddc_accum_len >= st->chunk_elems ||
+					       (finite_burst && ddc_accum_len >= burst_rem && burst_rem > 0)) {
+						size_t n = (ddc_accum_len >= st->chunk_elems) ?
+							   st->chunk_elems : ddc_accum_len;
+						int32_t dflags = SOAPY_SDR_HAS_TIME;
 
-					write_dgram_hdr(dst, tot, st->send_seq++, (uint32_t)n, dflags, ts);
-					convert_chunk(st->fmt, mock_words + off, n, dst + SOAPY_REMOTE_DGRAM_HDR_BYTES);
-					batch_lens[batch_cnt] = tot;
-					batch_elems[batch_cnt] = (uint32_t)n;
-					batch_cnt++;
-					off += n;
-					mock_sent_elems += n;
-
-					if (!st->datagram_mode) {
-						if (send_tcp_dgram(st, dst, tot, (uint32_t)n) != 0) {
-							batch_cnt = 0;
-							goto done_active;
+						if (finite_burst) {
+							if (n >= burst_rem) {
+								n = burst_rem;
+								dflags |= SOAPY_SDR_END_BURST;
+							}
+							burst_rem -= n;
 						}
-						batch_cnt = 0;
-					} else if (batch_cnt == SOAPY_STREAM_BATCH_MAX) {
-						if (flush_udp_batch(st, msgs, iovs, batch_lens, batch_elems, batch_cnt) != 0)
+						uint32_t pay = (uint32_t)(n * st->elem_bytes);
+						uint32_t tot = SOAPY_REMOTE_DGRAM_HDR_BYTES + pay;
+						uint8_t *dst = st->batch_slab + batch_cnt * st->batch_stride;
+
+						write_dgram_hdr(dst, tot, st->send_seq++, (uint32_t)n, dflags, ts);
+						convert_chunk_iq14(st->fmt, st->ddc_accum, n,
+								   dst + SOAPY_REMOTE_DGRAM_HDR_BYTES);
+						ddc_accum_len -= n;
+						if (ddc_accum_len > 0) {
+							memmove(st->ddc_accum, st->ddc_accum + 2U * n,
+								ddc_accum_len * 2U * sizeof(int16_t));
+						}
+						batch_lens[batch_cnt] = tot;
+						batch_elems[batch_cnt] = (uint32_t)n;
+						batch_cnt++;
+						mock_sent_elems += n;
+
+						if (!st->datagram_mode) {
+							if (send_tcp_dgram(st, dst, tot, (uint32_t)n) != 0) {
+								batch_cnt = 0;
+								goto done_active;
+							}
+							batch_cnt = 0;
+						} else if (batch_cnt == SOAPY_STREAM_BATCH_MAX) {
+							if (flush_udp_batch(st, msgs, iovs, batch_lens,
+									    batch_elems, batch_cnt) != 0)
+								goto done_active;
+							batch_cnt = 0;
+							drain_acks(st);
+						}
+						if (finite_burst && burst_rem == 0)
+							break;
+					}
+					if (st->datagram_mode && batch_cnt > 0) {
+						if (flush_udp_batch(st, msgs, iovs, batch_lens,
+								    batch_elems, batch_cnt) != 0)
 							goto done_active;
 						batch_cnt = 0;
-						drain_acks(st);
 					}
 					if (finite_burst && burst_rem == 0)
-						break;
-				}
-				if (st->datagram_mode && batch_cnt > 0) {
-					if (flush_udp_batch(st, msgs, iovs, batch_lens, batch_elems, batch_cnt) != 0)
 						goto done_active;
-					batch_cnt = 0;
+				} else {
+					size_t off = 0;
+
+					while (off < SOAPY_RADIO_SLICE_ELEMS) {
+						size_t n = SOAPY_RADIO_SLICE_ELEMS - off;
+
+						if (n > st->chunk_elems)
+							n = st->chunk_elems;
+						int32_t dflags = SOAPY_SDR_HAS_TIME;
+
+						if (finite_burst) {
+							if (n >= burst_rem) {
+								n = burst_rem;
+								dflags |= SOAPY_SDR_END_BURST;
+							}
+							burst_rem -= n;
+						}
+						uint32_t pay = (uint32_t)(n * st->elem_bytes);
+						uint32_t tot = SOAPY_REMOTE_DGRAM_HDR_BYTES + pay;
+						uint8_t *dst = st->batch_slab + batch_cnt * st->batch_stride;
+
+						write_dgram_hdr(dst, tot, st->send_seq++, (uint32_t)n, dflags, ts);
+						convert_chunk(st->fmt, mock_words + off, n,
+							      dst + SOAPY_REMOTE_DGRAM_HDR_BYTES);
+						batch_lens[batch_cnt] = tot;
+						batch_elems[batch_cnt] = (uint32_t)n;
+						batch_cnt++;
+						off += n;
+						mock_sent_elems += n;
+
+						if (!st->datagram_mode) {
+							if (send_tcp_dgram(st, dst, tot, (uint32_t)n) != 0) {
+								batch_cnt = 0;
+								goto done_active;
+							}
+							batch_cnt = 0;
+						} else if (batch_cnt == SOAPY_STREAM_BATCH_MAX) {
+							if (flush_udp_batch(st, msgs, iovs, batch_lens,
+									    batch_elems, batch_cnt) != 0)
+								goto done_active;
+							batch_cnt = 0;
+							drain_acks(st);
+						}
+						if (finite_burst && burst_rem == 0)
+							break;
+					}
+					if (st->datagram_mode && batch_cnt > 0) {
+						if (flush_udp_batch(st, msgs, iovs, batch_lens,
+								    batch_elems, batch_cnt) != 0)
+							goto done_active;
+						batch_cnt = 0;
+					}
+					if (finite_burst && burst_rem == 0)
+						goto done_active;
 				}
-				if (finite_burst && burst_rem == 0)
-					goto done_active;
 			} else {
 				/* Live /dev/w1700k-sdr mmap DMA ring reader. */
 				if (!st->radio->completed || !st->radio->slices) {
@@ -535,50 +673,109 @@ static void *stream_worker_main(void *arg)
 					const uint32_t *words = (const uint32_t *)(st->radio->slices +
 										   (size_t)idx * SOAPY_RADIO_SLICE_BYTES);
 					int64_t ts = now_monotonic_ns();
-					size_t off = 0;
 
-					while (off < SOAPY_RADIO_SLICE_ELEMS) {
-						size_t n = SOAPY_RADIO_SLICE_ELEMS - off;
-
-						if (n > st->chunk_elems)
-							n = st->chunk_elems;
-						int32_t dflags = SOAPY_SDR_HAS_TIME;
-
-						if (finite_burst) {
-							if (n >= burst_rem) {
-								n = burst_rem;
-								dflags |= SOAPY_SDR_END_BURST;
-							}
-							burst_rem -= n;
+					if (use_ddc && st->ddc_accum) {
+						size_t got = ddc_decim_process_raw14(&ddc_eng, words,
+										     SOAPY_RADIO_SLICE_ELEMS,
+										     ddc_slice_out,
+										     SOAPY_RADIO_SLICE_ELEMS);
+						if (ddc_accum_len + got <= st->ddc_accum_cap) {
+							memcpy(st->ddc_accum + 2U * ddc_accum_len, ddc_slice_out,
+							       got * 2U * sizeof(int16_t));
+							ddc_accum_len += got;
 						}
-						uint32_t pay = (uint32_t)(n * st->elem_bytes);
-						uint32_t tot = SOAPY_REMOTE_DGRAM_HDR_BYTES + pay;
-						uint8_t *dst = st->batch_slab + batch_cnt * st->batch_stride;
+						while (ddc_accum_len >= st->chunk_elems ||
+						       (finite_burst && ddc_accum_len >= burst_rem && burst_rem > 0)) {
+							size_t n = (ddc_accum_len >= st->chunk_elems) ?
+								   st->chunk_elems : ddc_accum_len;
+							int32_t dflags = SOAPY_SDR_HAS_TIME;
 
-						write_dgram_hdr(dst, tot, st->send_seq++, (uint32_t)n, dflags, ts);
-						convert_chunk(st->fmt, words + off, n,
-							      dst + SOAPY_REMOTE_DGRAM_HDR_BYTES);
-						batch_lens[batch_cnt] = tot;
-						batch_elems[batch_cnt] = (uint32_t)n;
-						batch_cnt++;
-						off += n;
+							if (finite_burst) {
+								if (n >= burst_rem) {
+									n = burst_rem;
+									dflags |= SOAPY_SDR_END_BURST;
+								}
+								burst_rem -= n;
+							}
+							uint32_t pay = (uint32_t)(n * st->elem_bytes);
+							uint32_t tot = SOAPY_REMOTE_DGRAM_HDR_BYTES + pay;
+							uint8_t *dst = st->batch_slab + batch_cnt * st->batch_stride;
 
-						if (!st->datagram_mode) {
-							if (send_tcp_dgram(st, dst, tot, (uint32_t)n) != 0) {
+							write_dgram_hdr(dst, tot, st->send_seq++, (uint32_t)n, dflags, ts);
+							convert_chunk_iq14(st->fmt, st->ddc_accum, n,
+									   dst + SOAPY_REMOTE_DGRAM_HDR_BYTES);
+							ddc_accum_len -= n;
+							if (ddc_accum_len > 0) {
+								memmove(st->ddc_accum, st->ddc_accum + 2U * n,
+									ddc_accum_len * 2U * sizeof(int16_t));
+							}
+							batch_lens[batch_cnt] = tot;
+							batch_elems[batch_cnt] = (uint32_t)n;
+							batch_cnt++;
+
+							if (!st->datagram_mode) {
+								if (send_tcp_dgram(st, dst, tot, (uint32_t)n) != 0) {
+									batch_cnt = 0;
+									goto done_active;
+								}
 								batch_cnt = 0;
-								goto done_active;
+							} else if (batch_cnt == SOAPY_STREAM_BATCH_MAX) {
+								if (flush_udp_batch(st, msgs, iovs, batch_lens,
+										    batch_elems, batch_cnt) != 0)
+									goto done_active;
+								batch_cnt = 0;
+								if (!wait_flow_window(st))
+									goto done_active;
 							}
-							batch_cnt = 0;
-						} else if (batch_cnt == SOAPY_STREAM_BATCH_MAX) {
-							if (flush_udp_batch(st, msgs, iovs, batch_lens,
-									    batch_elems, batch_cnt) != 0)
-								goto done_active;
-							batch_cnt = 0;
-							if (!wait_flow_window(st))
-								goto done_active;
+							if (finite_burst && burst_rem == 0)
+								break;
 						}
-						if (finite_burst && burst_rem == 0)
-							break;
+					} else {
+						size_t off = 0;
+
+						while (off < SOAPY_RADIO_SLICE_ELEMS) {
+							size_t n = SOAPY_RADIO_SLICE_ELEMS - off;
+
+							if (n > st->chunk_elems)
+								n = st->chunk_elems;
+							int32_t dflags = SOAPY_SDR_HAS_TIME;
+
+							if (finite_burst) {
+								if (n >= burst_rem) {
+									n = burst_rem;
+									dflags |= SOAPY_SDR_END_BURST;
+								}
+								burst_rem -= n;
+							}
+							uint32_t pay = (uint32_t)(n * st->elem_bytes);
+							uint32_t tot = SOAPY_REMOTE_DGRAM_HDR_BYTES + pay;
+							uint8_t *dst = st->batch_slab + batch_cnt * st->batch_stride;
+
+							write_dgram_hdr(dst, tot, st->send_seq++, (uint32_t)n, dflags, ts);
+							convert_chunk(st->fmt, words + off, n,
+								      dst + SOAPY_REMOTE_DGRAM_HDR_BYTES);
+							batch_lens[batch_cnt] = tot;
+							batch_elems[batch_cnt] = (uint32_t)n;
+							batch_cnt++;
+							off += n;
+
+							if (!st->datagram_mode) {
+								if (send_tcp_dgram(st, dst, tot, (uint32_t)n) != 0) {
+									batch_cnt = 0;
+									goto done_active;
+								}
+								batch_cnt = 0;
+							} else if (batch_cnt == SOAPY_STREAM_BATCH_MAX) {
+								if (flush_udp_batch(st, msgs, iovs, batch_lens,
+										    batch_elems, batch_cnt) != 0)
+									goto done_active;
+								batch_cnt = 0;
+								if (!wait_flow_window(st))
+									goto done_active;
+							}
+							if (finite_burst && burst_rem == 0)
+								break;
+						}
 					}
 					if (finite_burst && burst_rem == 0)
 						break;
@@ -677,10 +874,12 @@ int soapy_stream_create(struct soapy_stream **out, int stream_id,
 		return 0;
 	}
 
-	/* Allocate 64-datagram aligned slab for sendmmsg batching. */
+	/* Allocate 64-datagram aligned slab for sendmmsg batching + DDC accumulator. */
 	st->batch_stride = (xfer + 63U) & ~63U;
 	st->batch_slab = calloc(SOAPY_STREAM_BATCH_MAX, st->batch_stride);
-	if (!st->batch_slab) {
+	st->ddc_accum_cap = st->chunk_elems + SOAPY_RADIO_SLICE_ELEMS;
+	st->ddc_accum = calloc(st->ddc_accum_cap * 2U, sizeof(int16_t));
+	if (!st->batch_slab || !st->ddc_accum) {
 		set_err(errbuf, errcap, "out of memory for stream batch buffers");
 		goto fail;
 	}
@@ -820,15 +1019,24 @@ int soapy_stream_activate(struct soapy_stream *st, int flags, int64_t time_ns,
 		pthread_cond_wait(&st->state_cond, &st->state_lock);
 	pthread_mutex_unlock(&st->state_lock);
 
-	/* Decide Fast-path 1 (kernel export.c) vs Fast-path 2 (userspace mmap + NEON + sendmmsg). */
-	enum soapy_stream_path chosen = st->radio->mock ? SOAPY_PATH_MOCK :
-					(st->datagram_mode ? SOAPY_PATH_USERSPACE_UDP : SOAPY_PATH_USERSPACE_TCP);
+	/* Decide Fast-path 1 (kernel export.c) vs Fast-path 2 (userspace mmap + NEON + sendmmsg / DDC). */
+	bool ddc_on = soapy_radio_ddc_engaged(st->radio);
+	enum soapy_stream_path chosen;
+
+	if (st->radio->mock) {
+		chosen = ddc_on ? SOAPY_PATH_MOCK_DDC : SOAPY_PATH_MOCK;
+	} else if (ddc_on) {
+		chosen = st->datagram_mode ? SOAPY_PATH_USERSPACE_DDC_UDP : SOAPY_PATH_USERSPACE_DDC_TCP;
+	} else {
+		chosen = st->datagram_mode ? SOAPY_PATH_USERSPACE_UDP : SOAPY_PATH_USERSPACE_TCP;
+	}
 
 	if (!st->radio->mock) {
 		bool try_kernel = false;
 		uint16_t exp_flag = 0;
 
-		if (st->datagram_mode && num_elems == 0 && st->radio->kernel_export_enable &&
+		/* Kernel export.c streams raw undecimated wideband slices; bypass when DDC is engaged. */
+		if (!ddc_on && st->datagram_mode && num_elems == 0 && st->radio->kernel_export_enable &&
 		    st->peer_data_addr.ss_family == AF_INET) {
 			if (st->fmt == SOAPY_FMT_CS12) {
 				try_kernel = true;
@@ -931,6 +1139,8 @@ void soapy_stream_destroy(struct soapy_stream *st)
 	}
 	free(st->batch_slab);
 	st->batch_slab = NULL;
+	free(st->ddc_accum);
+	st->ddc_accum = NULL;
 	pthread_cond_destroy(&st->state_cond);
 	pthread_mutex_destroy(&st->state_lock);
 	pthread_mutex_destroy(&st->addr_lock);
@@ -944,6 +1154,9 @@ const char *soapy_stream_path_name(enum soapy_stream_path p)
 	case SOAPY_PATH_USERSPACE_UDP: return "userspace_udp";
 	case SOAPY_PATH_USERSPACE_TCP: return "userspace_tcp";
 	case SOAPY_PATH_MOCK: return "mock";
+	case SOAPY_PATH_USERSPACE_DDC_UDP: return "userspace_ddc_udp";
+	case SOAPY_PATH_USERSPACE_DDC_TCP: return "userspace_ddc_tcp";
+	case SOAPY_PATH_MOCK_DDC: return "mock_ddc";
 	default: return "idle";
 	}
 }

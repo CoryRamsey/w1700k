@@ -746,10 +746,12 @@ static int iiod_write_attr(struct ddc_app *app, const char *dev_s, enum iiod_att
 
 					if (fabs(offset) <= max_off) {
 						iio->center_hz = req_hz;
+						app->ddc_offset_hz = offset;
 						ddc_dsp_init(&iio->dsp, app->fs_in, offset,
 							     iio->decim ? iio->decim : 32u, DDC_FMT_CS16);
+						atomic_store_explicit(&app->state_dirty, 1, memory_order_release);
 						rc = 0;
-					} else if (ddc_valid_lo_for_band(app->band, req_d)) {
+					} else if (!app->rf_lo_pinned && ddc_valid_lo_for_band(app->band, req_d)) {
 						if (app->src_mode == DDC_SRC_RADIO) {
 							app->radio_tune_lo_hz = req_d;
 							app->radio_tune_pending = 1;
@@ -757,8 +759,10 @@ static int iiod_write_attr(struct ddc_app *app, const char *dev_s, enum iiod_att
 							app->lo_hz = req_d;
 						}
 						iio->center_hz = req_hz;
+						app->ddc_offset_hz = 0.0;
 						ddc_dsp_init(&iio->dsp, app->fs_in, 0.0,
 							     iio->decim ? iio->decim : 32u, DDC_FMT_CS16);
+						atomic_store_explicit(&app->state_dirty, 1, memory_order_release);
 						rc = 0;
 					} else {
 						rc = -EINVAL;
@@ -781,6 +785,7 @@ static int iiod_write_attr(struct ddc_app *app, const char *dev_s, enum iiod_att
 					rc = -EINVAL;
 				} else {
 					apply_sampling_frequency_locked(app, req_fs);
+					atomic_store_explicit(&app->state_dirty, 1, memory_order_release);
 					rc = 0;
 				}
 			} else if (strcmp(attr, "rf_bandwidth") == 0) {
@@ -1607,9 +1612,10 @@ int iiod_init(struct ddc_app *app)
 	}
 	iio->slots_lock_init = 1;
 
-	unsigned def_decim = rtltcp_pick_decim(app->fs_in, 2500000u);
+	uint32_t init_rate = app->iiod_init_rate_hz ? app->iiod_init_rate_hz : 2500000u;
+	unsigned def_decim = rtltcp_pick_decim(app->fs_in, init_rate);
 
-	iio->center_hz = (uint64_t)llround(app->lo_hz);
+	iio->center_hz = (uint64_t)llround(app->lo_hz + app->ddc_offset_hz);
 	iio->decim = def_decim;
 	iio->sample_rate_hz = (uint32_t)llround(app->fs_in / (double)def_decim);
 	iio->rf_bandwidth_hz = iio->sample_rate_hz;
@@ -1618,7 +1624,7 @@ int iiod_init(struct ddc_app *app)
 	iio->quad_track_en = 1;
 	iio->rf_dc_track_en = 1;
 	iio->bb_dc_track_en = 1;
-	ddc_dsp_init(&iio->dsp, app->fs_in, 0.0, def_decim, DDC_FMT_CS16);
+	ddc_dsp_init(&iio->dsp, app->fs_in, app->ddc_offset_hz, def_decim, DDC_FMT_CS16);
 	atomic_store(&iio->streaming, 0);
 	atomic_store(&iio->clients_connected, 0);
 	return 0;

@@ -29,6 +29,11 @@ struct soapy_radio_cfg {
 	bool kernel_export_enable;
 	bool kernel_export_raw_cs16;
 	double mock_tone_hz;
+	int init_band;
+	double init_rf_lo_hz;
+	double init_rate_hz;
+	double init_ddc_offset_hz;
+	bool init_rf_lo_pinned;
 };
 
 struct soapy_radio {
@@ -70,14 +75,39 @@ struct soapy_radio {
 	int pump_err;
 	uint32_t stream_req;
 
-	/* Current RF configuration */
+	/* Current RF & interleaved DDC configuration */
 	int band;			/* 0=2.4G, 1=5G, 2=6G */
-	double lo_hz;
-	double rate_hz;			/* 40e6, 80e6, 160e6, 320e6 */
+	double lo_hz;			/* Hardware RF LO in Hz */
+	double rate_hz;			/* Hardware capture rate: 40e6, 80e6, 160e6, 320e6 */
 	double bw_hz;			/* 20e6, 40e6, 80e6, 160e6, 320e6 */
+	bool ddc_engaged;		/* True when narrowband DDC decimator/NCO is active */
+	bool ddc_auto;			/* True when DDC was auto-engaged (rate <= 20 Msps) */
+	bool rf_lo_pinned;		/* Pin RF LO and retune via DDC offset only */
+	double ddc_offset_hz;		/* Signed DDC NCO offset relative to lo_hz */
+	unsigned ddc_decim;		/* 1 (bypass) or power-of-2 in 2..128 */
+	double out_rate_hz;		/* Effective output sample rate = rate_hz / ddc_decim */
+	atomic_uint ddc_gen;		/* Bumped on any DDC param change for live stream sync */
 	bool agc;
 	int lna;			/* 0..4 (step 6 dB, 0..24 dB) */
 	int lpf;			/* 0..9 (step 2 dB, 0..18 dB) */
+	bool synth_locked;
+};
+
+struct soapy_ddc_snapshot {
+	int band;
+	double rf_lo_hz;
+	double rf_rate_hz;
+	double bw_hz;
+	bool ddc_engaged;
+	bool ddc_auto;
+	bool rf_lo_pinned;
+	double ddc_offset_hz;
+	double center_hz;
+	double out_rate_hz;
+	unsigned ddc_decim;
+	bool agc;
+	int lna;
+	int lpf;
 	bool synth_locked;
 };
 
@@ -88,13 +118,22 @@ void soapy_radio_destroy(struct soapy_radio *r);
 int soapy_radio_open(struct soapy_radio *r, char *errbuf, size_t errcap);
 void soapy_radio_close(struct soapy_radio *r);
 
-/* RF parameter controls (RX-only). */
+/* RF & interleaved DDC parameter controls (RX-only). */
 int soapy_radio_set_antenna(struct soapy_radio *r, const char *name, char *errbuf, size_t errcap);
 const char *soapy_radio_get_antenna(struct soapy_radio *r);
 int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t errcap);
 double soapy_radio_get_freq(struct soapy_radio *r);
+int soapy_radio_set_rf_lo(struct soapy_radio *r, double hz, char *errbuf, size_t errcap);
+double soapy_radio_get_rf_lo(struct soapy_radio *r);
+int soapy_radio_set_ddc_offset(struct soapy_radio *r, double offset_hz, char *errbuf, size_t errcap);
+double soapy_radio_get_ddc_offset(struct soapy_radio *r);
+void soapy_radio_set_rf_lo_pinned(struct soapy_radio *r, bool pinned);
+bool soapy_radio_get_rf_lo_pinned(struct soapy_radio *r);
 int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, size_t errcap);
 double soapy_radio_get_rate(struct soapy_radio *r);
+double soapy_radio_get_rf_rate(struct soapy_radio *r);
+bool soapy_radio_ddc_engaged(struct soapy_radio *r);
+void soapy_radio_get_ddc_snapshot(struct soapy_radio *r, struct soapy_ddc_snapshot *out);
 int soapy_radio_set_bw(struct soapy_radio *r, double bw_hz, char *errbuf, size_t errcap);
 double soapy_radio_get_bw(struct soapy_radio *r);
 int soapy_radio_set_gain_mode(struct soapy_radio *r, bool automatic, char *errbuf, size_t errcap);

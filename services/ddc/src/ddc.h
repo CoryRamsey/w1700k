@@ -215,6 +215,8 @@ struct ddc_app {
 	char listen_addr[32];
 	char status_file[256];
 	char state_file[256];
+	char sdr_state_file[256];
+	char sdr_lock_file[256];
 	char port_file[256];
 	char load_cmd[256];
 	char eeprom_path[256];
@@ -223,6 +225,10 @@ struct ddc_app {
 	int vfo_base_port;
 	int rtltcp_port;
 	int iiod_port;
+	int legacy_endpoints;
+	int rf_lo_pinned;
+	double ddc_offset_hz;
+	uint32_t iiod_init_rate_hz;
 	int band;		/* 0=2.4G, 1=5G, 2=6G */
 	double lo_hz;
 	double fs_in;		/* 40e6, 80e6, 160e6 */
@@ -238,6 +244,9 @@ struct ddc_app {
 	char error_str[160];
 	uint64_t slices_in;
 	uint64_t slices_gap;
+	uint64_t prev_bytes_tx;
+	uint64_t prev_stat_ms;
+	uint64_t throughput_bps;
 	int radio_tune_pending;
 	double radio_tune_lo_hz;
 	int radio_gain_pending;
@@ -246,6 +255,7 @@ struct ddc_app {
 	struct ddc_vfo_chan vfos[DDC_MAX_VFOS];
 	struct rtltcp_state rtltcp;
 	struct iiod_state iiod;
+	atomic_int state_dirty;
 	atomic_int stopping;
 };
 

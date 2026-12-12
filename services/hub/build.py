@@ -26,7 +26,7 @@ import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-hubd'
 SDR_NAME = 'w1700k-sdrd'
-SOURCES = ('main.c', 'proxy.c', 'captures.c', 'patrol.c', 'net_info.c', 'ctld.c')
+SOURCES = ('main.c', 'proxy.c', 'captures.c', 'patrol.c', 'net_info.c', 'ctld.c', 'sdrctl.c')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
           '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections')
 UNIT_CFLAGS = ('-mcpu=cortex-a53',)

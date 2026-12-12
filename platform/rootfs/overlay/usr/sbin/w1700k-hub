@@ -21,6 +21,7 @@ SPECTRUM_CONF=${W1700K_SPECTRUM_CONF:-/etc/w1700k/spectrum.conf}
 RADAR_CONF=${W1700K_RADAR_CONF:-/etc/w1700k/radar.conf}
 SDR_CONF=${W1700K_SDR_CONF:-/etc/w1700k/sdr.conf}
 DDC_CONF=${W1700K_DDC_CONF:-/etc/w1700k/ddc.conf}
+SOAPYREMOTE_CONF=${W1700K_SOAPYREMOTE_CONF:-/etc/w1700k/soapyremote.conf}
 FPV_CONF=${W1700K_FPV_CONF:-/etc/w1700k/fpv.conf}
 WFB_CONF=${W1700K_WFB_CONF:-/etc/w1700k/wfb.conf}
 AURACAST_CONF=${W1700K_AURACAST_CONF:-/etc/w1700k/auracast.conf}
@@ -54,6 +55,8 @@ SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
 SDR_RUN=${W1700K_SDR_RUN:-/run/w1700k-sdr}
 DDC=${W1700K_DDC:-/usr/sbin/w1700k-ddc}
 DDC_RUN=${W1700K_DDC_RUN:-/run/w1700k-ddc}
+SOAPYREMOTE=${W1700K_SOAPYREMOTE:-/usr/sbin/w1700k-soapyremote}
+SOAPYREMOTE_RUN=${W1700K_SOAPYREMOTE_RUN:-/run/w1700k-soapyremote}
 FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 FPV_RUN=${W1700K_FPV_RUN:-/run/w1700k-fpv}
 WFB=${W1700K_WFB:-/usr/sbin/w1700k-wfb}
@@ -110,6 +113,7 @@ settings() {
 	sdr_port=$(conf_get "$SDR_CONF" SDR_PORT 7700)
 	ddc_port=$(conf_get "$DDC_CONF" DDC_PORT 57025)
 	ddc_rtltcp_port=$(conf_get "$DDC_CONF" DDC_RTLTCP_PORT 1234)
+	soapyremote_port=$(conf_get "$SOAPYREMOTE_CONF" SOAPYREMOTE_PORT 55132)
 	fpv_port=$(conf_get "$FPV_CONF" FPV_PORT 57030)
 	wfb_port=$(conf_get "$WFB_CONF" WFB_PORT 57031)
 	auracast_port=$(conf_get "$AURACAST_CONF" AURACAST_PORT 57032)
@@ -150,6 +154,15 @@ arguments() {
 	fi
 	if [ -x "$ISM" ]; then
 		printf '%s\n' --ism-script "$ISM" --ism-run "$ISM_RUN" --ism-port "$ism_port" --ism-pcap-port "$ism_pcap_port"
+	fi
+	if [ -x "$SOAPYREMOTE" ]; then
+		printf '%s\n' --soapyremote-script "$SOAPYREMOTE" --soapyremote-run "$SOAPYREMOTE_RUN" --soapyremote-port "$soapyremote_port"
+	fi
+	if [ -n "${W1700K_SDR_STATE:-}" ]; then
+		printf '%s\n' --sdr-state "$W1700K_SDR_STATE"
+	fi
+	if [ -n "${W1700K_SDR_LOCK:-}" ]; then
+		printf '%s\n' --sdr-lock "$W1700K_SDR_LOCK"
 	fi
 	if [ -x "$TX" ]; then
 		printf '%s\n' --tx-script "$TX" --tx-run "$TX_RUN" \

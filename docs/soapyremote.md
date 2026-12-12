@@ -1,8 +1,8 @@
 # Pure-C11 SoapyRemote Daemon (`w1700k-soapyremoted`) & Kernel Framer
 
-`w1700k-soapyremoted` is a zero-C++, zero-`libSoapySDR` pure-C11 daemon that speaks the upstream
+`w1700k-soapyremoted` is **Tier 2 (`soapyremote`)** of the [Unified SDR Streaming & DDC Guide](sdr-streaming.md). It is a zero-C++, zero-`libSoapySDR` pure-C11 daemon that speaks the upstream
 `pothosware/SoapyRemote` binary RPC protocol (`SoapyRPCVersion = 0x000400`, default TCP port `55132`)
-and streams live RX IQ samples over UDP or TCP directly from `/dev/w1700k-sdr`.
+and streams live RX IQ samples over UDP or TCP directly from `/dev/w1700k-sdr` (with auto-engaged userspace DDC at `<= 20 Msps` and kernel `export.c` offload at `40/80/160 Msps`).
 
 ## Architecture
 

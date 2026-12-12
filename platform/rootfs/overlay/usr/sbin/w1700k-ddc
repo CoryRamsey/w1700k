@@ -21,11 +21,13 @@ DRONEID=${W1700K_DRONEID:-/usr/sbin/w1700k-droneid}
 SPECTRUM=${W1700K_SPECTRUM:-/usr/sbin/w1700k-spectrum}
 RADAR=${W1700K_RADAR:-/usr/sbin/w1700k-radar}
 SDR=${W1700K_SDR:-/usr/sbin/w1700k-sdr}
+SOAPYREMOTE=${W1700K_SOAPYREMOTE:-/usr/sbin/w1700k-soapyremote}
 FPV=${W1700K_FPV:-/usr/sbin/w1700k-fpv}
 AURACAST=${W1700K_AURACAST:-/usr/sbin/w1700k-auracast}
 ISM=${W1700K_ISM:-/usr/sbin/w1700k-ism}
 TX=${W1700K_TX:-/usr/sbin/w1700k-tx}
 HOLD=$RUN/hold
+OVERRIDE=$RUN/override.conf
 DAEMON=w1700k-ddcd
 
 say() { echo "w1700k-ddc: $*" >&2; }
@@ -34,6 +36,7 @@ die() { say "$*"; exit 1; }
 settings() {
 	[ -r "$CONF" ] && . "$CONF"
 	[ -r "$NETWORK" ] && . "$NETWORK"
+	[ -r "$OVERRIDE" ] && . "$OVERRIDE"
 	listen=${DDC_LISTEN:-0.0.0.0}
 	listen=${listen%/*}
 }
@@ -51,6 +54,15 @@ arguments() {
 		--format "${DDC_FORMAT:-cs16}" --pump-cpu "${DDC_PUMP_CPU:-1}" \
 		--load "$SNIFFER load" --eeprom "$SNIFFER_RUN/eeprom.bin" \
 		--status "$RUN/status.json" --state "$STATE"
+	if [ "${DDC_LEGACY_ENDPOINTS:-0}" = 1 ]; then
+		printf '%s\n' --legacy
+	else
+		printf '%s\n' --no-legacy
+	fi
+	[ -z "${DDC_OUT_RATE:-}" ] || printf '%s\n' --out-rate "$DDC_OUT_RATE"
+	[ "${DDC_RF_LO_PINNED:-0}" = 1 ] && printf '%s\n' --rf-lo-pinned
+	[ -z "${W1700K_SDR_STATE:-}" ] || printf '%s\n' --sdr-state "$W1700K_SDR_STATE"
+	[ -z "${W1700K_SDR_LOCK:-}" ] || printf '%s\n' --sdr-lock "$W1700K_SDR_LOCK"
 	if [ -n "${DDC_EXTRA:-}" ]; then
 		set -f
 		# shellcheck disable=SC2086  # DDC_EXTRA is words
@@ -62,7 +74,7 @@ arguments() {
 running() { pidof "$DAEMON" > /dev/null 2>&1; }
 
 radio_busy_other() {
-	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-sdrd w1700k-fpvd w1700k-auracastd w1700k-ismd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
+	pidof w1700k-sniffd w1700k-elrsd w1700k-esbd w1700k-droneidd w1700k-specd w1700k-radard w1700k-sdrd w1700k-soapyremoted w1700k-fpvd w1700k-auracastd w1700k-ismd w1700k-txd mt7996-stream mt7996-download > /dev/null 2>&1 && return 0
 	if [ -r "$STATE" ]; then
 		grep -q '"session"[[:space:]]*:[[:space:]]*"sniffer"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"elrs"' "$STATE" 2>/dev/null && return 0
@@ -71,6 +83,7 @@ radio_busy_other() {
 		grep -q '"session"[[:space:]]*:[[:space:]]*"spectrum"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"radar"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"sdr"' "$STATE" 2>/dev/null && return 0
+		grep -q '"session"[[:space:]]*:[[:space:]]*"soapyremote"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"fpv"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"auracast"' "$STATE" 2>/dev/null && return 0
 		grep -q '"session"[[:space:]]*:[[:space:]]*"ism"' "$STATE" 2>/dev/null && return 0
@@ -120,11 +133,14 @@ stop() {
 }
 
 start() {
-	for svc in "$SNIFFER" "$ELRS" "$ESB" "$DRONEID" "$SPECTRUM" "$RADAR" "$SDR" "$FPV" "$AURACAST" "$ISM" "$TX"; do
+	for svc in "$SNIFFER" "$ELRS" "$ESB" "$DRONEID" "$SPECTRUM" "$RADAR" "$SDR" "$SOAPYREMOTE" "$FPV" "$AURACAST" "$ISM" "$TX"; do
 		if [ -x "$svc" ]; then
 			"$svc" stop || die "could not stop $svc"
 		fi
 	done
+	if running; then
+		stop || die "could not restart previous DDC daemon"
+	fi
 	mkdir -p "$RUN"
 	: > "$RUN/wanted"
 	rm -f "$HOLD"

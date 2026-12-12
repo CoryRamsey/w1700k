@@ -4,10 +4,11 @@ All on-unit user-space services live under [`services/`](../services/) and share
 
 | Service | Directory | Binary | Unit CLI / Config | Ports / Endpoints | Boot Default |
 | --- | --- | --- | --- | --- | --- |
-| **Control Hub** | [`services/hub/`](../services/hub/) | `w1700k-hubd` | `w1700k-hub` / `hub.conf` | `http://w1700k.local/` / `0.0.0.0:80` | Enabled |
+| **Control Hub** | [`services/hub/`](../services/hub/) | `w1700k-hubd` | `w1700k-hub`, `w1700k-sdrctl` / `hub.conf` | `http://w1700k.local/` / `0.0.0.0:80`, `/api/sdr/*` | Enabled |
 | **Network Supervisor** | [`services/netd/`](../services/netd/) | `w1700k-netd` | `inittab` / `network.conf` | `mDNS :5353`, `LLMNR :5355`, `/run/w1700k-net/state.json` | Enabled |
 | **Multi-Unit Mesh** | [`services/mesh/`](../services/mesh/) | `w1700k-meshd` | `w1700k-mesh` / `mesh.conf` | `UDP 239.77.0.1:57030`, `127.0.0.1:57024`, `/run/w1700k-mesh/` | Enabled |
-| **Wideband SDR Stream** | [`services/hub/`](../services/hub/) | `w1700k-sdrd` | `w1700k-sdr` / `sdr.conf` | `UDP 10.77.0.10:7700` | On-demand |
+| **Wideband SDR Stream (Tier 3)** | [`services/hub/`](../services/hub/) | `w1700k-sdrd` | `w1700k-sdr` / `sdr.conf` | `UDP 10.77.0.10:7700` ([Unified SDR Guide](sdr-streaming.md)) | On-demand |
+| **SoapyRemote SDR (Tier 2)** | [`services/soapyremote/`](../services/soapyremote/) | `w1700k-soapyremoted` | `w1700k-soapyremote` / `soapyremote.conf` | `TCP :55132` + UDP `CS12`/`CS16` ([Unified SDR Guide](sdr-streaming.md)) | On-demand |
 | **802.11 Wi-Fi Sniffer** | [`services/sniffer/`](../services/sniffer/) | `w1700k-sniffd` | `w1700k-sniffer` / `sniffer.conf` | `TCP@10.77.0.1:57012` | Enabled |
 | **Counter-Surveillance (SigWatch)** | [`services/sigwatch/`](../services/sigwatch/) | `w1700k-sigwatchd` | `w1700k-sigwatch` / `sigwatch.conf` | `http://10.77.0.1:57018/` | On-demand (companion to `sniffer`) |
 | **GNSS / GPS Viewer** | [`services/gps/`](../services/gps/) | `w1700k-gpsd` | `w1700k-gpsview` / `gpsview.conf` | `http://10.77.0.1:57019/`, `TCP :57020`, `127.0.0.1:57021` | On-demand (independent of MT7996) |

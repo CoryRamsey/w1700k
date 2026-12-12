@@ -37,6 +37,15 @@ main{display:grid;gap:14px;padding:16px 18px;max-width:1360px;margin:0 auto}
 .sdr-opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;background:#0b0f14;border:1px solid #21262d;border-radius:6px;padding:8px 10px}
 .sdr-opts label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--dim)}
 .sdr-opts select,.sdr-opts input{background:#161b22;color:var(--fg);border:1px solid var(--bd);border-radius:4px;padding:4px 6px;font:inherit;font-size:12px}
+.sdr-tiers{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin:8px 0}
+.sdr-tier-btn{display:flex;flex-direction:column;align-items:flex-start;gap:3px;padding:10px 12px;background:#0d1117;border:1px solid var(--bd);border-radius:8px;color:var(--fg);cursor:pointer;text-align:left}
+.sdr-tier-btn:hover{border-color:#58a6ff}
+.sdr-tier-btn.sel{border-color:#2f81f7;background:#0f1d33;box-shadow:0 0 0 1px #2f81f7}
+.sdr-tier-btn.live{border-color:#2ea043}
+.sdr-tier-btn b{font-size:12px}
+.sdr-tier-btn span{font-size:11px;color:var(--dim)}
+.sdr-conflict{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;margin:8px 0;background:#2a190a;border:1px solid #d29922;border-radius:6px;font-size:12px;color:#f0c674}
+.sdr-ddc-strip{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:7px 10px;margin:6px 0;background:#0b0f14;border:1px solid #21262d;border-radius:6px;font-size:11px}
 .actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:auto;padding-top:4px}
 button,a.btn{display:inline-flex;align-items:center;gap:6px;background:#21262d;color:var(--fg);border:1px solid var(--bd);border-radius:5px;padding:6px 12px;font:inherit;font-size:12px;text-decoration:none;cursor:pointer}
 button:hover:not(:disabled),a.btn:hover:not(.disabled){border-color:var(--acc);color:#fff}
@@ -476,8 +485,20 @@ footer{padding:6px 18px 18px;max-width:1360px;margin:0 auto;color:var(--dim);fon
 const $ = id => document.getElementById(id);
 let busyAction = false;
 let polling = false;
-const sdrForm = {band: '1', rate: '160', lo_mhz: '', packing: 'auto', link_mbps: '', dst_ip: '10.77.0.10'};
+const sdrForm = {
+  tier: 'libiio',
+  band: '0',
+  rate: '5',
+  center_mhz: '',
+  rf_lo_mhz: '',
+  ddc_offset_mhz: '0',
+  rf_lo_pinned: false,
+  packing: 'auto',
+  link_mbps: '',
+  dst_ip: '10.77.0.10',
+};
 let sdrFormTouched = false;
+let lastSdrSnapshot = null;
 const txForm = {mode: 'loopback', band: '0'};
 let txFormTouched = false;
 
@@ -903,20 +924,68 @@ function fallbackCopy(txt, cb) {
   }
 }
 
-function collectSdrPayload() {
+let sdrFormLastEdit = '';
+function collectSdrPayload(extraFlags) {
+  const tier = sdrForm.tier || 'libiio';
   const out = {
-    band: parseInt(sdrForm.band, 10),
-    rate: parseInt(sdrForm.rate, 10),
-    packing: sdrForm.packing,
+    tier,
+    band: parseInt(sdrForm.band, 10) || 0,
   };
-  const lo = parseFloat(sdrForm.lo_mhz);
-  if (!Number.isNaN(lo) && lo > 0) out.lo_hz = Math.round(lo * 1e6);
-  const lmRaw = String(sdrForm.link_mbps || '').trim();
-  if (lmRaw) {
-    out.link_mbps = /^\d+$/.test(lmRaw) ? parseInt(lmRaw, 10) : lmRaw;
+  const rVal = parseFloat(sdrForm.rate);
+  if (!Number.isNaN(rVal) && rVal > 0) out.rate_hz = Math.round(rVal * 1e6);
+  const ctr = parseFloat(sdrForm.center_mhz);
+  if (tier !== 'wideband') {
+    out.rf_lo_pinned = !!sdrForm.rf_lo_pinned;
+    const rflo = parseFloat(sdrForm.rf_lo_mhz);
+    const offRaw = String(sdrForm.ddc_offset_mhz ?? '').trim();
+    const off = offRaw === '' ? NaN : parseFloat(offRaw);
+    const useOffset = sdrFormLastEdit === 'ddc_offset_mhz' || sdrFormLastEdit === 'rf_lo_mhz' ||
+                      (out.rf_lo_pinned && !Number.isNaN(off)) ||
+                      (!Number.isNaN(off) && Math.abs(off) > 0 && sdrFormLastEdit !== 'center_mhz');
+    if (useOffset) {
+      if (!Number.isNaN(rflo) && rflo > 0) out.rf_lo_hz = Math.round(rflo * 1e6);
+      if (!Number.isNaN(off)) out.ddc_offset_hz = Math.round(off * 1e6);
+    } else {
+      if (!Number.isNaN(ctr) && ctr > 0) out.center_hz = Math.round(ctr * 1e6);
+      if (out.rf_lo_pinned && !Number.isNaN(rflo) && rflo > 0) out.rf_lo_hz = Math.round(rflo * 1e6);
+    }
+  } else {
+    if (!Number.isNaN(ctr) && ctr > 0) out.center_hz = Math.round(ctr * 1e6);
+    out.packing = sdrForm.packing || 'auto';
+    const rflo = parseFloat(sdrForm.rf_lo_mhz);
+    if (!Number.isNaN(rflo) && rflo > 0) out.rf_lo_hz = Math.round(rflo * 1e6);
+    const lmRaw = String(sdrForm.link_mbps || '').trim();
+    if (lmRaw && /^\d+$/.test(lmRaw)) out.link_mbps = parseInt(lmRaw, 10);
+    if ((sdrForm.dst_ip || '').trim()) out.dst_ip = sdrForm.dst_ip.trim();
   }
-  if (sdrForm.dst_ip.trim()) out.dst_ip = sdrForm.dst_ip.trim();
+  if (extraFlags) Object.assign(out, extraFlags);
   return out;
+}
+
+async function doSdrApi(endpoint, payload) {
+  if (busyAction) return;
+  busyAction = true;
+  try {
+    const r = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload || {}),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 409 && j.conflict) {
+      showToast('Conflict: ' + (j.error || ('In use by ' + (j.owner || 'another controller'))), false);
+    } else if (!r.ok || j.ok === false) {
+      showToast('SDR error: ' + (j.error || j.output || ('HTTP ' + r.status)), false);
+    } else {
+      sdrFormTouched = false;
+      showToast('SDR updated (' + (j.tier || payload.tier || endpoint.split('/').pop()) + ')', true);
+    }
+  } catch (e) {
+    showToast('SDR request failed: ' + e.message, false);
+  } finally {
+    busyAction = false;
+    poll();
+  }
 }
 
 function collectTxPayload() {
@@ -934,9 +1003,32 @@ function render(data) {
   const host = unitHost();
   $('banner-host').textContent = 'Host: ' + host + (data.listen ? ' (hub ' + data.listen + ')' : '');
 
+  if (data.sdr) {
+    lastSdrSnapshot = data.sdr;
+    if (!sdrFormTouched && data.sdr.active && data.sdr.tier) {
+      sdrForm.tier = data.sdr.tier;
+      if (data.sdr.band != null) sdrForm.band = String(data.sdr.band);
+      const ddc = data.sdr.ddc || {};
+      const outR = ddc.out_rate_hz || data.sdr.rf_rate_hz;
+      if (outR) sdrForm.rate = String(Math.round((outR / 1e6) * 100) / 100);
+      if (ddc.center_hz) sdrForm.center_mhz = (ddc.center_hz / 1e6).toFixed(3).replace(/\.?0+$/, '');
+      if (data.sdr.rf_lo_hz) sdrForm.rf_lo_mhz = (data.sdr.rf_lo_hz / 1e6).toFixed(3).replace(/\.?0+$/, '');
+      if (ddc.offset_hz != null) sdrForm.ddc_offset_mhz = (ddc.offset_hz / 1e6).toFixed(3).replace(/\.?0+$/, '');
+      sdrForm.rf_lo_pinned = !!ddc.rf_lo_pinned;
+      if (data.sdr.endpoint) {
+        if (data.sdr.endpoint.packing) sdrForm.packing = data.sdr.endpoint.packing;
+        if (data.sdr.endpoint.dst_ip) sdrForm.dst_ip = data.sdr.endpoint.dst_ip;
+      }
+    }
+  }
   const radioPill = $('hub-radio');
   const detail = $('banner-detail');
-  if (data.host_stream) {
+  if (data.sdr && data.sdr.active) {
+    const ownLbl = (data.sdr.owner || 'none').toUpperCase();
+    radioPill.textContent = 'SDR: ' + (data.sdr.tier || 'active') + ' (' + ownLbl + ')';
+    radioPill.className = (data.sdr.owner === 'ssh' || data.sdr.owner === 'host') ? 'pill warn' : 'pill ok';
+    detail.textContent = 'Active SDR tier: ' + (data.sdr.tier || '?') + ' via ' + (data.sdr.daemon || '?') + ' · Owner: ' + ownLbl;
+  } else if (data.host_stream) {
     radioPill.textContent = 'Wideband SDR (host)';
     radioPill.className = 'pill ok';
     detail.textContent = 'mt7996-stream is streaming IQ to a host client. Use Stop All or launch any service to switch.';
@@ -1255,7 +1347,182 @@ function render(data) {
 
   const cards = $('cards');
   cards.innerHTML = '';
+
+  /* Unified 3-Tier SDR Streaming Panel (libiio / soapyremote / wideband + Interleaved DDC) */
+  {
+    const sdr = data.sdr || {state: 'idle', active: false, owner: 'none', ddc: {}, endpoint: {}, tiers: {}};
+    const tiersAvail = sdr.tiers || {libiio: true, soapyremote: false, wideband: true};
+    const ddc = sdr.ddc || {};
+    const ep = sdr.endpoint || {};
+    const selTier = sdrForm.tier || (sdr.active && sdr.tier ? sdr.tier : 'libiio');
+    const isExtOwner = !!(sdr.active && (sdr.owner === 'ssh' || sdr.owner === 'host'));
+    const isNonSdr = !!(sdr.non_sdr_service);
+    const isWide = (selTier === 'wideband');
+    const liveTierMatches = !!(sdr.active && sdr.tier === selTier);
+    const h = ncHost();
+
+    let connectCmd = '';
+    if (selTier === 'libiio') {
+      connectCmd = `iio_info -u ip:${h}  # SDR++ / GNU Radio PlutoSDR URI: ip:${h} (TCP :${ep.port || 30431})`;
+    } else if (selTier === 'soapyremote') {
+      connectCmd = `SoapySDRUtil --probe="driver=remote,remote=tcp://${h}:${ep.port || 55132}"`;
+    } else {
+      connectCmd = `host/stream/build/w1700k-stream --bind ${ep.dst_ip || sdrForm.dst_ip || '10.77.0.10'} --port ${ep.port || 7700}`;
+    }
+
+    let conflictBanner = '';
+    if (isExtOwner) {
+      conflictBanner = `
+        <div class="sdr-conflict">
+          <span><strong>In use by ${esc((sdr.owner || 'SSH').toUpperCase())} / ${esc(sdr.daemon || sdr.tier || 'SDR')}</strong> — WebUI edits are locked to respect the active SSH/CLI session.</span>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="primary" id="btn-sdr-takeover" ${busyAction ? 'disabled' : ''}>Take Over (${esc(selTier)})</button>
+            <button type="button" class="danger" id="btn-sdr-force-stop" ${busyAction ? 'disabled' : ''}>Take Over &amp; Stop</button>
+          </div>
+        </div>`;
+    } else if (isNonSdr) {
+      conflictBanner = `
+        <div class="sdr-conflict">
+          <span>Radio currently held by <strong>${esc(sdr.non_sdr_service)}</strong> (${esc(sdr.daemon || '')}). Launching an SDR tier will cleanly stop it first.</span>
+        </div>`;
+    }
+
+    const rfLoTxt = sdr.rf_lo_hz ? (sdr.rf_lo_hz / 1e6).toFixed(3) + ' MHz' : '—';
+    const rfRateTxt = sdr.rf_rate_hz ? (sdr.rf_rate_hz / 1e6).toFixed(1) + ' Msps' : '—';
+    const ddcTxt = !sdr.active ? 'Idle' : (ddc.bypassed ? 'Bypassed (Wideband)'
+      : (ddc.engaged ? ('Engaged ' + (ddc.decim || 1) + 'x · ' + ((ddc.out_rate_hz || 0) / 1e6).toFixed(2) + ' Msps' + (ddc.auto ? ' (auto)' : '')) : 'Off (Full-Rate)'));
+    const ctrTxt = (sdr.active && ddc.center_hz) ? (ddc.center_hz / 1e6).toFixed(3) + ' MHz (' + (ddc.offset_hz >= 0 ? '+' : '') + ((ddc.offset_hz || 0) / 1e6).toFixed(3) + 'M)' : '—';
+    const tpTxt = sdr.throughput_bps ? (sdr.throughput_bps / 1e6).toFixed(1) + ' Mbps' : '0 Mbps';
+
+    const rateOpts = isWide
+      ? [['40','40 Msps'],['80','80 Msps'],['160','160 Msps'],['320','320 Msps']]
+      : (selTier === 'libiio'
+          ? [['1.25','1.25 Msps (DDC)'],['2.5','2.5 Msps (DDC)'],['5','5 Msps (DDC)'],['10','10 Msps (DDC)'],['20','20 Msps (DDC)']]
+          : [['1.25','1.25 Msps (Auto-DDC)'],['2.5','2.5 Msps (Auto-DDC)'],['5','5 Msps (Auto-DDC)'],['10','10 Msps (Auto-DDC)'],['20','20 Msps (Auto-DDC)'],['40','40 Msps (Native)'],['80','80 Msps (Native)'],['160','160 Msps (Native)']]);
+    const rateSelVal = rateOpts.some(([v]) => v === String(sdrForm.rate)) ? String(sdrForm.rate) : rateOpts[Math.min(2, rateOpts.length - 1)][0];
+
+    const sdrCard = document.createElement('section');
+    sdrCard.className = 'card wide' + (sdr.active ? ' active' : '');
+    sdrCard.innerHTML = `
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Unified SDR Streaming (3 Tiers · Interleaved DDC)</h2>
+          <div class="daemon-tag">Shared WebUI ↔ SSH/CLI state · Owner: ${esc((sdr.owner || 'none').toUpperCase())}${sdr.daemon ? ' · ' + esc(sdr.daemon) : ''}</div>
+        </div>
+        <span class="${pillClass(sdr.state)}">${esc(sdr.state || 'idle')}</span>
+      </div>
+      ${conflictBanner}
+      <div class="sdr-tiers">
+        <button type="button" class="sdr-tier-btn ${selTier === 'libiio' ? 'sel' : ''} ${sdr.active && sdr.tier === 'libiio' ? 'live' : ''}" data-sdr-tier="libiio" ${tiersAvail.libiio === false ? 'disabled' : ''}>
+          <b>Tier 1 · Easy / Low-BW (libiio)</b>
+          <span>PlutoSDR IIOD :30431 · 1 GbE / Wi-Fi / MTU 1500 · Auto-DDC</span>
+        </button>
+        <button type="button" class="sdr-tier-btn ${selTier === 'soapyremote' ? 'sel' : ''} ${sdr.active && sdr.tier === 'soapyremote' ? 'live' : ''}" data-sdr-tier="soapyremote" ${tiersAvail.soapyremote === false ? 'disabled' : ''}>
+          <b>Tier 2 · General-Purpose (SoapyRemote)</b>
+          <span>TCP :55132 + UDP CS12/CS16 · Offload 40–160M &amp; Auto-DDC ≤20M</span>
+        </button>
+        <button type="button" class="sdr-tier-btn ${selTier === 'wideband' ? 'sel' : ''} ${sdr.active && sdr.tier === 'wideband' ? 'live' : ''}" data-sdr-tier="wideband" ${tiersAvail.wideband === false ? 'disabled' : ''}>
+          <b>Tier 3 · Wideband SDR (8-Stream UDP)</b>
+          <span>40–320 Msps · 5/10 GbE · Packing schedules · DDC bypassed</span>
+        </button>
+      </div>
+      <div class="metrics">
+        <div class="m"><b>${esc(rfLoTxt)}</b><span>Wideband RF LO</span></div>
+        <div class="m"><b>${esc(rfRateTxt)}</b><span>RF Capture Rate</span></div>
+        <div class="m"><b>${esc(ddcTxt)}</b><span>DDC Zoom / Decim</span></div>
+        <div class="m"><b>${esc(ctrTxt)}</b><span>Effective Center (Offset)</span></div>
+        <div class="m"><b>${esc((sdr.clients || 0) + ' · ' + tpTxt)}</b><span>Clients · Throughput</span></div>
+        <div class="m"><b>${esc((ep.protocol || '—') + (ep.port ? ' :' + ep.port : ''))}</b><span>Active Endpoint</span></div>
+      </div>
+      ${sdr.error ? `<div class="bad" style="font-size:11px;margin:4px 0">Error: ${esc(sdr.error)}</div>` : ''}
+      <div class="sdr-opts">
+        <label>Band
+          <select data-sdr-field="band">
+            <option value="0" ${sdrForm.band === '0' ? 'selected' : ''}>0 — 2.4 GHz (2442M)</option>
+            <option value="1" ${sdrForm.band === '1' ? 'selected' : ''}>1 — 5 GHz (5250M)</option>
+            <option value="2" ${sdrForm.band === '2' ? 'selected' : ''}>2 — 6 GHz (6105M)</option>
+          </select>
+        </label>
+        <label>Sample Rate
+          <select data-sdr-field="rate">
+            ${rateOpts.map(([v, lbl]) => `<option value="${esc(v)}" ${rateSelVal === v ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+          </select>
+        </label>
+        <label>Center Freq MHz (blank = band default)
+          <input type="text" data-sdr-field="center_mhz" placeholder="e.g. 2442" value="${esc(sdrForm.center_mhz)}">
+        </label>
+        ${!isWide ? `
+        <label>RF LO MHz (pin for DDC zoom)
+          <input type="text" data-sdr-field="rf_lo_mhz" placeholder="auto" value="${esc(sdrForm.rf_lo_mhz)}">
+        </label>
+        <label>DDC Offset MHz (±45% RF span)
+          <input type="text" data-sdr-field="ddc_offset_mhz" placeholder="0" value="${esc(sdrForm.ddc_offset_mhz)}">
+        </label>
+        <label style="flex-direction:row;align-items:center;gap:6px;padding-top:16px">
+          <input type="checkbox" data-sdr-check="rf_lo_pinned" ${sdrForm.rf_lo_pinned ? 'checked' : ''}>
+          <span>Pin RF LO (glitch-free DDC)</span>
+        </label>` : `
+        <label>Packing
+          <select data-sdr-field="packing">
+            <option value="auto" ${sdrForm.packing === 'auto' ? 'selected' : ''}>auto (by link)</option>
+            <option value="raw" ${sdrForm.packing === 'raw' ? 'selected' : ''}>raw (14b)</option>
+            <option value="full" ${sdrForm.packing === 'full' ? 'selected' : ''}>full (lossless)</option>
+            <option value="half" ${sdrForm.packing === 'half' ? 'selected' : ''}>half (320M 10G)</option>
+            <option value="split" ${sdrForm.packing === 'split' ? 'selected' : ''}>split (320M 5G)</option>
+            <option value="16" ${sdrForm.packing === '16' ? 'selected' : ''}>16b reduced</option>
+            <option value="14" ${sdrForm.packing === '14' ? 'selected' : ''}>14b reduced</option>
+            <option value="8" ${sdrForm.packing === '8' ? 'selected' : ''}>8b reduced</option>
+            <option value="7" ${sdrForm.packing === '7' ? 'selected' : ''}>7b reduced</option>
+          </select>
+        </label>
+        <label>Link Cap Mbps (blank = port speed)
+          <input type="text" data-sdr-field="link_mbps" placeholder="auto (e.g. 2500)" value="${esc(sdrForm.link_mbps)}">
+        </label>
+        <label>Host Target IP
+          <input type="text" data-sdr-field="dst_ip" value="${esc(sdrForm.dst_ip)}">
+        </label>`}
+      </div>
+      <div class="pcap-box" style="margin-top:8px">
+        <code>${esc(connectCmd)}</code>
+        <button type="button" data-copy="${esc(connectCmd)}">Copy</button>
+      </div>
+      <div class="actions">
+        <button type="button" class="primary" id="btn-sdr-start" ${(busyAction || isExtOwner) ? 'disabled' : ''}>${liveTierMatches ? 'Restart Tier' : (isNonSdr ? 'Stop ' + esc(sdr.non_sdr_service) + ' & Launch ' + esc(selTier) : 'Launch ' + esc(selTier))}</button>
+        ${liveTierMatches && !isWide ? `<button type="button" id="btn-sdr-tune" ${(busyAction || isExtOwner) ? 'disabled' : ''}>Tune Live (DDC)</button>` : ''}
+        <button type="button" class="danger" id="btn-sdr-stop" ${(busyAction || !sdr.active || isExtOwner) ? 'disabled' : ''}>Stop SDR</button>
+      </div>`;
+    cards.appendChild(sdrCard);
+
+    sdrCard.querySelectorAll('[data-sdr-tier]').forEach(b => {
+      b.addEventListener('click', () => {
+        sdrFormTouched = true;
+        sdrForm.tier = b.dataset.sdrTier;
+        if (sdrForm.tier === 'wideband' && parseFloat(sdrForm.rate) <= 20) sdrForm.rate = '160';
+        else if (sdrForm.tier === 'libiio' && parseFloat(sdrForm.rate) > 20) sdrForm.rate = '5';
+        render(data);
+      });
+    });
+    sdrCard.querySelectorAll('[data-sdr-check]').forEach(el => {
+      el.addEventListener('change', () => {
+        sdrFormTouched = true;
+        sdrForm[el.dataset.sdrCheck] = !!el.checked;
+      });
+    });
+    const bStart = sdrCard.querySelector('#btn-sdr-start');
+    if (bStart) bStart.addEventListener('click', () => doSdrApi('/api/sdr/start', collectSdrPayload(isNonSdr ? {takeover: true} : {})));
+    const bTune = sdrCard.querySelector('#btn-sdr-tune');
+    if (bTune) bTune.addEventListener('click', () => doSdrApi('/api/sdr/tune', collectSdrPayload()));
+    const bStop = sdrCard.querySelector('#btn-sdr-stop');
+    if (bStop) bStop.addEventListener('click', () => doSdrApi('/api/sdr/stop', {}));
+    const bTake = sdrCard.querySelector('#btn-sdr-takeover');
+    if (bTake) bTake.addEventListener('click', () => doSdrApi('/api/sdr/start', collectSdrPayload({takeover: true, force: true})));
+    const bFStop = sdrCard.querySelector('#btn-sdr-force-stop');
+    if (bFStop) bFStop.addEventListener('click', () => doSdrApi('/api/sdr/stop', {takeover: true, force: true}));
+  }
+
   for (const s of data.services) {
+    /* Fold SDR streaming tiers (ddc, soapyremote, sdr) into the unified 3-tier SDR panel above. */
+    if (s.id === 'ddc' || s.id === 'soapyremote' || s.id === 'sdr') continue;
     const isActive = s.running || s.state === 'starting';
     const isSdr = s.id === 'sdr';
     const card = document.createElement('section');
@@ -1479,6 +1746,7 @@ function render(data) {
   cards.querySelectorAll('[data-sdr-field]').forEach(el => {
     const sync = () => {
       sdrFormTouched = true;
+      sdrFormLastEdit = el.dataset.sdrField || '';
       sdrForm[el.dataset.sdrField] = el.value;
     };
     el.addEventListener('change', sync);

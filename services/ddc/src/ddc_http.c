@@ -351,18 +351,25 @@ size_t ddc_build_status_json(struct ddc_app *app, char *buf, size_t cap)
 
 	dsb_printf(&sb, ",\"band\":%d,\"lo_hz\":%.0f,\"rate_msps\":%.3f,\"fs_in\":%.0f,"
 			"\"http_port\":%d,\"active_vfos\":%d,\"clients\":%d,"
+			"\"legacy_endpoints\":%s,\"rf_lo_pinned\":%s,\"ddc_offset_hz\":%.1f,"
+			"\"throughput_bps\":%" PRIu64 ","
 			"\"slices_in\":%" PRIu64 ",\"slices_gap\":%" PRIu64,
 		   app->band, lo_out, fs_out / 1e6, fs_out,
 		   app->http_bound_port ? app->http_bound_port : app->http_port,
-		   active_vfos, total_clients, app->slices_in, app->slices_gap);
+		   active_vfos, total_clients,
+		   app->legacy_endpoints ? "true" : "false",
+		   app->rf_lo_pinned ? "true" : "false",
+		   isfinite(app->ddc_offset_hz) ? app->ddc_offset_hz : 0.0,
+		   app->throughput_bps, app->slices_in, app->slices_gap);
 	if (app->error_str[0]) {
 		dsb_puts(&sb, ",\"error\":");
 		dsb_json_str(&sb, app->error_str);
 	}
-	dsb_printf(&sb, ",\"rtltcp\":{\"port\":%d,\"connected\":%s,\"center_hz\":%" PRIu64
+	dsb_printf(&sb, ",\"rtltcp\":{\"enabled\":%s,\"port\":%d,\"connected\":%s,\"center_hz\":%" PRIu64
 			",\"sample_rate_hz\":%u,\"decim\":%u,\"gain_mode\":%d,"
 			"\"gain_tenth_db\":%d,\"ppm\":%d,\"cmds_rx\":%" PRIu64
 			",\"bytes_tx\":%" PRIu64 ",\"drops\":%" PRIu64 "}",
+		   app->rtltcp.listen_fd >= 0 ? "true" : "false",
 		   app->rtltcp.port, app->rtltcp.client.fd >= 0 ? "true" : "false",
 		   app->rtltcp.center_hz, app->rtltcp.sample_rate_hz,
 		   app->rtltcp.dsp.decim ? app->rtltcp.dsp.decim : 32u,
@@ -468,6 +475,12 @@ static void send_http(struct http_conn *c, int code, const char *reason,
 
 static void handle_vfo_post(struct ddc_app *app, struct http_conn *c, const char *body)
 {
+	if (!app->legacy_endpoints) {
+		const char *e = "{\"ok\":false,\"error\":\"legacy VFO endpoints disabled (opt in with --legacy or DDC_LEGACY_ENDPOINTS=1)\"}\n";
+
+		send_http(c, 403, "Forbidden", "application/json", e, strlen(e));
+		return;
+	}
 	if (!j_valid_obj(body)) {
 		const char *e = "{\"ok\":false,\"error\":\"invalid json\"}\n";
 
@@ -619,6 +632,154 @@ static void handle_vfo_post(struct ddc_app *app, struct http_conn *c, const char
 	send_http(c, 200, "OK", "application/json", ok_buf, n > 0 ? (size_t)n : 0);
 }
 
+static void handle_ddc_post(struct ddc_app *app, struct http_conn *c, const char *body)
+{
+	if (!j_valid_obj(body)) {
+		const char *e = "{\"ok\":false,\"error\":\"invalid json\"}\n";
+
+		send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+		return;
+	}
+	int have_rf_lo = 0, have_center = 0, have_off = 0, have_rate = 0, have_decim = 0, have_pin = 0;
+	double rf_lo_hz = 0.0, center_hz = 0.0, offset_hz = 0.0, rate_hz = 0.0;
+	int64_t decim_i64 = 0;
+	int pin_val = 0;
+
+	if (j_val(body, "rf_lo_hz")) {
+		if (!j_dbl(body, "rf_lo_hz", &rf_lo_hz) || !ddc_valid_lo_for_band(app->band, rf_lo_hz)) {
+			const char *e = "{\"ok\":false,\"error\":\"rf_lo_hz out of range for active band\"}\n";
+
+			send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+			return;
+		}
+		have_rf_lo = 1;
+	}
+	if (j_val(body, "center_hz")) {
+		if (!j_dbl(body, "center_hz", &center_hz) || !ddc_valid_lo_for_band(app->band, center_hz)) {
+			const char *e = "{\"ok\":false,\"error\":\"center_hz out of range for active band\"}\n";
+
+			send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+			return;
+		}
+		have_center = 1;
+	}
+	if (j_val(body, "offset_hz")) {
+		if (!j_dbl(body, "offset_hz", &offset_hz) || fabs(offset_hz) > app->fs_in * 0.45) {
+			const char *e = "{\"ok\":false,\"error\":\"offset_hz out of Nyquist range\"}\n";
+
+			send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+			return;
+		}
+		have_off = 1;
+	}
+	if (j_val(body, "rate_hz") || j_val(body, "out_rate_hz")) {
+		const char *k = j_val(body, "rate_hz") ? "rate_hz" : "out_rate_hz";
+
+		if (!j_dbl(body, k, &rate_hz) || rate_hz <= 0.0 || rate_hz > app->fs_in) {
+			const char *e = "{\"ok\":false,\"error\":\"rate_hz out of range\"}\n";
+
+			send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+			return;
+		}
+		have_rate = 1;
+	}
+	if (j_val(body, "decim")) {
+		if (!j_i64(body, "decim", &decim_i64) || decim_i64 < 1 || decim_i64 > 128 ||
+		    !ddc_decim_valid((unsigned)decim_i64)) {
+			const char *e = "{\"ok\":false,\"error\":\"decim must be power of two in 1..128\"}\n";
+
+			send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+			return;
+		}
+		have_decim = 1;
+	}
+	if (j_val(body, "rf_lo_pinned")) {
+		if (!j_bool(body, "rf_lo_pinned", &pin_val)) {
+			const char *e = "{\"ok\":false,\"error\":\"rf_lo_pinned must be boolean\"}\n";
+
+			send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+			return;
+		}
+		have_pin = 1;
+	}
+
+	pthread_mutex_lock(&app->cfg_lock);
+	double cur_lo = app->radio_tune_pending ? app->radio_tune_lo_hz : app->lo_hz;
+	double new_lo = have_rf_lo ? rf_lo_hz : cur_lo;
+	int pinned = have_pin ? pin_val : app->rf_lo_pinned;
+	double new_off = app->ddc_offset_hz;
+	double max_off = app->fs_in * 0.45;
+	int want_lo_tune = have_rf_lo && fabs(new_lo - cur_lo) > 1.0;
+
+	if (have_off) {
+		new_off = offset_hz;
+		if (have_rf_lo)
+			pinned = 1;
+	} else if (have_center) {
+		double diff = center_hz - new_lo;
+
+		if (fabs(diff) <= max_off) {
+			new_off = diff;
+		} else if (pinned || have_rf_lo) {
+			pthread_mutex_unlock(&app->cfg_lock);
+			const char *e = "{\"ok\":false,\"error\":\"center_hz outside pinned RF LO span\"}\n";
+
+			send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+			return;
+		} else {
+			new_lo = center_hz;
+			new_off = 0.0;
+			want_lo_tune = 1;
+		}
+	}
+
+	if (fabs(new_off) > max_off) {
+		pthread_mutex_unlock(&app->cfg_lock);
+		const char *e = "{\"ok\":false,\"error\":\"ddc offset exceeds Nyquist margin\"}\n";
+
+		send_http(c, 400, "Bad Request", "application/json", e, strlen(e));
+		return;
+	}
+
+	unsigned new_decim = app->iiod.decim ? app->iiod.decim : 32u;
+
+	if (have_decim)
+		new_decim = (unsigned)decim_i64;
+	else if (have_rate)
+		new_decim = rtltcp_pick_decim(app->fs_in, (uint32_t)llround(rate_hz));
+
+	app->rf_lo_pinned = pinned;
+	app->ddc_offset_hz = new_off;
+	if (want_lo_tune) {
+		if (app->src_mode == DDC_SRC_RADIO) {
+			app->radio_tune_lo_hz = new_lo;
+			app->radio_tune_pending = 1;
+		} else {
+			app->lo_hz = new_lo;
+		}
+	}
+	app->iiod.decim = new_decim;
+	app->iiod.sample_rate_hz = (uint32_t)llround(app->fs_in / (double)new_decim);
+	app->iiod.rf_bandwidth_hz = app->iiod.sample_rate_hz;
+	app->iiod.center_hz = (uint64_t)llround(new_lo + new_off);
+	ddc_dsp_init(&app->iiod.dsp, app->fs_in, new_off, new_decim, DDC_FMT_CS16);
+	atomic_store_explicit(&app->state_dirty, 1, memory_order_release);
+
+	uint64_t resp_ctr = app->iiod.center_hz;
+	uint32_t resp_rate = app->iiod.sample_rate_hz;
+	pthread_mutex_unlock(&app->cfg_lock);
+
+	char ok_buf[320];
+	int n = snprintf(ok_buf, sizeof(ok_buf),
+			 "{\"ok\":true,\"rf_lo_hz\":%.0f,\"offset_hz\":%.1f,"
+			 "\"center_hz\":%" PRIu64 ",\"out_rate_hz\":%u,\"decim\":%u,"
+			 "\"rf_lo_pinned\":%s}\n",
+			 new_lo, new_off, resp_ctr, resp_rate, new_decim,
+			 pinned ? "true" : "false");
+
+	send_http(c, 200, "OK", "application/json", ok_buf, n > 0 ? (size_t)n : 0);
+}
+
 static void handle_radio_post(struct ddc_app *app, struct http_conn *c, const char *body)
 {
 	if (!j_valid_obj(body)) {
@@ -692,6 +853,10 @@ static void dispatch_http(struct ddc_app *app, struct http_conn *c, const char *
 	}
 	if (strcmp(method, "POST") == 0 && strcmp(target, "/api/vfo") == 0) {
 		handle_vfo_post(app, c, hdr_end + 4);
+		return;
+	}
+	if (strcmp(method, "POST") == 0 && strcmp(target, "/api/ddc") == 0) {
+		handle_ddc_post(app, c, hdr_end + 4);
 		return;
 	}
 	if (strcmp(method, "POST") == 0 && strcmp(target, "/api/radio") == 0) {
