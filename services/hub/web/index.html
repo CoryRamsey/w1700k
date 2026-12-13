@@ -828,15 +828,15 @@ function serviceMetrics(s, radio) {
     const bnames = ['2.4 GHz (B0)', '5 GHz (B1)', '6 GHz (B2)'];
     const bstr = st.band != null ? (bnames[st.band] || ('Band ' + st.band)) : '2.4 GHz (B0)';
     const fstr = st.freq_mhz ? Number(st.freq_mhz).toFixed(1) + ' MHz' : '2442.0 MHz';
-    const rstr = st.rate_msps ? Number(st.rate_msps).toFixed(3) + ' Msps' : '0.250 Msps';
+    const gstr = st.gen_summary || (st.rf_on ? (st.gen_mode || 'active') : 'Idle (Muted)');
     const mstr = st.mode === 'antenna' ? 'antenna (FEM/ePA ON)'
                : st.mode === 'digital' ? 'digital (A-die OFF)'
                : 'loopback (ePA OFF)';
     return [
+      ['Generator', gstr],
       ['Band / LO', bstr + ' @ ' + fstr],
-      ['TX Rate', rstr],
       ['TX Mode', mstr],
-      ['DMA TX / Armed', (st.dma_tx ? 'WFDMA17' : 'CTL+DMA') + ' · ' + (st.armed ? 'armed' : 'idle')],
+      ['DMA TX / Armed', (st.dma_tx ? 'WFDMA17' : 'CTL+DMA') + ' · ' + (st.rf_on ? 'RF ON' : (st.armed ? 'armed' : 'idle'))],
     ];
   }
   return [['State', s.state]];
@@ -1589,32 +1589,38 @@ function render(data) {
       const iqPort = s.pcap_port || 7701;
       const ctlPort = s.spa_port || 7702;
       const soapyArg = `driver=w1700k,tx_host=${ncHost()},tx_port=${iqPort},tx_ctl_port=${ctlPort},tx_mode=${modeStr}`;
+      const rfOn = !!(s.status && s.status.rf_on);
+      const genSum = (s.status && s.status.gen_summary) ? s.status.gen_summary : (rfOn ? 'RF Active' : 'Idle (Muted)');
       const lockCls = modeStr === 'antenna' ? 'bad' : 'ok';
       const lockTxt = modeStr === 'antenna'
-        ? 'FULL RF TX: ANTENNA · FEM/ePA ON (50Ω load required!)'
+        ? 'FULL RF TX: ANTENNA · FEM/ePA ON (50Ω load!)'
         : modeStr === 'digital'
-          ? 'INTERLOCK: DIGITAL ONLY · A-DIE & ePA OFF (0 mW)'
+          ? 'INTERLOCK: DIGITAL ONLY · A-DIE OFF (0 mW)'
           : 'INTERLOCK: LOOPBACK · ePA OFF (0 mW external)';
       extraHtml = `
         <div class="gps-bar">
-          <span class="pill ${lockCls}">${esc(lockTxt)}</span>
-          <span class="pill dim">IQ :${esc(iqPort)} · JSON :${esc(ctlPort)}</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="pill ${lockCls}">${esc(lockTxt)}</span>
+            <span class="pill ${rfOn ? 'warn' : 'dim'}">${esc(rfOn ? ('RF ON · ' + genSum) : genSum)}</span>
+          </div>
+          ${s.running ? `<button type="button" id="btn-tx-mute" class="${rfOn ? 'danger' : ''}" ${(!rfOn || busyAction) ? 'disabled' : ''}>Mute RF</button>` : ''}
         </div>
-        <div class="sdr-opts" style="grid-template-columns:1fr">
-          <label>TX Mode (live, no reboot)
+        <div class="sdr-opts" style="grid-template-columns:1fr 1fr auto;align-items:end">
+          <label>TX Mode
             <select data-tx-field="mode" ${busyAction ? 'disabled' : ''}>
-              <option value="loopback" ${txForm.mode === 'loopback' ? 'selected' : ''}>Loopback (Internal A-die · ePA OFF · 0 mW external)</option>
-              <option value="digital" ${txForm.mode === 'digital' ? 'selected' : ''}>Digital Only (DFE FIFO · A-die OFF · 0 mW)</option>
-              <option value="antenna" ${txForm.mode === 'antenna' ? 'selected' : ''}>Antenna TX (Full RF · FEM/ePA ON — 50Ω load required)</option>
+              <option value="loopback" ${txForm.mode === 'loopback' ? 'selected' : ''}>Loopback (ePA OFF · 0 mW)</option>
+              <option value="digital" ${txForm.mode === 'digital' ? 'selected' : ''}>Digital Only (0 mW)</option>
+              <option value="antenna" ${txForm.mode === 'antenna' ? 'selected' : ''}>Antenna TX (FEM/ePA ON)</option>
             </select>
           </label>
-          <label>TX Band
+          <label>Band
             <select data-tx-field="band" ${busyAction ? 'disabled' : ''}>
-              <option value="0" ${txForm.band === '0' ? 'selected' : ''}>Band 0 · 2.4 GHz (2442 MHz)</option>
-              <option value="1" ${txForm.band === '1' ? 'selected' : ''}>Band 1 · 5 GHz (5180 MHz)</option>
-              <option value="2" ${txForm.band === '2' ? 'selected' : ''}>Band 2 · 6 GHz (6105 MHz)</option>
+              <option value="0" ${txForm.band === '0' ? 'selected' : ''}>2.4 GHz (B0)</option>
+              <option value="1" ${txForm.band === '1' ? 'selected' : ''}>5 GHz (B1)</option>
+              <option value="2" ${txForm.band === '2' ? 'selected' : ''}>6 GHz (B2)</option>
             </select>
           </label>
+          <button type="button" data-act="config" data-svc="tx" data-base-disabled="0" ${busyAction ? 'disabled' : ''}>${s.running ? 'Apply' : 'Save'}</button>
         </div>
         <div class="pcap-box">
           <code>${esc(soapyArg)}</code>
@@ -1709,7 +1715,11 @@ function render(data) {
     if (isSdr) {
       rightAction = `<a class="btn ${s.running ? 'primary' : ''}" href="http://127.0.0.1:8073/" target="_blank" rel="noopener">Host Spectrum :8073 &#8599;</a>`;
     } else if (s.id === 'tx') {
-      rightAction = `<button type="button" class="${s.running ? 'primary' : ''}" data-act="config" data-svc="tx" data-base-disabled="0" ${busyAction ? 'disabled' : ''}>${s.running ? 'Apply Mode Live' : 'Save Mode'}</button>`;
+      const spaReady = s.running;
+      const ctlPort = s.spa_port || 7702;
+      const proxyHref = './svc/tx/';
+      rightAction = `<a class="btn ${spaReady ? 'primary' : 'disabled'}" href="${esc(proxyHref)}" target="_blank" rel="noopener">Open Signal Generator &#8599;</a>` +
+        `<a class="btn ${spaReady ? '' : 'disabled'}" href="${esc(spaUrl(ctlPort))}" target="_blank" rel="noopener" title="Direct port link">:${ctlPort}</a>`;
     } else if (s.spa_port > 0) {
       const spaReady = s.running;
       const proxyHref = './svc/' + encodeURIComponent(s.id) + '/';
@@ -1769,6 +1779,25 @@ function render(data) {
   cards.querySelectorAll('button[data-copy]').forEach(btn => {
     btn.addEventListener('click', () => copyText(btn.dataset.copy, btn));
   });
+  const txMuteBtn = $('btn-tx-mute');
+  if (txMuteBtn) {
+    txMuteBtn.addEventListener('click', async () => {
+      txMuteBtn.disabled = true;
+      try {
+        const r = await fetch('./svc/tx/api/ctl', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: '{"cmd":"stop"}',
+        });
+        const d = await r.json().catch(() => null);
+        if (r.ok && d && d.ok) showToast('TX RF output muted', true);
+        else showToast('TX mute failed: ' + ((d && d.err) || ('HTTP ' + r.status)), false);
+      } catch (e) {
+        showToast('TX mute error: ' + e.message, false);
+      }
+      refresh();
+    });
+  }
   const gpsBtn = $('btn-gps-toggle');
   const gpsChk = $('chk-gps-boot');
   if (gpsBtn) {

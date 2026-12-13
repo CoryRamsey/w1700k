@@ -292,15 +292,23 @@ curl -s -X POST http://10.77.0.1:7702/api/selftest -H 'Content-Type: application
 ### 7.2 Implemented Network API (`w1700k-tx serve`)
 
 - **IQ Data Plane (`TCP :7701` and `UDP :7701`):** Accepts raw interleaved `CF32`, `CS16`, or `CS8` complex samples directly from GNU Radio `TCP Sink` / `UDP Sink` or Python sockets and feeds the DSP DTCM ring (`PLAY_RING` / `PLAY_RING_I8`). Disconnecting TCP immediately disarms TX cleanly.
-- **Control Plane (`TCP :7702`, newline-delimited JSON — mirroring `w1700k serve`):**
-  - `{"cmd":"status"}` — returns band, LO, rate, format, mode, `samples_sent`, `underruns`
-  - `{"cmd":"config","band":0,"freq_mhz":2442,"rate_msps":0.40,"format":"cs8","gain_db":0,"mode":"loopback"}`
-  - `{"cmd":"tone","freq_khz":1250,"amp":600}` — live on-DSP SSB tone
-  - `{"cmd":"gfsk","text":"HELLO","bitrate_kbps":1000,"dev_khz":250,"loop":1}` — live on-DSP GFSK
-  - `{"cmd":"lora","sf":7,"bw_khz":500,"preamble":8,"sync_word":18,"loop":1}` — live on-DSP LoRa/CSS
-  - `{"cmd":"rx_cap","band":0,"slices":16,"probe_khz":1250}` — triggers full-duplex RX measurement & returns `sig_db`, `imrr_db`, `lo_dbc`
-  - `{"cmd":"selftest","band":"all"}` — runs closed-loop on-die loopback RF self-test (strictly gated on `TX_MODE=loopback` + `'LPBK'` guard; also exposed over HTTP/1.1 `GET /api/selftest` and `POST /api/selftest` on `:7702`)
-  - `{"cmd":"stop"}` — immediately disarms TX and restores A-die/D-die registers
+- **Control Plane & Benchtop Signal Generator WebUI (`TCP :7702` & Hub `/svc/tx/`):**
+  - **Embedded WebUI SPA (`GET /` & `GET /index.html`):** Zero-CDN dark-theme benchtop RF Signal Generator served directly on `http://10.77.0.1:7702/` and reverse-proxied through Control Hub `/svc/tx/` (and fleet `/peer/<node_id>/svc/tx/`). Features a top RF control bar (band `2.4G`/`5G`/`6G`, LO MHz, live digital gain `-16..+15.875 dB`, fail-closed output path selector defaulting to `loopback` `0 mW`, prominent `RF ON`/`MUTE` toggle), progressive-disclosure generator tabs (`CW / 2-Tone`, `Wideband SIGGEN`, `FMCW Chirp`, `Digital Mod (GFSK/LoRa)`, `IQ Stream (:7701)`, `Cal & Self-Test`), and a live loopback mini-spectrum Canvas monitor powered by `rx_fft`.
+  - **HTTP/1.1 API (`:7702`):** `GET /api/status`, `POST /api/ctl` (forwards JSON control payloads to the shared control plane with HTTP `200`/`400`/`403`/`405`/`413` semantics), and `GET`/`POST /api/selftest` (strictly fail-closed `403` outside `loopback` + `'LPBK'` guard).
+  - **JSON Commands (shared across raw TCP `:7702` and HTTP `POST /api/ctl`):**
+    - `{"cmd":"status"}` — returns `rf_on`, `gen_mode`, `gen_summary`, `band`, `freq_mhz`, `rate_msps`, `gain_db`, `amp`, `format`, `mode`, `allow_antenna`, `imrr_db`, `lo_dbc`, `samples_sent`, `underruns`, `iq_port`, `ctl_port`, `cal`, and `gen_params`
+    - `{"cmd":"config","band":0,"freq_mhz":2442,"rate_msps":0.40,"format":"cs8","gain_db":0,"mode":"loopback"}` — live digital gain/amp/cal updates without glitching active output; rejects `mode:"antenna"` with `403` unless started with `--allow-antenna`
+    - `{"cmd":"tone","freq_khz":1250,"amp":600}` — live on-DSP SSB CW tone (`LIVE_NCO` `<= 2.45 MHz`, `PLAY_LOOP` @ 16 Msps up to `±7.5 MHz`)
+    - `{"cmd":"twotone","f1_khz":1000,"f2_khz":2500,"amp":650}` — coherent dual-tone `PLAY_LOOP` @ 16 Msps with live IQ/LO pre-distortion
+    - `{"cmd":"siggen","preset":"bw40"}` — hardware full-channel-clock wideband multitone `SIGGEN` (`bw20`|`bw40`|`bw80`|`bw160`|`bw320`|`off`); cleanly disarms `TONEGEN` when active and disarms `SIGGEN` on `off`, `stop`, or switching back to any DSP mode
+    - `{"cmd":"fmcw","f0_khz":-2000,"f1_khz":2000,"sweep_us":204.8,"tri":false,"amp":650}` — live on-DSP `MOD_FMCW` chirp sweeper
+    - `{"cmd":"gfsk","text":"HELLO","bitrate_kbps":1000,"dev_khz":250,"if_khz":0,"loop":true}` — live on-DSP GFSK modulator
+    - `{"cmd":"lora","sf":7,"bw_khz":500,"preamble":8,"sync_word":18,"if_khz":0,"loop":true}` — live on-DSP LoRa/CSS modulator
+    - `{"cmd":"autocal"}` — closed-loop IQ/LO auto-calibration (strictly gated `403` on `TX_MODE=loopback` + `'LPBK'` guard); returns before/after `imrr_db` and `lo_dbc` and leaves TX disarmed
+    - `{"cmd":"rx_fft","bins":256}` — read-only full-duplex RX spectrum capture returning `fs_msps`, `bins_db` (dBFS), `peak_db`, `peak_khz`, `imrr_db`, and `lo_dbc` (supports both live hardware loopback and `--synthetic` mode)
+    - `{"cmd":"rx_cap","band":0,"slices":16,"probe_khz":1250}` — single-tone DFT probe returning `sig_db`, `imrr_db`, `lo_dbc`
+    - `{"cmd":"selftest","band":"all"}` — closed-loop on-die loopback RF self-test (strictly gated `403` on `TX_MODE=loopback` + `'LPBK'` guard)
+    - `{"cmd":"stop"}` — immediately disarms TX/SIGGEN and restores A-die/D-die registers
 
 #### GNU Radio / Python Quick Client Example
 ```python

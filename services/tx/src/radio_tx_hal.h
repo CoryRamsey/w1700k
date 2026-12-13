@@ -640,9 +640,100 @@ static inline int tx_dfe_arm(const struct radio_io *io, uint32_t b, uint32_t ant
 	return run_ops(io, ops2, 2, NULL);
 }
 
+static inline int tx_dfe_set_gain(const struct radio_io *io, uint32_t b, int dig_gain_q3)
+{
+	if (b > 2u) return -EINVAL;
+	if (dig_gain_q3 < -128) dig_gain_q3 = -128;
+	if (dig_gain_q3 > 127) dig_gain_q3 = 127;
+	uint32_t fd34 = 0x80008000u | (((uint32_t)dig_gain_q3 & 0xffu) << 16);
+	return w32(io, 0x8308fd34u + (b << 20), fd34);
+}
+
+static inline int tx_tonegen_disarm(const struct radio_io *io, uint32_t b)
+{
+	if (b > 2u) return -EINVAL;
+	uint32_t B = b << 20;
+	uint32_t ops[4][4] = {
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc20u + B, 0u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc0cu + B, 0u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc00u + B, 0u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc08u + B, 0u, 0u },
+	};
+	return run_ops(io, ops, 4, NULL);
+}
+
+static inline int tx_tonegen_arm(const struct radio_io *io, uint32_t b, uint32_t idle_word)
+{
+	if (b > 2u) return -EINVAL;
+	uint32_t B = b << 20;
+	uint32_t ops[7][4] = {
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc00u + B, 0xc2030000u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc08u + B, idle_word, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc0cu + B, 0x00010122u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc20u + B, 0x00000001u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc0cu + B, 0x00010123u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc0cu + B, 0x00010122u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308fc00u + B, 0xc2030000u, 0u },
+	};
+	return run_ops(io, ops, 7, NULL);
+}
+
+static inline int tx_siggen_disarm(const struct radio_io *io, uint32_t b)
+{
+	if (b > 2u) return -EINVAL;
+	uint32_t B = b << 20;
+	uint32_t ops[2][4] = {
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308a004u + B, 0u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308b004u + B, 0u, 0u },
+	};
+	return run_ops(io, ops, 2, NULL);
+}
+
+/* Program MT7996 hardware wideband multitone SIGGEN per include/hw/mt7996/phy_cal.h:2352-2361.
+ * bw_code k: 0=bw20, 1=bw40, 2=bw80, 3=bw160, 4=bw320.
+ * Caller must have armed TX DFE clocks/A-die and disarmed TONEGEN + DSP first. */
+static inline int tx_siggen_enable(const struct radio_io *io, uint32_t b, uint32_t bw_code)
+{
+	if (b > 2u || bw_code > 4u) return -EINVAL;
+	uint32_t B = b << 20;
+	uint32_t cfg[20];
+	memset(cfg, 0, sizeof(cfg));
+	if (bw_code < 4u) {
+		cfg[0]  = 0x012c4000u | ((bw_code & 7u) << 8); /* +0xa008 */
+		cfg[1]  = 0x0000007fu;                         /* +0xa00c */
+		cfg[2]  = 0x00000000u;                         /* +0xa010 */
+		cfg[3]  = 0x00000401u;                         /* +0xa014 */
+		cfg[4]  = 0x0020006cu;                         /* +0xa018 */
+		cfg[5]  = 0x00020f00u;                         /* +0xa01c */
+		cfg[14] = 0x00000007u;                         /* +0xa040 */
+		cfg[16] = 0x0000040du;                         /* +0xa048 */
+		cfg[17] = 0x00000002u;                         /* +0xa04c */
+	} else {
+		cfg[0]  = 0x0120f400u | ((bw_code & 7u) << 8); /* +0xa008 */
+		cfg[1]  = 0x0000007fu;                         /* +0xa00c */
+		cfg[2]  = 0x00000000u;                         /* +0xa010 */
+		cfg[3]  = 0x20d00402u;                         /* +0xa014 */
+		cfg[4]  = 0x20045045u;                         /* +0xa018 */
+		cfg[5]  = 0x0480082eu;                         /* +0xa01c */
+		cfg[12] = 0x000000a0u;                         /* +0xa038 */
+		cfg[14] = 0x018b008du;                         /* +0xa040 */
+		cfg[16] = 0x00004306u;                         /* +0xa048 */
+		cfg[17] = 0x000003acu;                         /* +0xa04c */
+	}
+	/* Stop SIGGEN cleanly before rewriting CFG words 0..19 */
+	if (w32(io, 0x8308a004u + B, 0u) != 0) return -1;
+	if (w32_bulk(io, 0x8308a008u + B, cfg, 20u) != 0) return -1;
+	uint32_t ops[2][4] = {
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308b004u + B, (bw_code == 4u) ? 0x30000000u : 0u, 0u },
+		{ MT7996_PROBE_CTL_OP_W32, 0x8308a004u + B, 0xc1000000u, 0u },
+	};
+	return run_ops(io, ops, 2, NULL);
+}
+
 static inline int tx_dfe_disarm(const struct radio_io *io, uint32_t b)
 {
 	uint32_t B = b << 20;
+	if (tx_siggen_disarm(io, b) != 0) return -1;
 	uint32_t ops[15][4] = {
 		{ MT7996_PROBE_CTL_OP_RMW32, 0x83080004u + B, 0x01b60000u, 0 },
 		{ MT7996_PROBE_CTL_OP_RMW32, 0x83080008u + B, 0xfdffffffu, 0 },

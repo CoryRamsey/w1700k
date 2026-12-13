@@ -24,7 +24,7 @@ All on-unit user-space services live under [`services/`](../services/) and share
 | **BLE Audio / Auracast BIS + LC3** | [`services/auracast/`](../services/auracast/) | `w1700k-auracastd` | `w1700k-auracast` / `auracast.conf` | `http://10.77.0.1:57032/` (`/api/audio/pcm`) | Optional (`audio`/`full` profile, radio owner) |
 | **Inline 1G/10G L2 Network Tap** | [`services/tap/`](../services/tap/) | `w1700k-tapd` | `w1700k-tap` / `tap.conf` | `http://10.77.0.1:57033/` (`/svc/tap/`) | Optional (`netops`/`full` profile, zero radio conflict) |
 | **2.4 GHz Multi-Protocol ISM Sniffer** | [`services/ism/`](../services/ism/) | `w1700k-ismd` | `w1700k-ism` / `ism.conf` | `http://10.77.0.1:57034/`, `TCP :57035` (PCAPng) | Optional (`ism-esb`/`full` profile, radio owner) |
-| **Full-Duplex TX SDR** *(`--with-tx`)* | [`services/tx/`](../services/tx/) | `w1700k-txd` | `w1700k-tx` / `tx.conf` | `TCP/UDP :7701` (IQ), `TCP :7702` (JSON) | Disabled (`TX_ENABLE=0`, loopback ePA OFF) |
+| **Full-Duplex TX SDR** *(`--with-tx`)* | [`services/tx/`](../services/tx/) | `w1700k-txd` | `w1700k-tx` / `tx.conf` | `http://10.77.0.1:7702/` (`/svc/tx/` Signal Generator SPA + JSON/HTTP), `TCP/UDP :7701` (IQ) | Disabled (`TX_ENABLE=0`, loopback ePA OFF) |
 
 ---
 

@@ -3378,8 +3378,6 @@ static int try_handle_proxy(struct hub_server *h, int cidx, const char *method,
 		int spa_port = 0;
 
 		for (int i = 0; i < NUM_SERVICES; i++) {
-			if (i == SVC_TX)
-				continue; /* tx uses raw JSON TCP, not HTTP */
 			if (strcmp(svc_id, h->cfg.svcs[i].id) == 0 && h->cfg.svcs[i].spa_port > 0) {
 				spa_port = h->cfg.svcs[i].spa_port;
 				break;
@@ -6071,7 +6069,7 @@ int main(int argc, char **argv)
 				.id = "tx",
 				.name = "Full-Duplex 3-Band TX SDR",
 				.daemon = "w1700k-txd",
-				.description = "Arbitrary-IQ 2.4 / 5 / 6 GHz TX server (TCP/UDP :7701 IQ, TCP :7702 JSON) for GNU Radio & SoapySDR; defaults strictly to on-die loopback (ePA OFF)",
+				.description = "Benchtop 2.4 / 5 / 6 GHz RF Signal Generator SPA (:7702) & arbitrary-IQ TX server (TCP/UDP :7701 IQ) for GNU Radio & SoapySDR; defaults strictly to loopback (ePA OFF)",
 				.script = "/usr/sbin/w1700k-tx",
 				.run_dir = "/run/w1700k-tx",
 				.spa_port = 7702,

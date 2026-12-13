@@ -1,0 +1,1164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>W1700K RF Signal Generator</title>
+<style>
+:root {
+  --bg: #0b0f17;
+  --panel: #111827;
+  --panel2: #161f32;
+  --border: #1f2937;
+  --text: #e5e7eb;
+  --muted: #9ca3af;
+  --accent: #38bdf8;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --bad: #ef4444;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+}
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  padding: 10px 16px; background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.back {
+  color: var(--accent); text-decoration: none; font-weight: 600;
+  padding: 4px 8px; border: 1px solid #1e3a5f; border-radius: 6px; background: #0c1929;
+}
+.back:hover { background: #12263f; }
+h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+.sub { color: var(--muted); font-size: 12px; }
+.spacer { flex: 1 1 auto; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  border: 1px solid var(--border); background: var(--panel2); font-family: var(--mono);
+  white-space: nowrap;
+}
+.pill.ok { border-color: #166534; background: #0d2a1b; color: #86efac; }
+.pill.info { border-color: #1e3a5f; background: #0c1929; color: #7dd3fc; }
+.pill.warn { border-color: #92400e; background: #2c200b; color: #fde68a; }
+.pill.bad { border-color: #991b1b; background: #330d12; color: #fecaca; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+.dot.bad { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+
+.rf-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;
+  padding: 10px 16px; background: #0e1524; border-bottom: 1px solid var(--border);
+}
+.grp {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 9px;
+}
+.grp label.lbl {
+  color: var(--muted); font-size: 10px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap;
+}
+.seg {
+  display: inline-flex; gap: 3px;
+}
+.seg button {
+  padding: 4px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid #2b384e; background: #141d2e; color: var(--muted);
+  font-weight: 600; font-size: 12px;
+}
+.seg button.on {
+  border-color: var(--accent); background: #0d2b45; color: #e0f2fe;
+}
+input[type="number"], input[type="text"], select {
+  background: #141d2e; color: var(--text); border: 1px solid #2b384e;
+  border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: var(--mono);
+}
+input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+button.btn {
+  background: #141d2e; color: var(--text); border: 1px solid #2b384e;
+  border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 600;
+  cursor: pointer; transition: all 0.12s ease;
+}
+button.btn:hover:not(:disabled) { border-color: #4b6182; background: #1b2840; }
+button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+button.btn.primary {
+  border-color: #0284c7; background: #0c4a6e; color: #e0f2fe;
+}
+button.btn.primary:hover:not(:disabled) { background: #0369a1; }
+button.btn.active {
+  border-color: var(--accent); background: #0d2b45; color: #7dd3fc;
+}
+button.btn.danger {
+  border-color: #b91c1c; background: #7f1d1d; color: #fef2f2;
+}
+button.btn.danger:hover:not(:disabled) { background: #991b1b; }
+button.rf-toggle {
+  min-width: 118px; padding: 7px 14px; font-size: 13px; font-weight: 800;
+  letter-spacing: 0.4px; border-radius: 8px; cursor: pointer;
+  border: 1px solid #166534; background: #0d2a1b; color: #86efac;
+}
+button.rf-toggle.live {
+  border-color: #dc2626; background: #991b1b; color: #ffffff;
+  box-shadow: 0 0 14px rgba(239, 68, 68, 0.35);
+}
+.mono { font-family: var(--mono); }
+.val { font-family: var(--mono); font-size: 12px; font-weight: 700; color: #7dd3fc; min-width: 68px; text-align: right; }
+
+.banner {
+  display: none; padding: 8px 16px; font-family: var(--mono); font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.banner.show { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.banner.err { background: #3b1116; color: #fecaca; border-bottom-color: #7f1d1d; }
+.banner.ok { background: #0d2a1b; color: #bbf7d0; border-bottom-color: #166534; }
+
+main {
+  max-width: 1460px; margin: 0 auto; padding: 14px 16px 28px;
+  display: grid; grid-template-columns: minmax(360px, 1.05fr) minmax(360px, 1fr);
+  gap: 14px; align-items: start;
+}
+@media (max-width: 980px) {
+  main { grid-template-columns: 1fr; }
+}
+.card {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; overflow: hidden;
+}
+.card-hdr {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+  padding: 9px 12px; background: var(--panel2); border-bottom: 1px solid var(--border);
+}
+.card-title { font-weight: 700; font-size: 14px; color: #f3f4f6; }
+.card-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+
+.tabs {
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 10px;
+  background: #0c1424; border-bottom: 1px solid var(--border);
+}
+.tab {
+  padding: 6px 11px; border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;
+  cursor: pointer;
+}
+.tab:hover { color: var(--text); background: #141d2e; }
+.tab.on {
+  border-color: #1e3a5f; background: #0d2b45; color: #e0f2fe;
+}
+.pane { display: none; flex-direction: column; gap: 12px; }
+.pane.on { display: flex; }
+
+.field-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px;
+}
+.field {
+  display: flex; flex-direction: column; gap: 5px;
+  background: #0c1322; border: 1px solid #1b273c; border-radius: 8px; padding: 8px 10px;
+}
+.field label {
+  font-size: 11px; color: var(--muted); font-weight: 600;
+  display: flex; justify-content: space-between; align-items: center;
+}
+.field input[type="number"], .field input[type="text"], .field select { width: 100%; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.chip {
+  padding: 3px 8px; border-radius: 5px; border: 1px solid #26344b;
+  background: #10192b; color: #93c5fd; font-family: var(--mono); font-size: 11px;
+  cursor: pointer;
+}
+.chip:hover { border-color: var(--accent); background: #12263f; }
+
+.preset-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+}
+.preset-btn {
+  padding: 12px 8px; border-radius: 8px; border: 1px solid #2b384e;
+  background: #10192b; color: var(--text); font-family: var(--mono);
+  font-size: 13px; font-weight: 700; cursor: pointer; text-align: center;
+}
+.preset-btn:hover { border-color: var(--accent); background: #14243b; }
+.preset-btn.on { border-color: var(--ok); background: #0d2a1b; color: #86efac; }
+.preset-btn.off { border-color: #7f1d1d; background: #291014; color: #fecaca; }
+
+.hint {
+  font-size: 11px; color: var(--muted); line-height: 1.45;
+  padding: 8px 10px; border-radius: 7px; background: #0b1220; border: 1px solid #182338;
+}
+.code-box {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; border-radius: 7px; background: #09101d; border: 1px solid #1b273c;
+  font-family: var(--mono); font-size: 11px; color: #cbd5e1; overflow-x: auto;
+}
+.code-box code { white-space: nowrap; }
+
+.metric-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.metric {
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  padding: 3px 8px; border-radius: 6px; background: #0b1220; border: 1px solid #1b273c;
+}
+.metric b { color: var(--text); }
+
+.spec-wrap {
+  position: relative; background: #05080f; border: 1px solid #1b273c;
+  border-radius: 8px; overflow: hidden;
+}
+canvas#specCanvas { display: block; width: 100%; height: 250px; cursor: crosshair; }
+.spec-axis {
+  display: flex; justify-content: space-between; padding: 5px 10px;
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  background: #0a101d; border-top: 1px solid #172033;
+}
+table.tbl {
+  width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11px;
+}
+table.tbl th, table.tbl td {
+  padding: 6px 7px; text-align: left; border-bottom: 1px solid #1a2438;
+}
+table.tbl th { color: var(--muted); background: #0b1220; }
+.pass-ok { color: #86efac; font-weight: 700; }
+.pass-bad { color: #fca5a5; font-weight: 700; }
+</style>
+</head>
+<body>
+<header>
+  <a id="hubLink" class="back" href="/">← Hub</a>
+  <div>
+    <h1>RF Signal Generator</h1>
+    <div class="sub">Tri-Band Full-Duplex Benchtop TX · 2.4 / 5 / 6 GHz · w1700k-txd</div>
+  </div>
+  <div class="spacer"></div>
+  <span id="safetyPill" class="pill ok">LOOPBACK · ePA OFF (0 mW)</span>
+  <span id="genPill" class="pill"><span id="rfDot" class="dot"></span><span id="genSummary">Idle (Muted)</span></span>
+  <span id="connPill" class="pill"><span id="connDot" class="dot"></span><span id="connTxt">Connecting…</span></span>
+</header>
+
+<div id="banner" class="banner"><span id="bannerTxt"></span><button id="bannerClose" class="btn" type="button">Dismiss</button></div>
+
+<section class="rf-bar" aria-label="RF Output Controls">
+  <div class="grp">
+    <label class="lbl">Band</label>
+    <div class="seg" id="bandSeg">
+      <button type="button" data-band="0" class="on">2.4G</button>
+      <button type="button" data-band="1">5G</button>
+      <button type="button" data-band="2">6G</button>
+    </div>
+  </div>
+
+  <div class="grp">
+    <label class="lbl" for="inFreq">Freq (MHz)</label>
+    <input id="inFreq" type="number" step="0.5" value="2442.0" style="width:94px">
+    <button id="btnTune" class="btn" type="button">Tune</button>
+  </div>
+
+  <div class="grp">
+    <label class="lbl" for="rngGain">Gain</label>
+    <input id="rngGain" type="range" min="-16" max="15.875" step="0.125" value="0" style="width:120px">
+    <span id="gainVal" class="val">+0.00 dB</span>
+  </div>
+
+  <div class="grp">
+    <label class="lbl" for="selPath">Output Path</label>
+    <select id="selPath">
+      <option value="loopback">Loopback (0 mW ext · ePA OFF)</option>
+      <option value="digital">Digital Only (0 mW · A-die OFF)</option>
+      <option value="antenna" disabled>Antenna TX (locked: --allow-antenna required)</option>
+    </select>
+  </div>
+
+  <div class="spacer"></div>
+
+  <button id="btnRfToggle" class="rf-toggle" type="button">RF ON</button>
+</section>
+
+<main>
+  <!-- Left Column: Progressive-Disclosure Mode Tabs -->
+  <section class="card">
+    <div class="tabs" id="modeTabs" role="tablist">
+      <button class="tab on" data-tab="cw" type="button">CW / 2-Tone</button>
+      <button class="tab" data-tab="siggen" type="button">Wideband SIGGEN</button>
+      <button class="tab" data-tab="fmcw" type="button">FMCW Chirp</button>
+      <button class="tab" data-tab="digmod" type="button">Digital Mod</button>
+      <button class="tab" data-tab="iq" type="button">IQ Stream (:7701)</button>
+      <button class="tab" data-tab="cal" type="button">Cal &amp; Self-Test</button>
+    </div>
+
+    <div class="card-body">
+      <!-- Quick band channel presets -->
+      <div class="row">
+        <span class="sub">Quick LO:</span>
+        <div id="chanChips" class="chips"></div>
+      </div>
+
+      <!-- Tab 1: CW / 2-Tone -->
+      <div id="pane-cw" class="pane on">
+        <div class="row">
+          <div class="seg" id="cwKindSeg">
+            <button type="button" data-kind="tone" class="on">Single CW Tone</button>
+            <button type="button" data-kind="twotone">Two-Tone IMD</button>
+          </div>
+          <span class="sub">DSP LIVE_NCO (&le;2.45 MHz) / 16 Msps PLAY_LOOP</span>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="inCwF1">Tone 1 Offset (kHz)<span>-7500..+7500</span></label>
+            <input id="inCwF1" type="number" step="10" min="-7500" max="7500" value="1250">
+          </div>
+          <div class="field" id="cwF2Wrap" style="display:none">
+            <label for="inCwF2">Tone 2 Offset (kHz)<span>-7500..+7500</span></label>
+            <input id="inCwF2" type="number" step="10" min="-7500" max="7500" value="2500">
+          </div>
+          <div class="field">
+            <label for="rngCwAmp">Baseband Amp <span id="cwAmpVal" class="mono">650</span></label>
+            <input id="rngCwAmp" type="range" min="0" max="1023" step="1" value="650">
+          </div>
+        </div>
+        <div class="row">
+          <button id="btnKeyCw" class="btn primary" type="button">Key CW Tone</button>
+          <button class="btn danger" data-mute="1" type="button">Mute</button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Wideband SIGGEN -->
+      <div id="pane-siggen" class="pane">
+        <div class="hint">
+          MT7996 hardware <b>SIGGEN</b> (<code>BN +0xa004..a054</code>) generates full-channel-clock wideband multitone / OFDM-comb calibration waveforms beyond the 17.78 Msps DSP Nyquist limit. Enabling SIGGEN cleanly disarms TONEGEN/DSP; switching back or muting disarms SIGGEN automatically.
+        </div>
+        <div class="preset-grid" id="siggenGrid">
+          <button class="preset-btn" data-preset="bw20" type="button">BW20</button>
+          <button class="preset-btn" data-preset="bw40" type="button">BW40</button>
+          <button class="preset-btn" data-preset="bw80" type="button">BW80</button>
+          <button class="preset-btn" data-preset="bw160" type="button">BW160</button>
+          <button class="preset-btn" data-preset="bw320" type="button">BW320</button>
+          <button class="preset-btn off" data-preset="off" type="button">SIGGEN OFF</button>
+        </div>
+      </div>
+
+      <!-- Tab 3: FMCW Chirp -->
+      <div id="pane-fmcw" class="pane">
+        <div class="field-grid">
+          <div class="field">
+            <label for="inFmcwF0">Start f0 (kHz)<span>-2450..+2450</span></label>
+            <input id="inFmcwF0" type="number" step="50" min="-2450" max="2450" value="-2000">
+          </div>
+          <div class="field">
+            <label for="inFmcwF1">Stop f1 (kHz)<span>-2450..+2450</span></label>
+            <input id="inFmcwF1" type="number" step="50" min="-2450" max="2450" value="2000">
+          </div>
+          <div class="field">
+            <label for="inFmcwUs">Sweep Time (µs)<span>13..13107</span></label>
+            <input id="inFmcwUs" type="number" step="10" min="13" max="13107" value="204.8">
+          </div>
+          <div class="field">
+            <label for="selFmcwTri">Shape</label>
+            <select id="selFmcwTri">
+              <option value="0">Sawtooth (Up)</option>
+              <option value="1">Triangular (Up/Down)</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <button id="btnKeyFmcw" class="btn primary" type="button">Key FMCW Chirp</button>
+          <button class="btn danger" data-mute="1" type="button">Mute</button>
+        </div>
+      </div>
+
+      <!-- Tab 4: Digital Mod (GFSK / LoRa) -->
+      <div id="pane-digmod" class="pane">
+        <div class="row">
+          <div class="seg" id="modKindSeg">
+            <button type="button" data-mod="gfsk" class="on">GFSK / 2-FSK</button>
+            <button type="button" data-mod="lora">LoRa CSS</button>
+          </div>
+          <span class="sub">Real-time on-DSP @ 5.0 Msps</span>
+        </div>
+
+        <div id="subGfsk" class="field-grid">
+          <div class="field" style="grid-column: 1 / -1">
+            <label for="inGfskText">Packet Payload Text</label>
+            <input id="inGfskText" type="text" maxlength="200" value="W1700K-SDR">
+          </div>
+          <div class="field">
+            <label for="inGfskBr">Bitrate (kbps)</label>
+            <input id="inGfskBr" type="number" step="50" min="1" max="2500" value="1000">
+          </div>
+          <div class="field">
+            <label for="inGfskDev">Deviation (kHz)</label>
+            <input id="inGfskDev" type="number" step="10" min="1" max="2000" value="250">
+          </div>
+          <div class="field">
+            <label for="inGfskIf">IF Offset (kHz)</label>
+            <input id="inGfskIf" type="number" step="50" min="-2000" max="2000" value="0">
+          </div>
+        </div>
+
+        <div id="subLora" class="field-grid" style="display:none">
+          <div class="field">
+            <label for="selLoraSf">Spreading Factor</label>
+            <select id="selLoraSf">
+              <option value="5">SF5</option><option value="6">SF6</option>
+              <option value="7" selected>SF7</option><option value="8">SF8</option>
+              <option value="9">SF9</option><option value="10">SF10</option>
+              <option value="11">SF11</option><option value="12">SF12</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="inLoraBw">Bandwidth (kHz)</label>
+            <input id="inLoraBw" type="number" step="25" min="10" max="2500" value="500">
+          </div>
+          <div class="field">
+            <label for="inLoraPre">Preamble Syms</label>
+            <input id="inLoraPre" type="number" step="1" min="4" max="64" value="8">
+          </div>
+          <div class="field">
+            <label for="selLoraSw">Sync Word</label>
+            <select id="selLoraSw">
+              <option value="18" selected>0x12 (Private / ELRS)</option>
+              <option value="52">0x34 (Public LoRaWAN)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="inLoraIf">IF Offset (kHz)</label>
+            <input id="inLoraIf" type="number" step="50" min="-2000" max="2000" value="0">
+          </div>
+        </div>
+
+        <div class="row">
+          <label class="row" style="cursor:pointer"><input id="chkModLoop" type="checkbox" checked> Continuous loop</label>
+          <button id="btnKeyMod" class="btn primary" type="button">Transmit GFSK</button>
+          <button class="btn danger" data-mute="1" type="button">Mute</button>
+        </div>
+      </div>
+
+      <!-- Tab 5: IQ Stream (:7701) -->
+      <div id="pane-iq" class="pane">
+        <div class="field-grid">
+          <div class="field">
+            <label for="selIqFmt">Wire Sample Format</label>
+            <select id="selIqFmt">
+              <option value="cf32">CF32 (float32 I/Q)</option>
+              <option value="cs16">CS16 (int16 I/Q)</option>
+              <option value="cs8">CS8 (int8 packed 2x)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="inIqRate">Sample Rate (Msps)<span>0.05..17.78</span></label>
+            <input id="inIqRate" type="number" step="0.05" min="0.05" max="17.78" value="0.25">
+          </div>
+        </div>
+        <div class="row">
+          <button id="btnApplyIq" class="btn primary" type="button">Apply Stream Config</button>
+          <button class="btn danger" data-mute="1" type="button">Disarm</button>
+        </div>
+        <div class="metric-strip">
+          <span class="metric">Path <b id="mDma">--</b></span>
+          <span class="metric">Samples <b id="mSent">0</b></span>
+          <span class="metric">Underruns <b id="mUnd">0</b></span>
+        </div>
+        <div class="code-box">
+          <code id="soapyCmd">driver=w1700k,tx_host=...</code>
+          <button id="btnCopySoapy" class="btn" type="button">Copy</button>
+        </div>
+      </div>
+
+      <!-- Tab 6: Cal & Self-Test -->
+      <div id="pane-cal" class="pane">
+        <div class="row">
+          <button id="btnAutocal" class="btn primary" type="button">Run Closed-Loop Auto-Cal</button>
+          <span id="calGuardHint" class="sub">Requires Loopback (ePA OFF)</span>
+        </div>
+        <div class="metric-strip">
+          <span class="metric">I Bias <b id="cIb">0</b></span>
+          <span class="metric">Q Bias <b id="cQb">-1024</b></span>
+          <span class="metric">IQ Gain <b id="cGq">16384</b></span>
+          <span class="metric">IQ Phase <b id="cPq">0</b></span>
+        </div>
+        <div id="calResult" class="hint">Auto-Cal optimizes IQ gain/phase (IMRR) and DC/LO bias in on-die loopback.</div>
+
+        <hr style="border:0;border-top:1px solid var(--border);margin:2px 0">
+
+        <div class="row">
+          <label class="sub" for="selStBand">Self-Test Band:</label>
+          <select id="selStBand">
+            <option value="0">Band 0 (2.4 GHz)</option>
+            <option value="1">Band 1 (5 GHz)</option>
+            <option value="2">Band 2 (6 GHz)</option>
+            <option value="all">All 3 Bands</option>
+          </select>
+          <button id="btnSelftest" class="btn primary" type="button">Run Loopback Self-Test</button>
+        </div>
+        <div id="stWrap" style="overflow-x:auto">
+          <table class="tbl">
+            <thead>
+              <tr><th>Band</th><th>SNR</th><th>IMRR</th><th>LO/DC</th><th>Flat</th><th>ESB</th><th>LoRa</th><th>Result</th></tr>
+            </thead>
+            <tbody id="stBody">
+              <tr><td colspan="8" style="color:var(--muted)">No self-test run yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Right Column: Live Loopback Mini-Spectrum -->
+  <section class="card">
+    <div class="card-hdr">
+      <span class="card-title">Loopback Mini-Spectrum</span>
+      <div class="spacer"></div>
+      <span class="metric">Peak <b id="spPeak">--</b></span>
+      <span class="metric">IMRR <b id="spImrr">--</b></span>
+      <span class="metric">LO <b id="spLo">--</b></span>
+      <span class="metric">Fs <b id="spFs">--</b></span>
+    </div>
+    <div class="card-body">
+      <div class="row">
+        <button id="btnCapOnce" class="btn primary" type="button">Capture FFT</button>
+        <button id="btnLiveFft" class="btn" type="button">Live: OFF</button>
+        <button id="btnPeakHold" class="btn active" type="button">Peak Hold</button>
+        <button id="btnResetPeak" class="btn" type="button">Clear Peak</button>
+        <select id="selBins" title="FFT display bins">
+          <option value="128">128 bins</option>
+          <option value="256" selected>256 bins</option>
+          <option value="512">512 bins</option>
+        </select>
+        <span id="spCursor" class="mono sub" style="margin-left:auto">Hover canvas</span>
+      </div>
+
+      <div class="spec-wrap">
+        <canvas id="specCanvas" width="640" height="250"></canvas>
+        <div class="spec-axis">
+          <span id="axMin">-20.0 MHz</span>
+          <span id="axMid">0 MHz (LO)</span>
+          <span id="axMax">+20.0 MHz</span>
+        </div>
+      </div>
+
+      <div class="hint" id="specNote">
+        Read-only RX loopback capture via <code>rx_fft</code>. Peak marker highlights dominant non-DC RF tone; dashed center line marks LO (0 Hz).
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const mk = (tag, cls, txt) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (txt !== undefined) e.textContent = txt;
+    return e;
+  };
+
+  /* Proxy-aware Hub backlink (works direct on :7702, /svc/tx/, or /peer/<id>/svc/tx/) */
+  const hubLink = $('hubLink');
+  if (location.hostname) {
+    hubLink.href = /^\/(?:peer|node)\/[^/]+\/svc\//.test(location.pathname)
+      ? location.pathname.replace(/\/svc\/.*$/, '/')
+      : (/^\/svc\//.test(location.pathname) ? '/' : (location.protocol + '//' + location.hostname + '/'));
+  }
+
+  const BAND_PRESETS = {
+    0: [2412, 2437, 2442, 2462, 2480],
+    1: [5180, 5240, 5500, 5745, 5805],
+    2: [5975, 6105, 6295, 6455, 6775],
+  };
+
+  let st = null;
+  let activeTab = 'cw';
+  let cwKind = 'tone';
+  let modKind = 'gfsk';
+  let liveFft = false;
+  let fftInFlight = false;
+  let peakHold = true;
+  let peakBins = null;
+  let lastFft = null;
+  let gainTimer = null;
+  let gainDragging = false;
+  let busy = false;
+
+  function showBanner(msg, isErr) {
+    const b = $('banner');
+    $('bannerTxt').textContent = msg;
+    b.className = 'banner show ' + (isErr ? 'err' : 'ok');
+  }
+  function hideBanner() { $('banner').className = 'banner'; }
+  $('bannerClose').addEventListener('click', hideBanner);
+
+  async function apiCtl(payload) {
+    const r = await fetch('./api/ctl', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    });
+    let doc = null;
+    try { doc = await r.json(); } catch (_) {}
+    if (!r.ok || !doc || doc.ok === false) {
+      const msg = (doc && doc.err) ? doc.err : ('HTTP ' + r.status);
+      showBanner('Command failed (' + r.status + '): ' + msg, true);
+      return null;
+    }
+    return doc;
+  }
+
+  async function fetchStatus() {
+    try {
+      const r = await fetch('./api/status', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const doc = await r.json();
+      st = doc;
+      renderStatus();
+      $('connDot').className = 'dot ok';
+      $('connTxt').textContent = doc.synthetic ? 'Synthetic' : 'Connected';
+    } catch (e) {
+      $('connDot').className = 'dot bad';
+      $('connTxt').textContent = 'Offline';
+    }
+  }
+
+  function renderChanChips(band) {
+    const wrap = $('chanChips');
+    wrap.replaceChildren();
+    const list = BAND_PRESETS[band] || BAND_PRESETS[0];
+    list.forEach((f) => {
+      const btn = mk('button', 'chip', f + ' MHz');
+      btn.type = 'button';
+      btn.addEventListener('click', async () => {
+        $('inFreq').value = f.toFixed(1);
+        const res = await apiCtl({ cmd: 'config', freq_mhz: f });
+        if (res) { showBanner('Tuned LO to ' + f.toFixed(1) + ' MHz', false); fetchStatus(); }
+      });
+      wrap.appendChild(btn);
+    });
+  }
+
+  function renderStatus() {
+    if (!st) return;
+    const band = st.band ?? 0;
+    const mode = st.mode || 'loopback';
+    const rfOn = !!st.rf_on;
+
+    /* Safety interlock pill */
+    const sp = $('safetyPill');
+    if (mode === 'antenna') {
+      sp.className = 'pill bad';
+      sp.textContent = 'ANTENNA TX · FEM/ePA ON (50Ω LOAD!)';
+    } else if (mode === 'digital') {
+      sp.className = 'pill info';
+      sp.textContent = 'DIGITAL ONLY · A-DIE OFF (0 mW)';
+    } else {
+      sp.className = 'pill ok';
+      sp.textContent = 'LOOPBACK · ePA OFF (0 mW ext)';
+    }
+
+    /* Generator status pill & RF toggle */
+    $('genSummary').textContent = st.gen_summary || 'Idle (Muted)';
+    $('rfDot').className = rfOn ? (mode === 'antenna' ? 'dot bad' : 'dot warn') : 'dot';
+    const rfBtn = $('btnRfToggle');
+    rfBtn.textContent = rfOn ? 'MUTE RF' : 'RF ON';
+    rfBtn.className = rfOn ? 'rf-toggle live' : 'rf-toggle';
+
+    /* Band buttons */
+    $('bandSeg').querySelectorAll('button').forEach((b) => {
+      const on = Number(b.dataset.band) === band;
+      b.classList.toggle('on', on);
+    });
+    if ($('chanChips').dataset.band !== String(band)) {
+      $('chanChips').dataset.band = String(band);
+      renderChanChips(band);
+    }
+
+    /* Frequency & Gain (don't overwrite focused inputs) */
+    if (document.activeElement !== $('inFreq') && typeof st.freq_mhz === 'number') {
+      $('inFreq').value = st.freq_mhz.toFixed(1);
+    }
+    if (!gainDragging && typeof st.gain_db === 'number') {
+      $('rngGain').value = String(st.gain_db);
+      $('gainVal').textContent = (st.gain_db >= 0 ? '+' : '') + st.gain_db.toFixed(2) + ' dB';
+    }
+
+    /* Output Path select & antenna lock */
+    const selPath = $('selPath');
+    const antOpt = selPath.querySelector('option[value="antenna"]');
+    if (antOpt) {
+      antOpt.disabled = !st.allow_antenna;
+      antOpt.textContent = st.allow_antenna
+        ? 'Antenna TX (FEM/ePA ON — 50Ω load required)'
+        : 'Antenna TX (locked: --allow-antenna required)';
+    }
+    if (document.activeElement !== selPath) selPath.value = mode;
+
+    /* SIGGEN active highlight */
+    const activePreset = (st.gen_mode === 'siggen' && st.gen_params && st.gen_params.preset) ? st.gen_params.preset : 'off';
+    $('siggenGrid').querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('on', b.dataset.preset === activePreset && activePreset !== 'off');
+    });
+
+    /* IQ Stream telemetry & SoapySDR arg */
+    $('mDma').textContent = st.synthetic ? 'SYNTHETIC' : (st.dma_tx ? 'WFDMA17+MEM_DMA' : 'CTL+MEM_DMA');
+    $('mSent').textContent = String(st.samples_sent ?? 0);
+    $('mUnd').textContent = String(st.underruns ?? 0);
+    if (document.activeElement !== $('selIqFmt') && st.format) $('selIqFmt').value = st.format;
+    if (document.activeElement !== $('inIqRate') && typeof st.rate_msps === 'number') {
+      $('inIqRate').value = String(st.rate_msps);
+    }
+    const host = location.hostname || '10.77.0.1';
+    $('soapyCmd').textContent =
+      'driver=w1700k,tx_host=' + host + ',tx_port=' + (st.iq_port || 7701) +
+      ',tx_ctl_port=' + (st.ctl_port || 7702) + ',tx_mode=' + mode;
+
+    /* Calibration & Self-Test guard */
+    const canLoopCal = (mode === 'loopback' && !st.allow_antenna && !!st.lpbk_guard_verified);
+    $('btnAutocal').disabled = busy || !canLoopCal;
+    $('btnSelftest').disabled = busy || !canLoopCal;
+    $('calGuardHint').textContent = canLoopCal
+      ? 'LPBK guard verified (ePA OFF · 0 mW)'
+      : 'Locked: requires Loopback mode with LPBK guard (no --allow-antenna)';
+    if (st.cal) {
+      $('cIb').textContent = String(st.cal.i_bias);
+      $('cQb').textContent = String(st.cal.q_bias);
+      $('cGq').textContent = String(st.cal.iq_gain);
+      $('cPq').textContent = String(st.cal.iq_phase);
+    }
+  }
+
+  /* ---- Top RF Bar Actions ---- */
+  $('bandSeg').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-band]');
+    if (!btn) return;
+    const b = Number(btn.dataset.band);
+    peakBins = null;
+    const res = await apiCtl({ cmd: 'config', band: b });
+    if (res) { showBanner('Switched to Band ' + b + ' (' + res.freq_mhz.toFixed(1) + ' MHz)', false); fetchStatus(); }
+  });
+
+  $('btnTune').addEventListener('click', async () => {
+    const f = parseFloat($('inFreq').value);
+    if (!isFinite(f)) { showBanner('Enter a valid frequency in MHz', true); return; }
+    const res = await apiCtl({ cmd: 'config', freq_mhz: f });
+    if (res) { showBanner('Tuned LO to ' + res.freq_mhz.toFixed(1) + ' MHz', false); fetchStatus(); }
+  });
+
+  $('rngGain').addEventListener('input', () => {
+    gainDragging = true;
+    const g = parseFloat($('rngGain').value);
+    $('gainVal').textContent = (g >= 0 ? '+' : '') + g.toFixed(2) + ' dB';
+    if (gainTimer) clearTimeout(gainTimer);
+    gainTimer = setTimeout(async () => {
+      await apiCtl({ cmd: 'config', gain_db: g });
+      gainDragging = false;
+    }, 100);
+  });
+  $('rngGain').addEventListener('change', async () => {
+    gainDragging = false;
+    if (gainTimer) { clearTimeout(gainTimer); gainTimer = null; }
+    const g = parseFloat($('rngGain').value);
+    await apiCtl({ cmd: 'config', gain_db: g });
+    fetchStatus();
+  });
+
+  $('selPath').addEventListener('change', async () => {
+    const next = $('selPath').value;
+    if (next === 'antenna') {
+      const ok = window.confirm(
+        'WARNING: Enabling ANTENNA TX powers on the external FEM/ePA.\n' +
+        'Ensure a 50-ohm dummy load or >=30 dB attenuator is attached before proceeding.\n\n' +
+        'Switch output path to ANTENNA?'
+      );
+      if (!ok) { renderStatus(); return; }
+    }
+    peakBins = null;
+    const res = await apiCtl({ cmd: 'config', mode: next });
+    if (res) {
+      showBanner('Output path set to ' + res.mode, false);
+    }
+    fetchStatus();
+  });
+
+  async function muteRf() {
+    const res = await apiCtl({ cmd: 'stop' });
+    if (res) { showBanner('RF output muted (disarmed)', false); fetchStatus(); }
+  }
+
+  async function keyActiveTab() {
+    if (activeTab === 'cw') return keyCw();
+    if (activeTab === 'siggen') return keySiggen('bw40');
+    if (activeTab === 'fmcw') return keyFmcw();
+    if (activeTab === 'digmod') return keyDigMod();
+    return keyCw();
+  }
+
+  $('btnRfToggle').addEventListener('click', () => {
+    if (st && st.rf_on) muteRf();
+    else keyActiveTab();
+  });
+  document.querySelectorAll('[data-mute]').forEach((b) => b.addEventListener('click', muteRf));
+
+  /* ---- Mode Tabs ---- */
+  $('modeTabs').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-tab]');
+    if (!btn) return;
+    activeTab = btn.dataset.tab;
+    $('modeTabs').querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.tab === activeTab));
+    document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('on', p.id === 'pane-' + activeTab));
+  });
+
+  /* ---- Tab 1: CW / 2-Tone ---- */
+  $('cwKindSeg').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-kind]');
+    if (!btn) return;
+    cwKind = btn.dataset.kind;
+    $('cwKindSeg').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.kind === cwKind));
+    $('cwF2Wrap').style.display = (cwKind === 'twotone') ? '' : 'none';
+    $('btnKeyCw').textContent = (cwKind === 'twotone') ? 'Key Two-Tone' : 'Key CW Tone';
+  });
+  $('rngCwAmp').addEventListener('input', () => { $('cwAmpVal').textContent = $('rngCwAmp').value; });
+
+  function getCwAmp() {
+    const raw = parseInt($('rngCwAmp').value, 10);
+    return Number.isFinite(raw) ? raw : 650;
+  }
+
+  async function keyCw() {
+    const amp = getCwAmp();
+    let res = null;
+    if (cwKind === 'twotone') {
+      const f1 = parseFloat($('inCwF1').value);
+      const f2 = parseFloat($('inCwF2').value);
+      res = await apiCtl({ cmd: 'twotone', f1_khz: f1, f2_khz: f2, amp: amp });
+      if (res) showBanner('2-Tone active: ' + res.f1_khz.toFixed(1) + ' & ' + res.f2_khz.toFixed(1) + ' kHz', false);
+    } else {
+      const f1 = parseFloat($('inCwF1').value);
+      res = await apiCtl({ cmd: 'tone', freq_khz: f1, amp: amp });
+      if (res) showBanner('CW tone active: ' + res.freq_khz.toFixed(1) + ' kHz', false);
+    }
+    if (res) { peakBins = null; fetchStatus(); captureFft(); }
+  }
+  $('btnKeyCw').addEventListener('click', keyCw);
+
+  /* ---- Tab 2: SIGGEN ---- */
+  async function keySiggen(preset) {
+    const res = await apiCtl({ cmd: 'siggen', preset: preset });
+    if (res) {
+      showBanner(preset === 'off' ? 'SIGGEN disarmed' : ('Hardware SIGGEN active: ' + preset.toUpperCase()), false);
+      peakBins = null;
+      fetchStatus();
+      captureFft();
+    }
+  }
+  $('siggenGrid').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-preset]');
+    if (btn) keySiggen(btn.dataset.preset);
+  });
+
+  /* ---- Tab 3: FMCW ---- */
+  async function keyFmcw() {
+    const f0 = parseFloat($('inFmcwF0').value);
+    const f1 = parseFloat($('inFmcwF1').value);
+    const us = parseFloat($('inFmcwUs').value);
+    const tri = $('selFmcwTri').value === '1';
+    const amp = getCwAmp();
+    const res = await apiCtl({ cmd: 'fmcw', f0_khz: f0, f1_khz: f1, sweep_us: us, tri: tri, amp: amp });
+    if (res) {
+      showBanner('FMCW chirp active: ' + res.f0_khz.toFixed(0) + '..' + res.f1_khz.toFixed(0) + ' kHz (' + res.sweep_us.toFixed(1) + ' us)', false);
+      peakBins = null;
+      fetchStatus();
+      captureFft();
+    }
+  }
+  $('btnKeyFmcw').addEventListener('click', keyFmcw);
+
+  /* ---- Tab 4: Digital Mod ---- */
+  $('modKindSeg').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-mod]');
+    if (!btn) return;
+    modKind = btn.dataset.mod;
+    $('modKindSeg').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.mod === modKind));
+    $('subGfsk').style.display = (modKind === 'gfsk') ? '' : 'none';
+    $('subLora').style.display = (modKind === 'lora') ? '' : 'none';
+    $('btnKeyMod').textContent = (modKind === 'gfsk') ? 'Transmit GFSK' : 'Transmit LoRa';
+  });
+
+  async function keyDigMod() {
+    const loop = $('chkModLoop').checked;
+    let res = null;
+    if (modKind === 'gfsk') {
+      res = await apiCtl({
+        cmd: 'gfsk',
+        text: $('inGfskText').value || 'W1700K-SDR',
+        bitrate_kbps: parseFloat($('inGfskBr').value),
+        dev_khz: parseFloat($('inGfskDev').value),
+        if_khz: parseFloat($('inGfskIf').value),
+        loop: loop,
+      });
+      if (res) showBanner('GFSK active: ' + res.bitrate_kbps + ' kbps (' + res.bytes + ' B)', false);
+    } else {
+      res = await apiCtl({
+        cmd: 'lora',
+        sf: parseInt($('selLoraSf').value, 10),
+        bw_khz: parseFloat($('inLoraBw').value),
+        preamble: parseInt($('inLoraPre').value, 10),
+        sync_word: parseInt($('selLoraSw').value, 10),
+        if_khz: parseFloat($('inLoraIf').value),
+        loop: loop,
+      });
+      if (res) showBanner('LoRa active: SF' + res.sf + ' BW ' + res.bw_khz + ' kHz', false);
+    }
+    if (res) { peakBins = null; fetchStatus(); captureFft(); }
+  }
+  $('btnKeyMod').addEventListener('click', keyDigMod);
+
+  /* ---- Tab 5: IQ Stream ---- */
+  $('btnApplyIq').addEventListener('click', async () => {
+    const res = await apiCtl({
+      cmd: 'config',
+      format: $('selIqFmt').value,
+      rate_msps: parseFloat($('inIqRate').value),
+    });
+    if (res) { showBanner('IQ Stream configured: ' + res.format.toUpperCase() + ' @ ' + res.rate_msps + ' Msps', false); fetchStatus(); }
+  });
+  $('btnCopySoapy').addEventListener('click', async () => {
+    const txt = $('soapyCmd').textContent;
+    try {
+      await navigator.clipboard.writeText(txt);
+      showBanner('Copied SoapySDR argument string', false);
+    } catch (_) {
+      showBanner('Copy failed (clipboard permission denied)', true);
+    }
+  });
+
+  /* ---- Tab 6: Cal & Self-Test ---- */
+  $('btnAutocal').addEventListener('click', async () => {
+    busy = true; renderStatus();
+    $('calResult').textContent = 'Running closed-loop IQ/LO Auto-Cal in loopback…';
+    const res = await apiCtl({ cmd: 'autocal' });
+    busy = false;
+    if (res) {
+      $('calResult').textContent =
+        'Band ' + res.band + ' Auto-Cal complete: IMRR ' +
+        res.before.imrr_db.toFixed(1) + ' -> ' + res.after.imrr_db.toFixed(1) + ' dB | LO ' +
+        res.before.lo_dbc.toFixed(1) + ' -> ' + res.after.lo_dbc.toFixed(1) + ' dBc';
+      showBanner('Auto-Cal complete (RF muted cleanly)', false);
+    } else {
+      $('calResult').textContent = 'Auto-Cal failed or rejected by safety interlock.';
+    }
+    fetchStatus();
+  });
+
+  function renderSelftestTable(doc) {
+    const body = $('stBody');
+    body.replaceChildren();
+    const bands = (doc && Array.isArray(doc.bands)) ? doc.bands : [];
+    if (!bands.length) {
+      const tr = mk('tr');
+      const td = mk('td', '', 'No band results returned.');
+      td.colSpan = 8;
+      tr.appendChild(td);
+      body.appendChild(tr);
+      return;
+    }
+    bands.forEach((b) => {
+      const tr = mk('tr');
+      const cells = [
+        'B' + b.band,
+        (typeof b.cw_snr_db === 'number' ? b.cw_snr_db.toFixed(1) + ' dB' : '--'),
+        (typeof b.imrr_db === 'number' ? b.imrr_db.toFixed(1) + ' dB' : '--'),
+        (typeof b.lo_leakage_db === 'number' ? b.lo_leakage_db.toFixed(1) + ' dBc' : '--'),
+        (typeof b.flatness_db === 'number' ? b.flatness_db.toFixed(1) + ' dB' : '--'),
+        b.esb_decode_ok ? 'OK' : 'FAIL',
+        b.lora_decode_ok ? 'OK' : 'FAIL',
+        b.pass ? 'PASS' : 'FAIL',
+      ];
+      cells.forEach((c, idx) => {
+        const td = mk('td', idx === 7 ? (b.pass ? 'pass-ok' : 'pass-bad') : '', c);
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+  }
+
+  $('btnSelftest').addEventListener('click', async () => {
+    busy = true; renderStatus();
+    const body = $('stBody');
+    body.replaceChildren();
+    const tr = mk('tr'); const td = mk('td', '', 'Running loopback RF self-test…'); td.colSpan = 8;
+    tr.appendChild(td); body.appendChild(tr);
+    try {
+      const r = await fetch('./api/selftest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ band: $('selStBand').value }),
+        cache: 'no-store',
+      });
+      const doc = await r.json();
+      if (!r.ok || doc.ok === false) {
+        showBanner('Self-Test rejected (' + r.status + '): ' + (doc.err || 'failed'), true);
+      } else {
+        renderSelftestTable(doc);
+        showBanner('Loopback Self-Test ' + (doc.pass ? 'PASSED' : 'FAILED'), !doc.pass);
+      }
+    } catch (e) {
+      showBanner('Self-Test error: ' + e.message, true);
+    }
+    busy = false;
+    fetchStatus();
+  });
+
+  /* ---- Right Column: Mini-Spectrum Canvas ---- */
+  function drawSpectrum(doc) {
+    const cv = $('specCanvas');
+    const ctx = cv.getContext('2d');
+    const w = cv.width, h = cv.height;
+    ctx.fillStyle = '#05080f';
+    ctx.fillRect(0, 0, w, h);
+
+    const minDb = -100, maxDb = 0;
+    const dbToY = (db) => {
+      const cl = Math.max(minDb, Math.min(maxDb, db));
+      return h - ((cl - minDb) / (maxDb - minDb)) * (h - 22) - 10;
+    };
+
+    /* Grid lines */
+    ctx.strokeStyle = '#152033';
+    ctx.lineWidth = 1;
+    ctx.font = '10px ui-monospace, monospace';
+    ctx.fillStyle = '#64748b';
+    for (let db = -90; db <= -10; db += 20) {
+      const y = Math.round(dbToY(db)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+      ctx.fillText(db + ' dB', 6, y - 3);
+    }
+    for (let frac = 0.25; frac < 1.0; frac += 0.25) {
+      const x = Math.round(w * frac) + 0.5;
+      ctx.save();
+      if (frac === 0.5) { ctx.strokeStyle = '#334155'; ctx.setLineDash([4, 4]); }
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+      ctx.restore();
+    }
+
+    if (!doc || !Array.isArray(doc.bins_db) || doc.bins_db.length < 2) return;
+    const bins = doc.bins_db;
+    const n = bins.length;
+    if (!peakBins || peakBins.length !== n) {
+      peakBins = bins.slice();
+    } else if (peakHold) {
+      for (let i = 0; i < n; i++) if (bins[i] > peakBins[i]) peakBins[i] = bins[i];
+    }
+
+    /* Peak-hold trace */
+    if (peakHold && peakBins) {
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * w;
+        const y = dbToY(peakBins[i]);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    /* Live trace fill + stroke */
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, 'rgba(56, 189, 248, 0.32)');
+    grad.addColorStop(1, 'rgba(56, 189, 248, 0.02)');
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = (i / (n - 1)) * w;
+      const y = dbToY(bins[i]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    /* Peak marker */
+    const halfSpanKhz = (doc.fs_msps || 40) * 500;
+    const pkX = ((doc.peak_khz + halfSpanKhz) / (2 * halfSpanKhz)) * w;
+    const pkY = dbToY(doc.peak_db);
+    if (pkX >= 0 && pkX <= w) {
+      ctx.fillStyle = '#22c55e';
+      ctx.beginPath();
+      ctx.moveTo(pkX, pkY - 5); ctx.lineTo(pkX + 4, pkY);
+      ctx.lineTo(pkX, pkY + 5); ctx.lineTo(pkX - 4, pkY);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#86efac';
+      const lbl = (doc.peak_khz >= 0 ? '+' : '') + (doc.peak_khz / 1000).toFixed(2) + ' MHz (' + doc.peak_db.toFixed(1) + ' dB)';
+      const lx = Math.min(w - 140, Math.max(8, pkX + 8));
+      ctx.fillText(lbl, lx, Math.max(14, pkY - 6));
+    }
+
+    const halfM = (doc.fs_msps || 40) / 2;
+    $('axMin').textContent = '-' + halfM.toFixed(1) + ' MHz';
+    $('axMid').textContent = '0 MHz (' + (st ? st.freq_mhz.toFixed(1) : '--') + ')';
+    $('axMax').textContent = '+' + halfM.toFixed(1) + ' MHz';
+  }
+
+  async function captureFft() {
+    if (fftInFlight) return;
+    fftInFlight = true;
+    try {
+      const bins = parseInt($('selBins').value, 10) || 256;
+      const res = await apiCtl({ cmd: 'rx_fft', bins: bins });
+      if (res) {
+        lastFft = res;
+        $('spPeak').textContent = res.peak_db.toFixed(1) + ' dB @ ' + (res.peak_khz >= 0 ? '+' : '') + res.peak_khz.toFixed(0) + ' kHz';
+        $('spImrr').textContent = res.imrr_db.toFixed(1) + ' dB';
+        $('spLo').textContent = res.lo_dbc.toFixed(1) + ' dBc';
+        $('spFs').textContent = res.fs_msps.toFixed(0) + ' Msps';
+        drawSpectrum(res);
+      }
+    } finally {
+      fftInFlight = false;
+    }
+  }
+
+  $('btnCapOnce').addEventListener('click', captureFft);
+  $('btnLiveFft').addEventListener('click', () => {
+    liveFft = !liveFft;
+    $('btnLiveFft').textContent = liveFft ? 'Live: ON' : 'Live: OFF';
+    $('btnLiveFft').classList.toggle('active', liveFft);
+    if (liveFft) captureFft();
+  });
+  $('btnPeakHold').addEventListener('click', () => {
+    peakHold = !peakHold;
+    $('btnPeakHold').classList.toggle('active', peakHold);
+    if (!peakHold) peakBins = null;
+    if (lastFft) drawSpectrum(lastFft);
+  });
+  $('btnResetPeak').addEventListener('click', () => {
+    peakBins = null;
+    if (lastFft) drawSpectrum(lastFft);
+  });
+  $('selBins').addEventListener('change', () => { peakBins = null; captureFft(); });
+
+  $('specCanvas').addEventListener('mousemove', (ev) => {
+    if (!lastFft || !lastFft.bins_db) return;
+    const rect = ev.target.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const idx = Math.min(lastFft.bins_db.length - 1, Math.round(frac * (lastFft.bins_db.length - 1)));
+    const fKhz = (frac - 0.5) * (lastFft.fs_msps || 40) * 1000;
+    $('spCursor').textContent = (fKhz >= 0 ? '+' : '') + fKhz.toFixed(0) + ' kHz · ' + lastFft.bins_db[idx].toFixed(1) + ' dBFS';
+  });
+
+  /* Periodic sync with daemon (reflects CLI / TCP :7702 changes in real time) */
+  fetchStatus().then(() => captureFft());
+  setInterval(() => { if (!document.hidden) fetchStatus(); }, 2000);
+  setInterval(() => { if (liveFft && !document.hidden) captureFft(); }, 500);
+})();
+</script>
+</body>
+</html>

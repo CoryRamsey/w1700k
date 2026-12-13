@@ -708,12 +708,12 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
             self.assertLess(t_delta, 15, f'hubd spun CPU ({t_delta} ticks) on extra SSE client bytes')
 
         # C3) Regression (Blocker #4): header injection (bare LF) rejected with 400;
-        # unvalidated /svc/tx and /svc/bogus return 404 directly (NOT 302 redirect!)
+        # unvalidated /svc/sdr (spa_port=0) and /svc/bogus return 404 directly (NOT 302 redirect!)
         with socket.create_connection(('127.0.0.1', leader_hub_port), timeout=5) as s:
             s.sendall(b'GET /svc/spectrum/api/data HTTP/1.1\r\nHost: localhost\r\nAccept: */*\nX-Injected: 1\r\n\r\n')
             resp_inj = s.recv(1024)
             self.assertIn(b'400 Bad Request', resp_inj)
-        for bad_no_slash in ('/svc/tx', '/svc/bogus'):
+        for bad_no_slash in ('/svc/sdr', '/svc/bogus'):
             cn, _, _ = _http_req(leader_hub_port, 'GET', bad_no_slash)
             self.assertEqual(cn, 404, f'{bad_no_slash} must return 404, not redirect')
 
@@ -742,7 +742,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
             ('/peer/node-b/%2e%2e/secret', 400),
             ('/peer/node-b/peer/node-a/', 403),
             ('/node/node-b/node/node-a/', 403),
-            ('/svc/tx/secret', 404),
+            ('/svc/sdr/secret', 404),
             ('/svc/unknown/secret', 404),
             ('/api/mesh/nonexistent', 404),
             ('/api/mesh/../secret', 400),

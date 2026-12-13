@@ -86,16 +86,36 @@ static int cmd_bench(const struct radio_io *io, uint32_t band)
 /* =========================================================================
  * 2. AUTOCAL: Closed-Loop ARM+DSP TX LO Leakage & IQ Imbalance Calibrator
  * ========================================================================= */
-static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, double freq_mhz)
+struct autocal_result {
+	double fs_rx;
+	double before_sig_db;
+	double before_imrr_db;
+	double before_lo_dbc;
+	double after_sig_db;
+	double after_imrr_db;
+	double after_lo_dbc;
+	int32_t i_bias;
+	int32_t q_bias;
+	int32_t iq_gain;
+	int32_t iq_phase;
+};
+
+static int run_autocal_loopback(struct dev *d, const struct radio_io *io,
+				uint32_t band, double freq_mhz,
+				struct autocal_result *out)
 {
-	if (band > 2u) return -1;
-	if (wm_unlock_guarded(io, 0) || stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
+	if (!d || !io || !out || band > 2u) return -1;
+	memset(out, 0, sizeof(*out));
+	uint32_t rd_unlock = 0;
+	if (wm_verify_lpbk_guard(io, &rd_unlock) != 0) return -1;
+	if (stage_wm_helper(io) || dsp_boot_tx(io, band)) return -1;
 	if (freq_mhz > 0.0) {
 		struct radio_err err = { "" };
 		uint64_t hz = (uint64_t)llround(freq_mhz * 1e6);
 		radio_rf(io, MT7996_PROBE_CTL_RF_TUNE, band, (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &err);
 	}
 	double fs_rx = detect_rx_fs(io, band);
+	out->fs_rx = fs_rx;
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(band);
 
 	if (adie_loopback_enable_guarded(io, band) != 0) {
@@ -122,18 +142,18 @@ static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, 
 	w32(io, dtcm + 0x44u, (uint32_t)llround((f_tone / fs_tx) * 4294967296.0));
 	w32(io, dtcm + 0x08u, DSP_CMD_LIVE_NCO);
 
-	auto_measure:;
+	int rc = -1;
 	double sig_db = 0, img_db = 0, dc_db = 0;
 	uint32_t *buf = NULL;
 	int n = rx_capture_buf(d, io, band, 8, &buf, NULL);
-	if (n < 4096) goto out;
+	if (n < 4096 || !buf) { free(buf); goto out; }
 	dft_tone(buf, n, fs_rx, +f_tone, &sig_db, NULL);
 	dft_tone(buf, n, fs_rx, -f_tone, &img_db, NULL);
 	dft_tone(buf, n, fs_rx, 0.0,     &dc_db,  NULL);
 	free(buf);
-	printf("AUTOCAL Band %u (fs_rx=%.0f Msps, f_tone=+1.25 MHz, loopback ePA OFF):\n", band, fs_rx / 1e6);
-	printf("  BEFORE: Sig=%+.1f dB | IMRR=%.1f dB | LO/DC=%+.1f dBc  (ib=%d qb=%d gq=%d pq=%d)\n",
-	       sig_db, sig_db - img_db, dc_db - sig_db, i_bias, q_bias, gq, pq);
+	out->before_sig_db = sig_db;
+	out->before_imrr_db = sig_db - img_db;
+	out->before_lo_dbc = dc_db - sig_db;
 
 	/* Phase 1: Optimize IQ Gain & Phase (coordinate descent on IMRR) */
 	int steps_iq[4] = { 256, 64, 16, 4 };
@@ -149,7 +169,7 @@ static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, 
 				usleep(5000);
 				buf = NULL;
 				n = rx_capture_buf(d, io, band, 8, &buf, NULL);
-				if (n < 4096) continue;
+				if (n < 4096 || !buf) { free(buf); continue; }
 				double im = 0;
 				dft_tone(buf, n, fs_rx, -f_tone, &im, NULL);
 				free(buf);
@@ -178,7 +198,7 @@ static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, 
 				usleep(5000);
 				buf = NULL;
 				n = rx_capture_buf(d, io, band, 8, &buf, NULL);
-				if (n < 4096) continue;
+				if (n < 4096 || !buf) { free(buf); continue; }
 				double dc = 0;
 				dft_tone(buf, n, fs_rx, 0.0, &dc, NULL);
 				free(buf);
@@ -196,21 +216,41 @@ static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, 
 	/* Final verification capture */
 	buf = NULL;
 	n = rx_capture_buf(d, io, band, 16, &buf, NULL);
-	if (n >= 4096) {
+	if (n >= 4096 && buf) {
 		dft_tone(buf, n, fs_rx, +f_tone, &sig_db, NULL);
 		dft_tone(buf, n, fs_rx, -f_tone, &img_db, NULL);
 		dft_tone(buf, n, fs_rx, 0.0,     &dc_db,  NULL);
 		free(buf);
+		out->after_sig_db = sig_db;
+		out->after_imrr_db = sig_db - img_db;
+		out->after_lo_dbc = dc_db - sig_db;
+		out->i_bias = i_bias;
+		out->q_bias = q_bias;
+		out->iq_gain = gq;
+		out->iq_phase = pq;
+		rc = 0;
+	} else {
+		free(buf);
 	}
-	printf("  AFTER:  Sig=%+.1f dB | IMRR=%.1f dB | LO/DC=%+.1f dBc  (ib=%d qb=%d gq=%d pq=%d)\n",
-	       sig_db, sig_db - img_db, dc_db - sig_db, i_bias, q_bias, gq, pq);
-	printf("  CLI args: --i-trim %d --q-trim %d --iq-gain %d --iq-phase %d\n",
-	       i_bias, q_bias + 1024, gq, pq);
-	(void)&&auto_measure;
 out:
 	w32(io, dtcm + 0x08u, DSP_CMD_IDLE);
 	tx_dfe_disarm(io, band);
 	adie_loopback_disable(io, band);
+	return rc;
+}
+
+static int cmd_autocal(struct dev *d, const struct radio_io *io, uint32_t band, double freq_mhz)
+{
+	struct autocal_result r;
+	if (run_autocal_loopback(d, io, band, freq_mhz, &r) != 0)
+		return -1;
+	printf("AUTOCAL Band %u (fs_rx=%.0f Msps, f_tone=+1.25 MHz, loopback ePA OFF):\n", band, r.fs_rx / 1e6);
+	printf("  BEFORE: Sig=%+.1f dB | IMRR=%.1f dB | LO/DC=%+.1f dBc  (ib=0 qb=-1024 gq=16384 pq=0)\n",
+	       r.before_sig_db, r.before_imrr_db, r.before_lo_dbc);
+	printf("  AFTER:  Sig=%+.1f dB | IMRR=%.1f dB | LO/DC=%+.1f dBc  (ib=%d qb=%d gq=%d pq=%d)\n",
+	       r.after_sig_db, r.after_imrr_db, r.after_lo_dbc, r.i_bias, r.q_bias, r.iq_gain, r.iq_phase);
+	printf("  CLI args: --i-trim %d --q-trim %d --iq-gain %d --iq-phase %d\n",
+	       r.i_bias, r.q_bias + 1024, r.iq_gain, r.iq_phase);
 	return 0;
 }
 
@@ -990,7 +1030,24 @@ static int cmd_selftest(struct dev *d, const struct radio_io *io,
 /* =========================================================================
  * 6. SERVE: Standard SDR TX Network API (TCP/UDP IQ + JSON/HTTP Control Plane)
  *    Compatible with GNU Radio TCP/UDP Sink (CF32/CS16/CS8), SoapySDR, Python
+ *    Plus Embedded Benchtop RF Signal Generator WebUI SPA (:7702 / Hub /svc/tx/)
  * ========================================================================= */
+extern const unsigned char tx_web_index_html[];
+extern const size_t tx_web_index_html_len;
+
+#define TX_SRV_RESP_CAP 16384u
+
+enum tx_gen_mode {
+	TX_GEN_IDLE = 0,
+	TX_GEN_TONE = 1,
+	TX_GEN_TWOTONE = 2,
+	TX_GEN_SIGGEN = 3,
+	TX_GEN_FMCW = 4,
+	TX_GEN_GFSK = 5,
+	TX_GEN_LORA = 6,
+	TX_GEN_IQ_STREAM = 7,
+};
+
 struct srv_state {
 	pthread_mutex_t lock;
 	struct dev *d;
@@ -1006,6 +1063,32 @@ struct srv_state {
 	int fmt; /* 0=cf32, 1=cs16, 2=cs8 */
 	int armed;
 	int streaming;
+	int siggen_active;
+	int gen_mode;
+	double tone1_khz;
+	double tone2_khz;
+	int tone_amp;
+	char siggen_preset[16];
+	double fmcw_f0_khz;
+	double fmcw_f1_khz;
+	uint32_t fmcw_len;
+	int fmcw_tri;
+	int fmcw_amp;
+	char gfsk_text[256];
+	double gfsk_bitrate_kbps;
+	double gfsk_dev_khz;
+	double gfsk_if_khz;
+	int gfsk_loop;
+	int lora_sf;
+	double lora_bw_khz;
+	int lora_pre;
+	int lora_sw;
+	double lora_if_khz;
+	int lora_loop;
+	int has_rf_metrics;
+	double last_imrr_db;
+	double last_lo_dbc;
+	uint32_t synth_seq;
 	int use_dma_tx; /* 1 when kernel W1700K_SDR_CAP_STREAM_TX + WM TXBR bridge active */
 	uint32_t head;
 	int allow_antenna;
@@ -1013,33 +1096,172 @@ struct srv_state {
 	int lpbk_guard_verified;
 	int has_last_selftest;
 	struct selftest_report *last_selftest;
+	int iq_port;
+	int ctl_port;
 	int tcp_iq;
 	int udp_iq;
 	atomic_int iq_stop;
 };
 
+static const char *tx_gen_mode_name(int gm)
+{
+	switch (gm) {
+	case TX_GEN_TONE:      return "tone";
+	case TX_GEN_TWOTONE:   return "twotone";
+	case TX_GEN_SIGGEN:    return "siggen";
+	case TX_GEN_FMCW:      return "fmcw";
+	case TX_GEN_GFSK:      return "gfsk";
+	case TX_GEN_LORA:      return "lora";
+	case TX_GEN_IQ_STREAM: return "iq_stream";
+	default:               return "idle";
+	}
+}
+
+static size_t tx_json_escape(const char *src, char *dst, size_t cap)
+{
+	if (!dst || cap == 0u) return 0u;
+	size_t w = 0u;
+	if (!src) { dst[0] = '\0'; return 0u; }
+	for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+		char esc[8];
+		const char *rep = NULL;
+		size_t rlen = 0u;
+		if (*p == '"') { rep = "\\\""; rlen = 2u; }
+		else if (*p == '\\') { rep = "\\\\"; rlen = 2u; }
+		else if (*p == '\n') { rep = "\\n"; rlen = 2u; }
+		else if (*p == '\r') { rep = "\\r"; rlen = 2u; }
+		else if (*p == '\t') { rep = "\\t"; rlen = 2u; }
+		else if (*p < 0x20u || *p == 0x7fu) {
+			int n = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
+			if (n > 0) { rep = esc; rlen = (size_t)n; }
+		}
+		if (rep) {
+			if (w + rlen >= cap) break;
+			memcpy(dst + w, rep, rlen);
+			w += rlen;
+		} else {
+			if (w + 1u >= cap) break;
+			dst[w++] = (char)*p;
+		}
+	}
+	dst[w] = '\0';
+	return w;
+}
+
+static void srv_format_gen_summary(const struct srv_state *s, char *out, size_t cap)
+{
+	if (!out || cap == 0u) return;
+	if (!s || !s->armed || s->gen_mode == TX_GEN_IDLE) {
+		snprintf(out, cap, "Idle (Muted)");
+		return;
+	}
+	switch (s->gen_mode) {
+	case TX_GEN_TONE:
+		snprintf(out, cap, "CW %+.1f kHz", s->tone1_khz);
+		break;
+	case TX_GEN_TWOTONE:
+		snprintf(out, cap, "2-Tone %+.0f / %+.0f kHz", s->tone1_khz, s->tone2_khz);
+		break;
+	case TX_GEN_SIGGEN:
+		snprintf(out, cap, "SIGGEN %s", s->siggen_preset[0] ? s->siggen_preset : "bw20");
+		break;
+	case TX_GEN_FMCW:
+		snprintf(out, cap, "FMCW %+.0f..%+.0f kHz (%s)",
+			 s->fmcw_f0_khz, s->fmcw_f1_khz, s->fmcw_tri ? "tri" : "saw");
+		break;
+	case TX_GEN_GFSK:
+		snprintf(out, cap, "GFSK %.0f kbps dev %.0f kHz (%zu B)",
+			 s->gfsk_bitrate_kbps, s->gfsk_dev_khz, strlen(s->gfsk_text));
+		break;
+	case TX_GEN_LORA:
+		snprintf(out, cap, "LoRa SF%d BW%.0f kHz", s->lora_sf, s->lora_bw_khz);
+		break;
+	case TX_GEN_IQ_STREAM:
+		snprintf(out, cap, "IQ Stream %s @ %.3f Msps",
+			 s->fmt == 0 ? "CF32" : s->fmt == 1 ? "CS16" : "CS8", s->rate_msps);
+		break;
+	default:
+		snprintf(out, cap, "Idle (Muted)");
+		break;
+	}
+}
+
+static void srv_format_gen_params_json(const struct srv_state *s, char *out, size_t cap)
+{
+	if (!out || cap == 0u) return;
+	if (!s) { snprintf(out, cap, "{}"); return; }
+	switch (s->gen_mode) {
+	case TX_GEN_TONE:
+		snprintf(out, cap, "{\"freq_khz\":%.2f,\"amp\":%d}", s->tone1_khz, s->tone_amp);
+		break;
+	case TX_GEN_TWOTONE:
+		snprintf(out, cap, "{\"f1_khz\":%.2f,\"f2_khz\":%.2f,\"amp\":%d}",
+			 s->tone1_khz, s->tone2_khz, s->tone_amp);
+		break;
+	case TX_GEN_SIGGEN: {
+		char ep[32];
+		tx_json_escape(s->siggen_preset, ep, sizeof(ep));
+		snprintf(out, cap, "{\"preset\":\"%s\"}", ep);
+		break;
+	}
+	case TX_GEN_FMCW:
+		snprintf(out, cap, "{\"f0_khz\":%.2f,\"f1_khz\":%.2f,\"len\":%u,\"sweep_us\":%.1f,\"tri\":%s,\"amp\":%d}",
+			 s->fmcw_f0_khz, s->fmcw_f1_khz, s->fmcw_len, (double)s->fmcw_len / 5.0,
+			 s->fmcw_tri ? "true" : "false", s->fmcw_amp);
+		break;
+	case TX_GEN_GFSK: {
+		char etxt[520];
+		tx_json_escape(s->gfsk_text, etxt, sizeof(etxt));
+		snprintf(out, cap,
+			 "{\"text\":\"%s\",\"bitrate_kbps\":%.1f,\"dev_khz\":%.1f,\"if_khz\":%.1f,\"loop\":%s}",
+			 etxt, s->gfsk_bitrate_kbps, s->gfsk_dev_khz, s->gfsk_if_khz,
+			 s->gfsk_loop ? "true" : "false");
+		break;
+	}
+	case TX_GEN_LORA:
+		snprintf(out, cap,
+			 "{\"sf\":%d,\"bw_khz\":%.1f,\"preamble\":%d,\"sync_word\":%d,\"if_khz\":%.1f,\"loop\":%s}",
+			 s->lora_sf, s->lora_bw_khz, s->lora_pre, s->lora_sw, s->lora_if_khz,
+			 s->lora_loop ? "true" : "false");
+		break;
+	case TX_GEN_IQ_STREAM:
+		snprintf(out, cap, "{\"format\":\"%s\",\"rate_msps\":%.3f,\"port\":%d}",
+			 s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8", s->rate_msps, s->iq_port);
+		break;
+	default:
+		snprintf(out, cap, "{}");
+		break;
+	}
+}
+
 static void srv_write_status(const char *path, const struct srv_state *s, const char *state_str);
 
 static void srv_disarm(struct srv_state *s)
 {
-	if (!s->armed) return;
-	if (!s->synthetic) {
+	int was_active = s->armed || s->gen_mode != TX_GEN_IDLE || s->siggen_active;
+	if (s->armed && !s->synthetic) {
 		uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
 		if (s->use_dma_tx)
 			w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
 		w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
-		tx_dfe_disarm(s->io, s->band);
+		tx_dfe_disarm(s->io, s->band); /* also disarms SIGGEN_START + BN+0xb004 */
 		if (s->mode == TX_MODE_ANTENNA) adie_tx_antenna_disable(s->io, s->band);
 		else if (s->mode == TX_MODE_LOOPBACK) adie_loopback_disable(s->io, s->band);
 	}
 	s->armed = 0;
 	s->streaming = 0;
-	srv_write_status(s->status_path, s, "ready");
+	s->siggen_active = 0;
+	s->gen_mode = TX_GEN_IDLE;
+	snprintf(s->siggen_preset, sizeof(s->siggen_preset), "off");
+	if (was_active)
+		srv_write_status(s->status_path, s, "ready");
 }
 
 static int srv_arm(struct srv_state *s)
 {
 	if (s->armed) return 0;
+	if (s->mode == TX_MODE_ANTENNA && !s->allow_antenna)
+		return -1;
 	if (s->synthetic) {
 		s->armed = 1;
 		srv_write_status(s->status_path, s, "active");
@@ -1048,7 +1270,6 @@ static int srv_arm(struct srv_state *s)
 	if (dsp_boot_tx(s->io, s->band) != 0)
 		return -1;
 	if (s->mode == TX_MODE_ANTENNA) {
-		if (!s->allow_antenna) return -1;
 		adie_tx_antenna_enable(s->io, s->band);
 	} else if (s->mode == TX_MODE_LOOPBACK) {
 		if (adie_loopback_enable_guarded(s->io, s->band) != 0) {
@@ -1072,21 +1293,89 @@ static int srv_arm(struct srv_state *s)
 	w32(s->io, dtcm + 0x3cu, (uint32_t)s->iq_phase);
 	w32(s->io, dtcm + 0x40u, (uint32_t)s->amp);
 	s->armed = 1;
+	s->siggen_active = 0;
 	srv_write_status(s->status_path, s, "active");
 	return 0;
 }
 
+/* Prepare TX datapath for any DSP-driven mode (clears SIGGEN & re-arms TONEGEN if needed). */
+static int srv_prepare_dsp_mode(struct srv_state *s)
+{
+	if (srv_arm(s) != 0)
+		return -1;
+	if (!s->synthetic) {
+		uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
+		if (s->streaming) {
+			if (s->use_dma_tx)
+				w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
+			s->streaming = 0;
+		}
+		w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
+		uint32_t idle = pack_sample(0, 0, s->i_bias, s->q_bias + 1024);
+		if (s->siggen_active) {
+			if (tx_siggen_disarm(s->io, s->band) != 0)
+				return -1;
+			if (tx_tonegen_arm(s->io, s->band, idle) != 0)
+				return -1;
+			s->siggen_active = 0;
+		}
+		w32(s->io, dtcm + 0x10u, idle);
+		w32(s->io, dtcm + 0x30u, (uint32_t)s->i_bias);
+		w32(s->io, dtcm + 0x34u, (uint32_t)s->q_bias);
+		w32(s->io, dtcm + 0x38u, (uint32_t)s->iq_gain);
+		w32(s->io, dtcm + 0x3cu, (uint32_t)s->iq_phase);
+		w32(s->io, dtcm + 0x40u, (uint32_t)s->amp);
+	} else {
+		s->streaming = 0;
+		s->siggen_active = 0;
+	}
+	snprintf(s->siggen_preset, sizeof(s->siggen_preset), "off");
+	return 0;
+}
+
+/* Depth-1 string-aware JSON object key lookup (prevents false matches inside string values). */
+static const char *tx_json_find_val(const char *s, const char *key)
+{
+	if (!s || !key) return NULL;
+	size_t klen = strlen(key);
+	const char *p = s;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p != '{') return NULL;
+	int depth = 0;
+	while (*p) {
+		if (*p == '"') {
+			const char *ks = p + 1;
+			const char *ke = ks;
+			while (*ke && *ke != '"') {
+				if (*ke == '\\' && ke[1]) ke += 2;
+				else ke++;
+			}
+			if (*ke != '"') return NULL;
+			const char *after = ke + 1;
+			while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
+			if (depth == 1 && *after == ':' && (size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {
+				after++;
+				while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
+				return after;
+			}
+			p = ke + 1;
+			continue;
+		}
+		if (*p == '{' || *p == '[') depth++;
+		else if (*p == '}' || *p == ']') {
+			depth--;
+			if (depth <= 0) break;
+		}
+		p++;
+	}
+	return NULL;
+}
+
 static int json_get_num(const char *s, const char *key, double *out)
 {
-	char pat[64];
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
-	if (!p) return 0;
-	p = strchr(p + strlen(pat), ':');
-	if (!p) return 0;
-	p++;
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-	if (*p == '\0' || *p == '"') return 0;
+	const char *p = tx_json_find_val(s, key);
+	if (!p || *p == '\0' || *p == '"') return 0;
+	if (*p != '-' && *p != '+' && (*p < '0' || *p > '9')) return 0;
 	char *end = NULL;
 	double v = strtod(p, &end);
 	if (end == p || !isfinite(v)) return 0;
@@ -1098,33 +1387,55 @@ static int json_get_num(const char *s, const char *key, double *out)
 
 static int json_get_str(const char *s, const char *key, char *out, size_t max)
 {
-	char pat[64];
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
-	if (!p) return 0;
-	p = strchr(p + strlen(pat), ':');
-	if (!p) return 0;
+	if (!out || max == 0u) return 0;
+	const char *p = tx_json_find_val(s, key);
+	if (!p || *p != '"') return 0;
 	p++;
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	size_t n = 0u;
+	while (*p && *p != '"') {
+		char ch = *p++;
+		if (ch == '\\') {
+			if (!*p) return 0;
+			char esc = *p++;
+			if (esc == 'n') ch = '\n';
+			else if (esc == 'r') ch = '\r';
+			else if (esc == 't') ch = '\t';
+			else ch = esc;
+		}
+		if (n + 1u < max) out[n++] = ch;
+	}
 	if (*p != '"') return 0;
-	p++;
-	const char *e = strchr(p, '"');
-	if (!e) return 0;
-	size_t n = (size_t)(e - p);
-	if (n >= max) n = max - 1;
-	memcpy(out, p, n); out[n] = '\0';
+	out[n] = '\0';
 	return 1;
+}
+
+static int json_get_bool(const char *s, const char *key, int *out)
+{
+	const char *p = tx_json_find_val(s, key);
+	if (!p) return 0;
+	if (!strncmp(p, "true", 4) &&
+	    (p[4] == '\0' || p[4] == ',' || p[4] == '}' || p[4] == ']' ||
+	     p[4] == ' ' || p[4] == '\t' || p[4] == '\r' || p[4] == '\n')) {
+		*out = 1;
+		return 1;
+	}
+	if (!strncmp(p, "false", 5) &&
+	    (p[5] == '\0' || p[5] == ',' || p[5] == '}' || p[5] == ']' ||
+	     p[5] == ' ' || p[5] == '\t' || p[5] == '\r' || p[5] == '\n')) {
+		*out = 0;
+		return 1;
+	}
+	double v = 0.0;
+	if (json_get_num(s, key, &v)) {
+		*out = (v != 0.0) ? 1 : 0;
+		return 1;
+	}
+	return 0;
 }
 
 static int json_has_key(const char *s, const char *key)
 {
-	char pat[64];
-	snprintf(pat, sizeof(pat), "\"%s\"", key);
-	const char *p = strstr(s, pat);
-	if (!p) return 0;
-	p += strlen(pat);
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-	return (*p == ':');
+	return tx_json_find_val(s, key) != NULL;
 }
 
 /* Strictly validate selftest JSON parameters (band, synthetic, impair) with zero UB. */
@@ -1163,13 +1474,10 @@ static int parse_selftest_params(const char *body, int daemon_synthetic,
 	}
 
 	if (json_has_key(body, "synthetic")) {
-		double syn_v = 0.0;
-		if (json_get_num(body, "synthetic", &syn_v)) {
-			if (syn_v != 0.0) *out_syn = 1;
-		} else if (strstr(body, "\"synthetic\":true") || strstr(body, "\"synthetic\": true")) {
-			*out_syn = 1;
-		} else if (strstr(body, "\"synthetic\":false") || strstr(body, "\"synthetic\": false")) {
-			if (!daemon_synthetic) *out_syn = 0;
+		int syn_b = 0;
+		if (json_get_bool(body, "synthetic", &syn_b)) {
+			if (syn_b) *out_syn = 1;
+			else if (!daemon_synthetic) *out_syn = 0;
 		} else {
 			snprintf(err, err_len, "invalid synthetic flag");
 			return -1;
@@ -1191,12 +1499,233 @@ static int parse_selftest_params(const char *body, int daemon_synthetic,
 	return 0;
 }
 
-static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, size_t rmax)
+static inline uint32_t tx_pack_predist(int32_t iv, int32_t qv,
+				       int32_t ib, int32_t qb,
+				       int32_t gq14, int32_t pq14)
+{
+	int32_t io = iv + (int32_t)(((int64_t)qv * (int64_t)pq14) >> 14) + ib;
+	int32_t qo = (int32_t)(((int64_t)qv * (int64_t)gq14) >> 14) + qb;
+	if (io < -2048) io = -2048; else if (io > 2047) io = 2047;
+	if (qo < -2048) qo = -2048; else if (qo > 2047) qo = 2047;
+	return (((uint32_t)io & 0xfffu) << 16) | ((uint32_t)qo & 0xfffu);
+}
+
+/* Compute Hann-windowed shifted dBFS spectrum + peak/IMRR/LO metrics from N-pt complex IQ. */
+static int srv_compute_fft_metrics(const double *iq_r, const double *iq_i, int n_fft,
+				   double fs_hz, int out_bins, double *bins_db,
+				   double *peak_db, double *peak_khz,
+				   double *imrr_db, double *lo_dbc)
+{
+	if (!iq_r || !iq_i || !bins_db || n_fft < 256 || out_bins < 64 || out_bins > n_fft)
+		return -1;
+	double *re = malloc((size_t)n_fft * sizeof(double));
+	double *im = malloc((size_t)n_fft * sizeof(double));
+	double *spec = malloc((size_t)n_fft * sizeof(double));
+	if (!re || !im || !spec) {
+		free(re); free(im); free(spec);
+		return -1;
+	}
+	for (int i = 0; i < n_fft; i++) {
+		double w = 0.5 - 0.5 * cos(2.0 * M_PI * (double)i / (double)n_fft);
+		re[i] = iq_r[i] * w;
+		im[i] = iq_i[i] * w;
+	}
+	fft_c64(re, im, n_fft, 0);
+
+	/* Normalize to 14-bit ADC full-scale (8192) with Hann coherent gain 0.5 */
+	double ref = (double)n_fft * 0.5 * 8192.0;
+	int half = n_fft / 2;
+	for (int k = 0; k < n_fft; k++) {
+		int idx = (k + half) & (n_fft - 1);
+		double mag = hypot(re[idx], im[idx]) / ref;
+		double db = 20.0 * log10(mag + 1e-12);
+		if (db < -120.0) db = -120.0;
+		spec[k] = db;
+	}
+
+	/* Find dominant non-DC peak (excluding +-3 bins around DC so LO spur doesn't hide tone) */
+	int pk = -1;
+	double pk_v = -200.0;
+	for (int k = 0; k < n_fft; k++) {
+		if (abs(k - half) <= 3) continue;
+		if (spec[k] > pk_v) { pk_v = spec[k]; pk = k; }
+	}
+	if (pk < 0) { pk = half; pk_v = spec[half]; }
+
+	/* Image at mirror bin (n_fft - pk) +- 1 bin */
+	int img_center = n_fft - pk;
+	double img_v = -120.0;
+	for (int dk = -1; dk <= 1; dk++) {
+		int j = img_center + dk;
+		if (j >= 0 && j < n_fft && spec[j] > img_v) img_v = spec[j];
+	}
+	/* DC / LO leakage at half +- 1 bin */
+	double dc_v = -120.0;
+	for (int dk = -1; dk <= 1; dk++) {
+		int j = half + dk;
+		if (j >= 0 && j < n_fft && spec[j] > dc_v) dc_v = spec[j];
+	}
+
+	*peak_db = pk_v;
+	*peak_khz = ((double)(pk - half) * (fs_hz / (double)n_fft)) / 1e3;
+	*imrr_db = pk_v - img_v;
+	*lo_dbc = dc_v - pk_v;
+
+	/* Max-hold downsample to out_bins so narrowband CW peaks stay crisp */
+	int stride = n_fft / out_bins;
+	for (int b = 0; b < out_bins; b++) {
+		double m = -120.0;
+		for (int j = 0; j < stride; j++) {
+			double v = spec[b * stride + j];
+			if (v > m) m = v;
+		}
+		bins_db[b] = m;
+	}
+
+	free(re); free(im); free(spec);
+	return 0;
+}
+
+static inline double tx_synth_gauss(uint32_t *rng)
+{
+	/* Fast sum-of-4-uniforms approximate zero-mean unit-variance Gaussian */
+	double acc = 0.0;
+	for (int i = 0; i < 4; i++) {
+		uint32_t x = *rng;
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		*rng = x;
+		acc += (double)(x & 0xffffu) / 65536.0;
+	}
+	return (acc - 2.0) * 1.7320508;
+}
+
+/* Synthesize realistic loopback RX IQ matching active generator state for --synthetic rx_fft. */
+static void srv_synth_rx_iq(struct srv_state *s, uint32_t band, double *iq_r, double *iq_i,
+			    int n_fft, double fs_hz)
+{
+	uint32_t rng = 0x1700cafeu ^ (band << 12) ^ ((uint32_t)s->gen_mode << 8) ^ (++s->synth_seq * 2654435761u);
+	if (rng == 0u) rng = 0x12345678u;
+
+	/* Thermal noise floor ~-80 dBFS relative to 14-bit full scale (8192) */
+	for (int i = 0; i < n_fft; i++) {
+		iq_r[i] = 0.75 * tx_synth_gauss(&rng);
+		iq_i[i] = 0.75 * tx_synth_gauss(&rng);
+	}
+
+	if (!s->armed || s->mode == TX_MODE_DIGITAL || s->gen_mode == TX_GEN_IDLE)
+		return;
+
+	double gain_lin = pow(10.0, s->gain_db / 20.0);
+	double amp_scale = ((double)(s->amp > 0 ? s->amp : 650) / 650.0);
+	double sig_amp = 1600.0 * gain_lin * amp_scale;
+	if (sig_amp < 40.0) sig_amp = 40.0;
+	if (sig_amp > 5200.0) sig_amp = 5200.0;
+
+	/* Calibrated vs uncalibrated image & LO residual */
+	double cal_err_g = (double)(s->iq_gain - 16412) / 16384.0;
+	double cal_err_p = (double)(s->iq_phase + 18) / 16384.0;
+	double img_ratio = 0.0012 + 0.35 * hypot(cal_err_g, cal_err_p);
+	if (img_ratio > 0.015) img_ratio = 0.015;
+	double dc_r = (double)(s->i_bias - 3) * 16.0 + 6.0;
+	double dc_i = (double)((s->q_bias + 1024) - 3) * 16.0 - 4.0;
+
+	double phase = 0.0;
+	for (int i = 0; i < n_fft; i++) {
+		double t = (double)i / fs_hz;
+		double br = 0.0, bi = 0.0;
+		switch (s->gen_mode) {
+		case TX_GEN_TONE: {
+			double ph = 2.0 * M_PI * (s->tone1_khz * 1e3) * t;
+			br = sig_amp * cos(ph);
+			bi = sig_amp * sin(ph);
+			break;
+		}
+		case TX_GEN_TWOTONE: {
+			double ph1 = 2.0 * M_PI * (s->tone1_khz * 1e3) * t;
+			double ph2 = 2.0 * M_PI * (s->tone2_khz * 1e3) * t;
+			br = 0.5 * sig_amp * (cos(ph1) + cos(ph2));
+			bi = 0.5 * sig_amp * (sin(ph1) + sin(ph2));
+			break;
+		}
+		case TX_GEN_FMCW: {
+			double f0 = s->fmcw_f0_khz * 1e3, f1 = s->fmcw_f1_khz * 1e3;
+			double T = (double)(s->fmcw_len >= 64u ? s->fmcw_len : 1024u) / 5.0e6;
+			double u = fmod(t, T) / T;
+			if (s->fmcw_tri) {
+				double u2 = fmod(t, 2.0 * T) / T;
+				u = (u2 <= 1.0) ? u2 : (2.0 - u2);
+			}
+			double f_inst = f0 + (f1 - f0) * u;
+			phase += 2.0 * M_PI * f_inst / fs_hz;
+			br = sig_amp * cos(phase);
+			bi = sig_amp * sin(phase);
+			break;
+		}
+		case TX_GEN_GFSK: {
+			double f_if = s->gfsk_if_khz * 1e3;
+			double brate = s->gfsk_bitrate_kbps > 1.0 ? s->gfsk_bitrate_kbps * 1e3 : 1e6;
+			double dev = s->gfsk_dev_khz > 1.0 ? s->gfsk_dev_khz * 1e3 : 250e3;
+			uint32_t bit_idx = (uint32_t)(t * brate);
+			uint32_t bit = ((bit_idx * 1103515245u + 12345u) >> 16) & 1u;
+			phase += 2.0 * M_PI * (f_if + (bit ? dev : -dev)) / fs_hz;
+			br = sig_amp * cos(phase);
+			bi = sig_amp * sin(phase);
+			break;
+		}
+		case TX_GEN_LORA: {
+			double f_if = s->lora_if_khz * 1e3;
+			double bw = s->lora_bw_khz > 10.0 ? s->lora_bw_khz * 1e3 : 500e3;
+			double Tsym = (double)(1 << (s->lora_sf >= 5 && s->lora_sf <= 12 ? s->lora_sf : 7)) / bw;
+			double u = fmod(t, Tsym) / Tsym;
+			double f_inst = f_if - 0.5 * bw + bw * u;
+			phase += 2.0 * M_PI * f_inst / fs_hz;
+			br = sig_amp * cos(phase);
+			bi = sig_amp * sin(phase);
+			break;
+		}
+		case TX_GEN_SIGGEN: {
+			double max_f = 8.0e6;
+			if (!strcmp(s->siggen_preset, "bw40")) max_f = 16.0e6;
+			else if (!strcmp(s->siggen_preset, "bw80") ||
+				 !strcmp(s->siggen_preset, "bw160") ||
+				 !strcmp(s->siggen_preset, "bw320")) max_f = 18.0e6;
+			const int n_tones = 8;
+			double sc = sig_amp / sqrt((double)n_tones);
+			for (int k = 0; k < n_tones; k++) {
+				double fk = -max_f + (2.0 * max_f) * ((double)k / (double)(n_tones - 1));
+				if (fabs(fk) < 500e3) fk += 600e3;
+				double ph = 2.0 * M_PI * fk * t + (double)k * 1.1;
+				br += sc * cos(ph);
+				bi += sc * sin(ph);
+			}
+			break;
+		}
+		case TX_GEN_IQ_STREAM: {
+			double f_off = 0.25 * (s->rate_msps > 0.05 ? s->rate_msps * 1e6 : 250e3);
+			double ph = 2.0 * M_PI * f_off * t;
+			br = 0.8 * sig_amp * cos(ph);
+			bi = 0.8 * sig_amp * sin(ph);
+			break;
+		}
+		default:
+			break;
+		}
+		/* Add realistic conjugate image + LO leakage */
+		iq_r[i] += br + img_ratio * br + dc_r;
+		iq_i[i] += bi - img_ratio * bi + dc_i;
+	}
+}
+
+/* Handle one JSON control command (shared by TCP :7702 and HTTP POST /api/ctl).
+ * Returns HTTP status code (200, 400, 403, 500). Caller must hold s->lock. */
+static int srv_handle_ctl(struct srv_state *s, const char *line, char *resp, size_t rmax)
 {
 	char cmd[32] = { 0 };
-	if (!json_get_str(line, "cmd", cmd, sizeof(cmd))) {
+	if (!line || !json_get_str(line, "cmd", cmd, sizeof(cmd))) {
 		snprintf(resp, rmax, "{\"ok\":false,\"err\":\"missing cmd\"}\n");
-		return;
+		return 400;
 	}
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
 	if (!strcmp(cmd, "status")) {
@@ -1207,17 +1736,46 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 			r32(s->io, dtcm + 0x2cu, &sent);
 		}
 		int epa_off = (s->mode != TX_MODE_ANTENNA && !s->allow_antenna) ? 1 : 0;
-		snprintf(resp, rmax,
-			 "{\"ok\":true,\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"gain_db\":%.2f,"
-			 "\"format\":\"%s\",\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"synthetic\":%d,"
-			 "\"lpbk_guard_verified\":%s,\"epa_off\":%s,"
-			 "\"state\":%u,\"samples_sent\":%u,\"underruns\":%u}\n",
-			 s->band, s->freq_mhz, s->rate_msps, s->gain_db,
+		int rf_on = (s->armed && s->gen_mode != TX_GEN_IDLE) ? 1 : 0;
+		char sum_raw[128], sum_esc[256], params_json[768];
+		srv_format_gen_summary(s, sum_raw, sizeof(sum_raw));
+		tx_json_escape(sum_raw, sum_esc, sizeof(sum_esc));
+		srv_format_gen_params_json(s, params_json, sizeof(params_json));
+		char imrr_str[32], lo_str[32];
+		if (s->has_rf_metrics) {
+			snprintf(imrr_str, sizeof(imrr_str), "%.2f", s->last_imrr_db);
+			snprintf(lo_str, sizeof(lo_str), "%.2f", s->last_lo_dbc);
+		} else {
+			snprintf(imrr_str, sizeof(imrr_str), "null");
+			snprintf(lo_str, sizeof(lo_str), "null");
+		}
+		int n = snprintf(resp, rmax,
+			 "{\"ok\":true,\"rf_on\":%s,\"gen_mode\":\"%s\",\"gen_summary\":\"%s\","
+			 "\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"gain_db\":%.3f,\"amp\":%d,"
+			 "\"format\":\"%s\",\"mode\":\"%s\",\"armed\":%d,\"allow_antenna\":%s,"
+			 "\"dma_tx\":%d,\"synthetic\":%d,\"lpbk_guard_verified\":%s,\"epa_off\":%s,"
+			 "\"imrr_db\":%s,\"lo_dbc\":%s,"
+			 "\"state\":%u,\"samples_sent\":%u,\"underruns\":%u,"
+			 "\"iq_port\":%d,\"ctl_port\":%d,"
+			 "\"cal\":{\"i_bias\":%d,\"q_bias\":%d,\"iq_gain\":%d,\"iq_phase\":%d},"
+			 "\"gen_params\":%s}\n",
+			 rf_on ? "true" : "false", tx_gen_mode_name(s->gen_mode), sum_esc,
+			 s->band, s->freq_mhz, s->rate_msps, s->gain_db, s->amp,
 			 s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
-			 tx_mode_name(s->mode), s->armed, s->use_dma_tx, s->synthetic,
+			 tx_mode_name(s->mode), s->armed, s->allow_antenna ? "true" : "false",
+			 s->use_dma_tx, s->synthetic,
 			 s->lpbk_guard_verified ? "true" : "false",
 			 epa_off ? "true" : "false",
-			 st, sent, und);
+			 imrr_str, lo_str,
+			 st, sent, und,
+			 s->iq_port, s->ctl_port,
+			 s->i_bias, s->q_bias, s->iq_gain, s->iq_phase,
+			 params_json);
+		if (n < 0 || (size_t)n >= rmax) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"status JSON overflow\"}\n");
+			return 500;
+		}
+		return 200;
 	} else if (!strcmp(cmd, "selftest")) {
 		if (s->mode != TX_MODE_LOOPBACK || s->allow_antenna || !s->lpbk_guard_verified) {
 			snprintf(resp, rmax,
@@ -1225,14 +1783,14 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				 "\"lpbk_guard_verified\":false,\"epa_off\":false,"
 				 "\"err\":\"selftest rejected: TX_MODE must be loopback with LPBK guard active\"}\n",
 				 tx_mode_name(s->mode));
-			return;
+			return 403;
 		}
 		int band_arg = -1, run_syn = s->synthetic;
 		enum selftest_impairment impair = SELFTEST_IMPAIR_NONE;
 		char perr[128] = "";
 		if (parse_selftest_params(line, s->synthetic, &band_arg, &run_syn, &impair, perr, sizeof(perr)) != 0) {
 			snprintf(resp, rmax, "{\"ok\":false,\"pass\":false,\"err\":\"%s\"}\n", perr);
-			return;
+			return 400;
 		}
 
 		if (!run_syn) srv_disarm(s);
@@ -1243,75 +1801,185 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 		}
 		if (!rep) {
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"OOM\"}\n");
-			return;
+			return 500;
 		}
 		selftest_execute(s->d, s->io, band_arg, s->mode, s->allow_antenna,
 				 run_syn, impair, NULL, rep);
 		s->has_last_selftest = 1;
-		if (selftest_format_json(rep, resp, rmax) < 0)
+		if (selftest_format_json(rep, resp, rmax) < 0) {
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"selftest JSON buffer overflow\"}\n");
+			return 500;
+		}
+		return rep->ok ? 200 : 400;
+	} else if (!strcmp(cmd, "autocal")) {
+		if (s->mode != TX_MODE_LOOPBACK || s->allow_antenna || !s->lpbk_guard_verified) {
+			snprintf(resp, rmax,
+				 "{\"ok\":false,\"tx_mode\":\"%s\","
+				 "\"lpbk_guard_verified\":false,\"epa_off\":false,"
+				 "\"err\":\"autocal rejected: TX_MODE must be loopback with LPBK guard active\"}\n",
+				 tx_mode_name(s->mode));
+			return 403;
+		}
+		srv_disarm(s);
+		struct autocal_result r;
+		memset(&r, 0, sizeof(r));
+		if (s->synthetic) {
+			r.fs_rx = 40.0e6;
+			r.before_sig_db = 65.2;
+			r.before_imrr_db = 41.4;
+			r.before_lo_dbc = -26.8;
+			r.after_sig_db = 65.4;
+			r.after_imrr_db = 58.6;
+			r.after_lo_dbc = -46.2;
+			r.i_bias = 3;
+			r.q_bias = -1021;
+			r.iq_gain = 16412;
+			r.iq_phase = -18;
+		} else {
+			if (run_autocal_loopback(s->d, s->io, s->band, 0.0, &r) != 0) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"autocal loopback capture failed\"}\n");
+				return 500;
+			}
+		}
+		s->i_bias = r.i_bias;
+		s->q_bias = r.q_bias;
+		s->iq_gain = r.iq_gain;
+		s->iq_phase = r.iq_phase;
+		s->last_imrr_db = r.after_imrr_db;
+		s->last_lo_dbc = r.after_lo_dbc;
+		s->has_rf_metrics = 1;
+		srv_write_status(s->status_path, s, "ready");
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"cmd\":\"autocal\",\"band\":%u,\"rf_on\":false,"
+			 "\"lpbk_guard_verified\":true,\"epa_off\":true,"
+			 "\"before\":{\"imrr_db\":%.2f,\"lo_dbc\":%.2f},"
+			 "\"after\":{\"imrr_db\":%.2f,\"lo_dbc\":%.2f},"
+			 "\"cal\":{\"i_bias\":%d,\"q_bias\":%d,\"iq_gain\":%d,\"iq_phase\":%d},"
+			 "\"synthetic\":%s}\n",
+			 s->band,
+			 r.before_imrr_db, r.before_lo_dbc,
+			 r.after_imrr_db, r.after_lo_dbc,
+			 r.i_bias, r.q_bias, r.iq_gain, r.iq_phase,
+			 s->synthetic ? "true" : "false");
+		return 200;
 	} else if (!strcmp(cmd, "config")) {
 		double v; char str[32];
-		int need_rearm = 0, band_changed = 0;
-		if (json_get_num(line, "band", &v)) {
-			if (v < 0.0 || v > 2.0) {
+		int band_changed = 0, mode_changed = 0, fmt_or_rate_changed = 0;
+		uint32_t new_band = s->band;
+		int new_mode = s->mode;
+		int new_fmt = s->fmt;
+		double new_rate = s->rate_msps;
+		double new_gain = s->gain_db;
+		int new_amp = s->amp;
+		int has_freq = 0;
+		double new_freq = s->freq_mhz;
+		int gain_changed = 0, amp_changed = 0, cal_changed = 0;
+		int32_t new_ib = s->i_bias, new_qb = s->q_bias, new_gq = s->iq_gain, new_pq = s->iq_phase;
+
+		if (json_has_key(line, "band")) {
+			if (!json_get_num(line, "band", &v) || v < 0.0 || v > 2.0 || floor(v) != v) {
 				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"band out of range [0..2]\"}\n");
-				return;
+				return 400;
 			}
-			uint32_t nb = (uint32_t)v;
-			if (nb != s->band) {
-				srv_disarm(s); s->band = nb; need_rearm = 1; band_changed = 1;
-			}
+			new_band = (uint32_t)v;
+			if (new_band != s->band) band_changed = 1;
 		}
-		int fmt_or_rate_changed = 0;
-		if (json_get_num(line, "rate_msps", &v)) {
-			if (v < 0.05 || v > 17.78) {
+		if (json_has_key(line, "rate_msps")) {
+			if (!json_get_num(line, "rate_msps", &v) || v < 0.05 || v > 17.78) {
 				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rate_msps out of range [0.05..17.78]\"}\n");
-				return;
+				return 400;
 			}
-			if (v != s->rate_msps) {
-				s->rate_msps = v;
-				fmt_or_rate_changed = 1;
-			}
+			new_rate = v;
+			if (new_rate != s->rate_msps) fmt_or_rate_changed = 1;
 		}
-		if (json_get_num(line, "gain_db", &v)) {
+		if (json_has_key(line, "gain_db")) {
+			if (!json_get_num(line, "gain_db", &v)) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid gain_db\"}\n");
+				return 400;
+			}
 			if (v < -16.0) v = -16.0;
 			if (v > 15.875) v = 15.875;
-			s->gain_db = v; need_rearm = 1;
+			new_gain = v;
+			gain_changed = 1;
 		}
-		if (json_get_num(line, "amp", &v)) {
+		if (json_has_key(line, "amp")) {
+			if (!json_get_num(line, "amp", &v)) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid amp\"}\n");
+				return 400;
+			}
 			if (v < 0.0) v = 0.0;
 			if (v > 1023.0) v = 1023.0;
-			s->amp = (int)v;
+			new_amp = (int)llround(v);
+			amp_changed = 1;
 		}
-		if (json_get_str(line, "format", str, sizeof(str))) {
-			int nf = -1;
-			if (!strcmp(str, "cf32")) nf = 0;
-			else if (!strcmp(str, "cs16")) nf = 1;
-			else if (!strcmp(str, "cs8")) nf = 2;
+		if (json_has_key(line, "format")) {
+			if (!json_get_str(line, "format", str, sizeof(str))) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid format (expected cf32|cs16|cs8)\"}\n");
+				return 400;
+			}
+			if (!strcmp(str, "cf32")) new_fmt = 0;
+			else if (!strcmp(str, "cs16")) new_fmt = 1;
+			else if (!strcmp(str, "cs8")) new_fmt = 2;
 			else {
 				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid format (expected cf32|cs16|cs8)\"}\n");
-				return;
+				return 400;
 			}
-			if (nf != s->fmt) {
-				s->fmt = nf;
-				fmt_or_rate_changed = 1;
-			}
+			if (new_fmt != s->fmt) fmt_or_rate_changed = 1;
 		}
-		if (json_get_str(line, "mode", str, sizeof(str))) {
+		if (json_has_key(line, "mode")) {
+			if (!json_get_str(line, "mode", str, sizeof(str))) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid mode (expected loopback|digital|antenna)\"}\n");
+				return 400;
+			}
 			int nm = tx_mode_parse(str);
 			if (nm < 0) {
 				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid mode (expected loopback|digital|antenna)\"}\n");
-				return;
+				return 400;
 			}
 			if (nm == TX_MODE_ANTENNA && !s->allow_antenna) {
 				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"antenna mode requires --allow-antenna\"}\n");
-				return;
+				return 403;
 			}
-			if (nm != s->mode) {
-				srv_disarm(s);
-				s->mode = nm;
-				need_rearm = 1;
+			new_mode = nm;
+			if (new_mode != s->mode) mode_changed = 1;
+		}
+		if (json_has_key(line, "freq_mhz")) {
+			if (!json_get_num(line, "freq_mhz", &v)) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid freq_mhz\"}\n");
+				return 400;
+			}
+			double fmin = new_band == 0 ? 2000.0 : new_band == 1 ? 4600.0 : 5800.0;
+			double fmax = new_band == 0 ? 2800.0 : new_band == 1 ? 6100.0 : 7600.0;
+			if (v < fmin || v > fmax) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"freq_mhz out of band range\"}\n");
+				return 400;
+			}
+			new_freq = v;
+			has_freq = 1;
+		}
+		if (json_get_num(line, "i_bias", &v)) {
+			if (v < -512.0) v = -512.0; else if (v > 512.0) v = 512.0;
+			new_ib = (int32_t)llround(v); cal_changed = 1;
+		}
+		if (json_get_num(line, "q_bias", &v)) {
+			if (v < -1536.0) v = -1536.0; else if (v > -512.0) v = -512.0;
+			new_qb = (int32_t)llround(v); cal_changed = 1;
+		}
+		if (json_get_num(line, "iq_gain", &v)) {
+			if (v < 8192.0) v = 8192.0; else if (v > 24576.0) v = 24576.0;
+			new_gq = (int32_t)llround(v); cal_changed = 1;
+		}
+		if (json_get_num(line, "iq_phase", &v)) {
+			if (v < -4096.0) v = -4096.0; else if (v > 4096.0) v = 4096.0;
+			new_pq = (int32_t)llround(v); cal_changed = 1;
+		}
+
+		/* Commit validated changes */
+		if (band_changed || mode_changed) {
+			srv_disarm(s);
+			s->band = new_band;
+			s->mode = new_mode;
+			if (mode_changed) {
 				if (s->mode == TX_MODE_LOOPBACK && !s->allow_antenna) {
 					uint32_t rd = 0;
 					s->lpbk_guard_verified = s->synthetic ? 1 : (wm_verify_lpbk_guard(s->io, &rd) == 0);
@@ -1320,29 +1988,43 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				}
 			}
 		}
-		if (json_get_num(line, "freq_mhz", &v)) {
-			double fmin = s->band == 0 ? 2000.0 : s->band == 1 ? 4600.0 : 5800.0;
-			double fmax = s->band == 0 ? 2800.0 : s->band == 1 ? 6100.0 : 7600.0;
-			if (v < fmin || v > fmax) {
-				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"freq_mhz out of band range\"}\n");
-				return;
-			}
-			s->freq_mhz = v;
+		s->rate_msps = new_rate;
+		s->fmt = new_fmt;
+		s->gain_db = new_gain;
+		s->amp = new_amp;
+		s->i_bias = new_ib;
+		s->q_bias = new_qb;
+		s->iq_gain = new_gq;
+		s->iq_phase = new_pq;
+
+		if (has_freq) {
+			s->freq_mhz = new_freq;
 			if (!s->synthetic) {
 				struct radio_err err = { "" };
-				uint64_t hz = (uint64_t)llround(v * 1e6);
+				uint64_t hz = (uint64_t)llround(new_freq * 1e6);
 				radio_rf(s->io, MT7996_PROBE_CTL_RF_TUNE, s->band, (uint32_t)hz, (uint32_t)(hz >> 32), NULL, &err);
 			}
 		} else if (band_changed) {
 			s->freq_mhz = s->band == 0 ? 2442.0 : s->band == 1 ? 5180.0 : 6105.0;
 		}
-		if (need_rearm && s->armed) {
-			srv_disarm(s);
-			if (srv_arm(s) != 0) {
-				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to re-arm TX path\"}\n");
-				return;
+
+		/* Apply gain / amp / cal live without glitching active generator */
+		if (s->armed && !s->synthetic) {
+			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			if (gain_changed)
+				tx_dfe_set_gain(s->io, s->band, (int)llround(s->gain_db * 8.0));
+			if (amp_changed)
+				w32(s->io, dtcm + 0x40u, (uint32_t)s->amp);
+			if (cal_changed) {
+				uint32_t idle = pack_sample(0, 0, s->i_bias, s->q_bias + 1024);
+				w32(s->io, dtcm + 0x10u, idle);
+				w32(s->io, dtcm + 0x30u, (uint32_t)s->i_bias);
+				w32(s->io, dtcm + 0x34u, (uint32_t)s->q_bias);
+				w32(s->io, dtcm + 0x38u, (uint32_t)s->iq_gain);
+				w32(s->io, dtcm + 0x3cu, (uint32_t)s->iq_phase);
 			}
-		} else if (fmt_or_rate_changed && s->streaming) {
+		}
+		if (fmt_or_rate_changed && s->streaming) {
 			if (!s->synthetic) {
 				dtcm = MT7996_DSP_MCU_DTCM(s->band);
 				if (s->use_dma_tx)
@@ -1350,100 +2032,517 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
 			}
 			s->streaming = 0;
+			if (s->gen_mode == TX_GEN_IQ_STREAM) s->gen_mode = TX_GEN_IDLE;
 		}
 		if (!s->synthetic)
 			tx_state_write(tx_state_path(), s->band, s->freq_mhz, tx_mode_name(s->mode));
 		srv_write_status(s->status_path, s, s->armed ? "active" : "ready");
-		snprintf(resp, rmax, "{\"ok\":true,\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"format\":\"%s\",\"mode\":\"%s\"}\n",
-			 s->band, s->freq_mhz, s->rate_msps, s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
-			 tx_mode_name(s->mode));
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"gain_db\":%.3f,"
+			 "\"amp\":%d,\"format\":\"%s\",\"mode\":\"%s\",\"rf_on\":%s}\n",
+			 s->band, s->freq_mhz, s->rate_msps, s->gain_db, s->amp,
+			 s->fmt == 0 ? "cf32" : s->fmt == 1 ? "cs16" : "cs8",
+			 tx_mode_name(s->mode), (s->armed && s->gen_mode != TX_GEN_IDLE) ? "true" : "false");
+		return 200;
 	} else if (!strcmp(cmd, "tone")) {
 		double f_khz = 1250.0, amp = s->amp;
-		json_get_num(line, "freq_khz", &f_khz);
-		json_get_num(line, "amp", &amp);
+		if (json_has_key(line, "freq_khz") && !json_get_num(line, "freq_khz", &f_khz)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid freq_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "amp") && !json_get_num(line, "amp", &amp)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid amp\"}\n");
+			return 400;
+		}
+		if (fabs(f_khz) > 7500.0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"freq_khz out of range [-7500..+7500]\"}\n");
+			return 400;
+		}
 		if (amp < 0.0) amp = 0.0;
 		if (amp > 1023.0) amp = 1023.0;
-		if (srv_arm(s) != 0) {
+		if (srv_prepare_dsp_mode(s) != 0) {
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
-			return;
+			return 500;
+		}
+		double fs_used = (fabs(f_khz) <= 2450.0) ? 5.0 : 16.0;
+		if (!s->synthetic) {
+			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			if (fabs(f_khz) <= 2450.0) {
+				w32(s->io, dtcm + 0x14u, 128u); /* 5.000 Msps */
+				w32(s->io, dtcm + 0x40u, (uint32_t)llround(amp));
+				w32(s->io, dtcm + 0x44u, (uint32_t)llround((f_khz * 1e3 / 5e6) * 4294967296.0));
+				w32(s->io, dtcm + 0x08u, DSP_CMD_LIVE_NCO);
+			} else {
+				uint32_t wf[1024];
+				int bin = (int)llround((f_khz * 1e3) / (16.0e6 / 1024.0));
+				f_khz = (double)bin * (16.0e6 / 1024.0) / 1e3;
+				for (int i = 0; i < 1024; i++) {
+					double ph = 2.0 * M_PI * (double)bin * (double)i / 1024.0;
+					wf[i] = tx_pack_predist((int32_t)llround(amp * cos(ph)),
+								(int32_t)llround(amp * sin(ph)),
+								s->i_bias, s->q_bias, s->iq_gain, s->iq_phase);
+				}
+				w32(s->io, dtcm + 0x14u, 40u); /* 16.000 Msps */
+				if (fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, wf, 1024u) != 0) {
+					srv_disarm(s);
+					snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to load tone buffer\"}\n");
+					return 500;
+				}
+				w32(s->io, dtcm + 0x18u, 1024u);
+				w32(s->io, dtcm + 0x08u, DSP_CMD_PLAY_LOOP);
+			}
+		}
+		s->tone1_khz = f_khz;
+		s->tone_amp = (int)llround(amp);
+		s->amp = s->tone_amp;
+		s->gen_mode = TX_GEN_TONE;
+		srv_write_status(s->status_path, s, "active");
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"cmd\":\"tone\",\"freq_khz\":%.2f,\"amp\":%d,\"fs_msps\":%.1f,\"rf_on\":true,\"synthetic\":%s}\n",
+			 f_khz, s->tone_amp, fs_used, s->synthetic ? "true" : "false");
+		return 200;
+	} else if (!strcmp(cmd, "twotone")) {
+		double f1 = 1000.0, f2 = 2500.0, amp = s->amp;
+		if (json_has_key(line, "f1_khz") && !json_get_num(line, "f1_khz", &f1)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid f1_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "f2_khz") && !json_get_num(line, "f2_khz", &f2)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid f2_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "amp") && !json_get_num(line, "amp", &amp)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid amp\"}\n");
+			return 400;
+		}
+		if (fabs(f1) > 7500.0 || fabs(f2) > 7500.0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"f1_khz/f2_khz out of range [-7500..+7500]\"}\n");
+			return 400;
+		}
+		if (amp < 0.0) amp = 0.0;
+		if (amp > 1023.0) amp = 1023.0;
+		if (srv_prepare_dsp_mode(s) != 0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
+			return 500;
+		}
+		const double fs_tx = 16.0e6;
+		int bin1 = (int)llround((f1 * 1e3) / (fs_tx / 1024.0));
+		int bin2 = (int)llround((f2 * 1e3) / (fs_tx / 1024.0));
+		double f1_ex = (double)bin1 * (fs_tx / 1024.0) / 1e3;
+		double f2_ex = (double)bin2 * (fs_tx / 1024.0) / 1e3;
+		if (!s->synthetic) {
+			uint32_t wf[1024];
+			double half_amp = amp * 0.5;
+			for (int i = 0; i < 1024; i++) {
+				double ph1 = 2.0 * M_PI * (double)bin1 * (double)i / 1024.0;
+				double ph2 = 2.0 * M_PI * (double)bin2 * (double)i / 1024.0;
+				int32_t iv = (int32_t)llround(half_amp * (cos(ph1) + cos(ph2)));
+				int32_t qv = (int32_t)llround(half_amp * (sin(ph1) + sin(ph2)));
+				wf[i] = tx_pack_predist(iv, qv, s->i_bias, s->q_bias, s->iq_gain, s->iq_phase);
+			}
+			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			w32(s->io, dtcm + 0x14u, 40u); /* 16.000 Msps */
+			if (fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, wf, 1024u) != 0) {
+				srv_disarm(s);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to load twotone buffer\"}\n");
+				return 500;
+			}
+			w32(s->io, dtcm + 0x18u, 1024u);
+			w32(s->io, dtcm + 0x08u, DSP_CMD_PLAY_LOOP);
+		}
+		s->tone1_khz = f1_ex;
+		s->tone2_khz = f2_ex;
+		s->tone_amp = (int)llround(amp);
+		s->amp = s->tone_amp;
+		s->gen_mode = TX_GEN_TWOTONE;
+		srv_write_status(s->status_path, s, "active");
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"cmd\":\"twotone\",\"f1_khz\":%.2f,\"f2_khz\":%.2f,\"amp\":%d,\"fs_msps\":16.0,\"rf_on\":true,\"synthetic\":%s}\n",
+			 f1_ex, f2_ex, s->tone_amp, s->synthetic ? "true" : "false");
+		return 200;
+	} else if (!strcmp(cmd, "fmcw")) {
+		double f0 = -2000.0, f1 = 2000.0, len_v = 1024.0, sweep_us = 0.0, amp = s->amp;
+		int tri = 0;
+		if (json_has_key(line, "f0_khz") && !json_get_num(line, "f0_khz", &f0)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid f0_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "f1_khz") && !json_get_num(line, "f1_khz", &f1)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid f1_khz\"}\n");
+			return 400;
+		}
+		if (fabs(f0) > 2450.0 || fabs(f1) > 2450.0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"fmcw f0_khz/f1_khz out of range [-2450..+2450]\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "sweep_us")) {
+			if (!json_get_num(line, "sweep_us", &sweep_us) || sweep_us < 12.8 || sweep_us > 13107.0) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"sweep_us out of range [12.8..13107]\"}\n");
+				return 400;
+			}
+			len_v = floor(sweep_us * 5.0 + 0.5);
+		} else if (json_has_key(line, "len")) {
+			if (!json_get_num(line, "len", &len_v) || len_v < 64.0 || len_v > 65535.0) {
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"fmcw len out of range [64..65535]\"}\n");
+				return 400;
+			}
+		}
+		if (json_has_key(line, "tri") && !json_get_bool(line, "tri", &tri)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid tri flag\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "amp") && !json_get_num(line, "amp", &amp)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid amp\"}\n");
+			return 400;
+		}
+		if (amp < 0.0) amp = 0.0;
+		if (amp > 1023.0) amp = 1023.0;
+		uint32_t sweep_len = (uint32_t)llround(len_v);
+		if (sweep_len < 64u) sweep_len = 64u;
+		if (sweep_len > 65535u) sweep_len = 65535u;
+		if (srv_prepare_dsp_mode(s) != 0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
+			return 500;
 		}
 		if (!s->synthetic) {
 			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			const double fs_mod = 5.0e6;
+			int32_t f0_inc = (int32_t)llround((f0 * 1e3 / fs_mod) * 4294967296.0);
+			int32_t df_inc = (int32_t)llround(((f1 - f0) * 1e3 / (double)sweep_len / fs_mod) * 4294967296.0);
 			w32(s->io, dtcm + 0x14u, 128u); /* 5.000 Msps */
-			w32(s->io, dtcm + 0x40u, (uint32_t)amp);
-			w32(s->io, dtcm + 0x44u, (uint32_t)llround((f_khz * 1e3 / 5e6) * 4294967296.0));
-			w32(s->io, dtcm + 0x08u, DSP_CMD_LIVE_NCO);
+			w32(s->io, dtcm + 0x40u, (uint32_t)llround(amp));
+			w32(s->io, dtcm + 0x44u, (uint32_t)f0_inc);
+			w32(s->io, dtcm + 0x48u, (uint32_t)df_inc);
+			w32(s->io, dtcm + 0x4cu, sweep_len);
+			w32(s->io, dtcm + 0x50u, (uint32_t)(tri ? 1u : 0u));
+			w32(s->io, dtcm + 0x08u, DSP_CMD_MOD_FMCW);
 		}
-		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"tone\",\"freq_khz\":%.2f,\"fs_msps\":5.0,\"synthetic\":%s}\n",
-			 f_khz, s->synthetic ? "true" : "false");
-	} else if (!strcmp(cmd, "gfsk")) {
-		char text[256] = "W1700K-SDR";
-		double br = 1000.0, dev = 250.0, loop = 1.0;
-		json_get_str(line, "text", text, sizeof(text));
-		json_get_num(line, "bitrate_kbps", &br);
-		json_get_num(line, "dev_khz", &dev);
-		json_get_num(line, "loop", &loop);
-		if (br < 1.0 || br > 2500.0) {
-			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"bitrate_kbps out of range [1..2500]\"}\n");
-			return;
+		s->fmcw_f0_khz = f0;
+		s->fmcw_f1_khz = f1;
+		s->fmcw_len = sweep_len;
+		s->fmcw_tri = tri ? 1 : 0;
+		s->fmcw_amp = (int)llround(amp);
+		s->amp = s->fmcw_amp;
+		s->gen_mode = TX_GEN_FMCW;
+		srv_write_status(s->status_path, s, "active");
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"cmd\":\"fmcw\",\"f0_khz\":%.2f,\"f1_khz\":%.2f,\"len\":%u,"
+			 "\"sweep_us\":%.1f,\"tri\":%s,\"amp\":%d,\"fs_msps\":5.0,\"rf_on\":true,\"synthetic\":%s}\n",
+			 f0, f1, sweep_len, (double)sweep_len / 5.0, tri ? "true" : "false",
+			 s->fmcw_amp, s->synthetic ? "true" : "false");
+		return 200;
+	} else if (!strcmp(cmd, "siggen")) {
+		char preset[32] = "";
+		if (!json_get_str(line, "preset", preset, sizeof(preset))) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"missing preset (expected bw20|bw40|bw80|bw160|bw320|off)\"}\n");
+			return 400;
+		}
+		if (!strcmp(preset, "off")) {
+			srv_disarm(s);
+			snprintf(resp, rmax,
+				 "{\"ok\":true,\"cmd\":\"siggen\",\"preset\":\"off\",\"rf_on\":false,\"synthetic\":%s}\n",
+				 s->synthetic ? "true" : "false");
+			return 200;
+		}
+		uint32_t bw_code = 0u;
+		const char *preset_canon = NULL;
+		if (!strcmp(preset, "bw20")) { bw_code = 0u; preset_canon = "bw20"; }
+		else if (!strcmp(preset, "bw40")) { bw_code = 1u; preset_canon = "bw40"; }
+		else if (!strcmp(preset, "bw80")) { bw_code = 2u; preset_canon = "bw80"; }
+		else if (!strcmp(preset, "bw160")) { bw_code = 3u; preset_canon = "bw160"; }
+		else if (!strcmp(preset, "bw320")) { bw_code = 4u; preset_canon = "bw320"; }
+		else {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid siggen preset (expected bw20|bw40|bw80|bw160|bw320|off)\"}\n");
+			return 400;
 		}
 		if (srv_arm(s) != 0) {
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
-			return;
+			return 500;
 		}
+		if (!s->synthetic) {
+			dtcm = MT7996_DSP_MCU_DTCM(s->band);
+			if (s->streaming) {
+				if (s->use_dma_tx)
+					w32(s->io, MT7996_PROBE_TXBR_CTRL, MT7996_PROBE_TXBR_CTRL_IDLE);
+				s->streaming = 0;
+			}
+			w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
+			if (tx_tonegen_disarm(s->io, s->band) != 0 ||
+			    tx_siggen_enable(s->io, s->band, bw_code) != 0) {
+				srv_disarm(s);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to enable hardware SIGGEN\"}\n");
+				return 500;
+			}
+		} else {
+			s->streaming = 0;
+		}
+		s->siggen_active = 1;
+		s->gen_mode = TX_GEN_SIGGEN;
+		snprintf(s->siggen_preset, sizeof(s->siggen_preset), "%s", preset_canon);
+		srv_write_status(s->status_path, s, "active");
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"cmd\":\"siggen\",\"preset\":\"%s\",\"bw_code\":%u,\"rf_on\":true,\"synthetic\":%s}\n",
+			 s->siggen_preset, bw_code, s->synthetic ? "true" : "false");
+		return 200;
+	} else if (!strcmp(cmd, "gfsk")) {
+		char text[256] = "W1700K-SDR";
+		double br = 1000.0, dev = 250.0, if_khz = 0.0, amp = s->amp;
+		int loop = 1;
+		if (json_has_key(line, "text") && !json_get_str(line, "text", text, sizeof(text))) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid text (expected string)\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "bitrate_kbps") && !json_get_num(line, "bitrate_kbps", &br)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid bitrate_kbps\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "dev_khz") && !json_get_num(line, "dev_khz", &dev)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid dev_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "if_khz") && !json_get_num(line, "if_khz", &if_khz)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid if_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "amp") && !json_get_num(line, "amp", &amp)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid amp\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "loop") && !json_get_bool(line, "loop", &loop)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid loop flag\"}\n");
+			return 400;
+		}
+		if (br < 1.0 || br > 2500.0 || dev < 1.0 || dev > 2000.0 || fabs(if_khz) > 2000.0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"bitrate_kbps [1..2500], dev_khz [1..2000], or if_khz [-2000..2000] out of range\"}\n");
+			return 400;
+		}
+		if (amp < 0.0) amp = 0.0;
+		if (amp > 1023.0) amp = 1023.0;
 		size_t blen = strlen(text);
-		if (blen > 252) blen = 252;
+		if (blen == 0u) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"gfsk text must not be empty\"}\n");
+			return 400;
+		}
+		if (blen > 252u) { blen = 252u; text[blen] = '\0'; }
+		if (srv_prepare_dsp_mode(s) != 0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
+			return 500;
+		}
 		if (!s->synthetic) {
 			dtcm = MT7996_DSP_MCU_DTCM(s->band);
 			uint32_t words[64] = { 0 };
 			memcpy(words, text, blen);
-			fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, (unsigned)((blen + 3) / 4));
+			if (fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, (unsigned)((blen + 3u) / 4u)) != 0) {
+				srv_disarm(s);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to load GFSK payload\"}\n");
+				return 500;
+			}
 			uint32_t sps = (uint32_t)llround(5000.0 / br);
-			if (sps < 4) sps = 5;
+			if (sps < 4u) sps = 5u;
 			w32(s->io, dtcm + 0x14u, 128u);
-			w32(s->io, dtcm + 0x44u, 0);
+			w32(s->io, dtcm + 0x40u, (uint32_t)llround(amp));
+			w32(s->io, dtcm + 0x44u, (uint32_t)llround((if_khz * 1e3 / 5e6) * 4294967296.0));
 			w32(s->io, dtcm + 0x4cu, sps);
 			w32(s->io, dtcm + 0x50u, (uint32_t)llround((dev * 1e3 / 5e6) * 4294967296.0));
-			w32(s->io, dtcm + 0x54u, (uint32_t)(blen * 8));
-			w32(s->io, dtcm + 0x58u, (uint32_t)(loop != 0.0));
+			w32(s->io, dtcm + 0x54u, (uint32_t)(blen * 8u));
+			w32(s->io, dtcm + 0x58u, (uint32_t)(loop ? 1u : 0u));
 			w32(s->io, dtcm + 0x08u, DSP_CMD_MOD_GFSK);
 		}
-		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"gfsk\",\"bytes\":%zu,\"bitrate_kbps\":%.1f,\"synthetic\":%s}\n",
-			 blen, br, s->synthetic ? "true" : "false");
+		snprintf(s->gfsk_text, sizeof(s->gfsk_text), "%s", text);
+		s->gfsk_bitrate_kbps = br;
+		s->gfsk_dev_khz = dev;
+		s->gfsk_if_khz = if_khz;
+		s->gfsk_loop = loop ? 1 : 0;
+		s->amp = (int)llround(amp);
+		s->gen_mode = TX_GEN_GFSK;
+		srv_write_status(s->status_path, s, "active");
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"cmd\":\"gfsk\",\"bytes\":%zu,\"bitrate_kbps\":%.1f,\"dev_khz\":%.1f,\"if_khz\":%.1f,\"rf_on\":true,\"synthetic\":%s}\n",
+			 blen, br, dev, if_khz, s->synthetic ? "true" : "false");
+		return 200;
 	} else if (!strcmp(cmd, "lora")) {
-		double sf = 7, bw = 500, pre = 8, sw = 0x12, loop = 1;
-		json_get_num(line, "sf", &sf);
-		json_get_num(line, "bw_khz", &bw);
-		json_get_num(line, "preamble", &pre);
-		json_get_num(line, "sync_word", &sw);
-		json_get_num(line, "loop", &loop);
-		if (sf < 5.0 || sf > 12.0 || bw < 10.0 || bw > 2500.0) {
-			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"lora sf [5..12] or bw_khz [10..2500] invalid\"}\n");
-			return;
+		double sf = 7.0, bw = 500.0, pre = 8.0, sw = 0x12, if_khz = 0.0, amp = s->amp;
+		int loop = 1;
+		if (json_has_key(line, "sf") && !json_get_num(line, "sf", &sf)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid sf\"}\n");
+			return 400;
 		}
-		if (srv_arm(s) != 0) {
+		if (json_has_key(line, "bw_khz") && !json_get_num(line, "bw_khz", &bw)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid bw_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "preamble") && !json_get_num(line, "preamble", &pre)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid preamble\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "sync_word") && !json_get_num(line, "sync_word", &sw)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid sync_word\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "if_khz") && !json_get_num(line, "if_khz", &if_khz)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid if_khz\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "amp") && !json_get_num(line, "amp", &amp)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid amp\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "loop") && !json_get_bool(line, "loop", &loop)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid loop flag\"}\n");
+			return 400;
+		}
+		if (sf < 5.0 || sf > 12.0 || floor(sf) != sf || bw < 10.0 || bw > 2500.0 ||
+		    pre < 0.0 || pre > 255.0 || sw < 0.0 || sw > 255.0 || fabs(if_khz) > 2000.0) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"lora parameters out of range\"}\n");
+			return 400;
+		}
+		if (amp < 0.0) amp = 0.0;
+		if (amp > 1023.0) amp = 1023.0;
+		if (srv_prepare_dsp_mode(s) != 0) {
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to arm TX path\"}\n");
-			return;
+			return 500;
 		}
 		uint32_t osr = (uint32_t)llround(5000.0 / bw);
-		if (osr < 4) osr = 10;
+		if (osr < 4u) osr = 10u;
 		if (!s->synthetic) {
 			dtcm = MT7996_DSP_MCU_DTCM(s->band);
 			uint16_t syms[16] = { 10, 25, 42, 63, 88, 105, 17, 99, 5, 120, 33, 77, 12, 54, 91, 2 };
 			uint32_t words[8];
 			memcpy(words, syms, sizeof(syms));
-			fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, 8);
+			if (fast_write_words(s->io, dtcm + DSP_TX_BUF_OFFSET, words, 8u) != 0) {
+				srv_disarm(s);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"failed to load LoRa symbols\"}\n");
+				return 500;
+			}
 			w32(s->io, dtcm + 0x14u, 128u); /* 5.000 Msps */
 			w32(s->io, dtcm + 0x18u, 16u);
-			w32(s->io, dtcm + 0x44u, 0);
+			w32(s->io, dtcm + 0x40u, (uint32_t)llround(amp));
+			w32(s->io, dtcm + 0x44u, (uint32_t)llround((if_khz * 1e3 / 5e6) * 4294967296.0));
 			w32(s->io, dtcm + 0x4cu, (uint32_t)sf);
 			w32(s->io, dtcm + 0x50u, osr);
-			w32(s->io, dtcm + 0x54u, ((uint32_t)(loop != 0.0) << 16) | ((uint32_t)pre & 0xffffu));
+			w32(s->io, dtcm + 0x54u, ((uint32_t)(loop ? 1u : 0u) << 16) | ((uint32_t)pre & 0xffffu));
 			w32(s->io, dtcm + 0x58u, (uint32_t)sw);
 			w32(s->io, dtcm + 0x08u, DSP_CMD_MOD_LORA);
 		}
-		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"lora\",\"sf\":%d,\"bw_khz\":%.1f,\"osr\":%u,\"synthetic\":%s}\n",
-			 (int)sf, bw, osr, s->synthetic ? "true" : "false");
+		s->lora_sf = (int)sf;
+		s->lora_bw_khz = bw;
+		s->lora_pre = (int)pre;
+		s->lora_sw = (int)sw;
+		s->lora_if_khz = if_khz;
+		s->lora_loop = loop ? 1 : 0;
+		s->amp = (int)llround(amp);
+		s->gen_mode = TX_GEN_LORA;
+		srv_write_status(s->status_path, s, "active");
+		snprintf(resp, rmax,
+			 "{\"ok\":true,\"cmd\":\"lora\",\"sf\":%d,\"bw_khz\":%.1f,\"osr\":%u,\"if_khz\":%.1f,\"rf_on\":true,\"synthetic\":%s}\n",
+			 (int)sf, bw, osr, if_khz, s->synthetic ? "true" : "false");
+		return 200;
+	} else if (!strcmp(cmd, "rx_fft")) {
+		/* Strictly read-only RX spectrum capture (never arms TX or A-die). */
+		double rb = s->band, bins_v = 256.0, sl = 8.0;
+		if (json_has_key(line, "band") && !json_get_num(line, "band", &rb)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid band\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "bins") && !json_get_num(line, "bins", &bins_v)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid bins\"}\n");
+			return 400;
+		}
+		if (json_has_key(line, "slices") && !json_get_num(line, "slices", &sl)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"invalid slices\"}\n");
+			return 400;
+		}
+		int bins = (int)llround(bins_v);
+		if (rb < 0.0 || rb > 2.0 || floor(rb) != rb || sl < 1.0 || sl > 64.0 ||
+		    (bins != 64 && bins != 128 && bins != 256 && bins != 512 && bins != 1024)) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx_fft invalid band [0..2], slices [1..64], or bins (64|128|256|512|1024)\"}\n");
+			return 400;
+		}
+
+		double fs_rx = 40.0e6;
+		int n_fft = 2048;
+		double *iq_r = NULL, *iq_i = NULL;
+		double *bins_db = malloc((size_t)bins * sizeof(double));
+		if (!bins_db) {
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"OOM\"}\n");
+			return 500;
+		}
+		if (s->synthetic) {
+			iq_r = malloc((size_t)n_fft * sizeof(double));
+			iq_i = malloc((size_t)n_fft * sizeof(double));
+			if (!iq_r || !iq_i) {
+				free(iq_r); free(iq_i); free(bins_db);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"OOM\"}\n");
+				return 500;
+			}
+			srv_synth_rx_iq(s, (uint32_t)rb, iq_r, iq_i, n_fft, fs_rx);
+		} else {
+			uint32_t *raw = NULL;
+			fs_rx = detect_rx_fs(s->io, (uint32_t)rb);
+			int n = rx_capture_buf(s->d, s->io, (uint32_t)rb, (unsigned)sl, &raw, NULL);
+			if (n < 1024 || !raw) {
+				free(raw); free(bins_db);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx capture failed\"}\n");
+				return 500;
+			}
+			n_fft = (n >= 4096) ? 4096 : (n >= 2048 ? 2048 : 1024);
+			iq_r = malloc((size_t)n_fft * sizeof(double));
+			iq_i = malloc((size_t)n_fft * sizeof(double));
+			if (!iq_r || !iq_i) {
+				free(raw); free(iq_r); free(iq_i); free(bins_db);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"OOM\"}\n");
+				return 500;
+			}
+			for (int i = 0; i < n_fft; i++) {
+				iq_r[i] = (double)unpack_s14(raw[i]);
+				iq_i[i] = (double)unpack_s14(raw[i] >> 16);
+			}
+			free(raw);
+		}
+
+		double peak_db = -120.0, peak_khz = 0.0, imrr_db = 0.0, lo_dbc = -120.0;
+		int frc = srv_compute_fft_metrics(iq_r, iq_i, n_fft, fs_rx, bins, bins_db,
+						  &peak_db, &peak_khz, &imrr_db, &lo_dbc);
+		free(iq_r); free(iq_i);
+		if (frc != 0) {
+			free(bins_db);
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"FFT failed\"}\n");
+			return 500;
+		}
+		if (s->armed && s->mode == TX_MODE_LOOPBACK && s->gen_mode != TX_GEN_IDLE) {
+			s->last_imrr_db = imrr_db;
+			s->last_lo_dbc = lo_dbc;
+			s->has_rf_metrics = 1;
+		}
+
+		int rf_on = (s->armed && s->gen_mode != TX_GEN_IDLE) ? 1 : 0;
+		size_t pos = 0u;
+		int w = snprintf(resp, rmax,
+				 "{\"ok\":true,\"cmd\":\"rx_fft\",\"band\":%u,\"fs_msps\":%.2f,\"bins\":%d,"
+				 "\"peak_db\":%.2f,\"peak_khz\":%.2f,\"imrr_db\":%.2f,\"lo_dbc\":%.2f,"
+				 "\"rf_on\":%s,\"gen_mode\":\"%s\",\"synthetic\":%s,\"bins_db\":[",
+				 (uint32_t)rb, fs_rx / 1e6, bins,
+				 peak_db, peak_khz, imrr_db, lo_dbc,
+				 rf_on ? "true" : "false", tx_gen_mode_name(s->gen_mode),
+				 s->synthetic ? "true" : "false");
+		if (w < 0 || (size_t)w >= rmax) {
+			free(bins_db);
+			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx_fft JSON overflow\"}\n");
+			return 500;
+		}
+		pos = (size_t)w;
+		for (int i = 0; i < bins; i++) {
+			int bn = snprintf(resp + pos, rmax - pos, "%s%.1f", i ? "," : "", bins_db[i]);
+			if (bn < 0 || pos + (size_t)bn + 4u >= rmax) {
+				free(bins_db);
+				snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx_fft JSON overflow\"}\n");
+				return 500;
+			}
+			pos += (size_t)bn;
+		}
+		free(bins_db);
+		snprintf(resp + pos, rmax - pos, "]}\n");
+		return 200;
 	} else if (!strcmp(cmd, "rx_cap")) {
 		double rb = s->band, sl = 16, tf = 1500.0;
 		json_get_num(line, "band", &rb);
@@ -1451,14 +2550,14 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 		json_get_num(line, "probe_khz", &tf);
 		if (rb < 0.0 || rb > 2.0 || sl < 1.0 || sl > 256.0) {
 			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx_cap band [0..2] or slices [1..256] invalid\"}\n");
-			return;
+			return 400;
 		}
 		if (s->synthetic) {
 			snprintf(resp, rmax,
 				 "{\"ok\":true,\"band\":%u,\"samples\":%u,\"fs_rx_msps\":40.0,"
 				 "\"probe_khz\":%.1f,\"sig_db\":65.00,\"imrr_db\":55.00,\"lo_dbc\":-45.00,\"synthetic\":true}\n",
 				 (uint32_t)rb, (unsigned)sl * 2048u, tf);
-			return;
+			return 200;
 		}
 		uint32_t *buf = NULL;
 		double fs_rx = detect_rx_fs(s->io, (uint32_t)rb);
@@ -1472,15 +2571,19 @@ static void srv_handle_ctl(struct srv_state *s, const char *line, char *resp, si
 				 "{\"ok\":true,\"band\":%u,\"samples\":%d,\"fs_rx_msps\":%.1f,"
 				 "\"probe_khz\":%.1f,\"sig_db\":%.2f,\"imrr_db\":%.2f,\"lo_dbc\":%.2f}\n",
 				 (uint32_t)rb, n, fs_rx / 1e6, tf, sig, sig - img, dc - sig);
-		} else {
-			snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx capture failed\"}\n");
+			free(buf);
+			return 200;
 		}
 		free(buf);
+		snprintf(resp, rmax, "{\"ok\":false,\"err\":\"rx capture failed\"}\n");
+		return 500;
 	} else if (!strcmp(cmd, "stop")) {
 		srv_disarm(s);
-		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"stop\"}\n");
+		snprintf(resp, rmax, "{\"ok\":true,\"cmd\":\"stop\",\"rf_on\":false}\n");
+		return 200;
 	} else {
 		snprintf(resp, rmax, "{\"ok\":false,\"err\":\"unknown cmd\"}\n");
+		return 400;
 	}
 }
 
@@ -1507,6 +2610,15 @@ static void srv_push_iq_bytes_locked(struct srv_state *s, const uint8_t *raw, si
 	if (!s->armed && srv_arm(s) != 0) return;
 	uint32_t dtcm = MT7996_DSP_MCU_DTCM(s->band);
 	if (!s->streaming) {
+		if (s->siggen_active) {
+			uint32_t idle = pack_sample(0, 0, s->i_bias, s->q_bias + 1024);
+			if (tx_siggen_disarm(s->io, s->band) != 0 ||
+			    tx_tonegen_arm(s->io, s->band, idle) != 0)
+				return;
+			s->siggen_active = 0;
+			snprintf(s->siggen_preset, sizeof(s->siggen_preset), "off");
+		}
+		w32(s->io, dtcm + 0x08u, DSP_CMD_IDLE);
 		uint32_t period = (uint32_t)llround(640.0 / s->rate_msps);
 		if (period < 36u) period = 36u;
 		w32(s->io, dtcm + 0x14u, period);
@@ -1524,6 +2636,8 @@ static void srv_push_iq_bytes_locked(struct srv_state *s, const uint8_t *raw, si
 		}
 		w32(s->io, dtcm + 0x08u, (s->fmt == 2) ? DSP_CMD_PLAY_RING_I8 : DSP_CMD_PLAY_RING);
 		s->streaming = 1;
+		s->gen_mode = TX_GEN_IQ_STREAM;
+		srv_write_status(s->status_path, s, "active");
 	}
 	uint32_t words[WM_HELPER_MAX_WORDS];
 	unsigned nw = 0;
@@ -1613,15 +2727,32 @@ static void srv_write_status(const char *path, const struct srv_state *s, const 
 {
 	if (!path || !*path) return;
 	int epa_off = (s->mode != TX_MODE_ANTENNA && !s->allow_antenna) ? 1 : 0;
-	char body[512];
+	int rf_on = (s->armed && s->gen_mode != TX_GEN_IDLE) ? 1 : 0;
+	char sum_raw[128], sum_esc[256];
+	srv_format_gen_summary(s, sum_raw, sizeof(sum_raw));
+	tx_json_escape(sum_raw, sum_esc, sizeof(sum_esc));
+	char imrr_str[32], lo_str[32];
+	if (s->has_rf_metrics) {
+		snprintf(imrr_str, sizeof(imrr_str), "%.2f", s->last_imrr_db);
+		snprintf(lo_str, sizeof(lo_str), "%.2f", s->last_lo_dbc);
+	} else {
+		snprintf(imrr_str, sizeof(imrr_str), "null");
+		snprintf(lo_str, sizeof(lo_str), "null");
+	}
+	char body[2048];
 	int n = snprintf(body, sizeof(body),
-			 "{\"state\":\"%s\",\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,"
-			 "\"mode\":\"%s\",\"armed\":%d,\"dma_tx\":%d,\"synthetic\":%d,"
-			 "\"lpbk_guard_verified\":%s,\"epa_off\":%s}\n",
-			 state_str, s->band, s->freq_mhz, s->rate_msps,
-			 tx_mode_name(s->mode), s->armed, s->use_dma_tx, s->synthetic,
+			 "{\"state\":\"%s\",\"rf_on\":%s,\"gen_mode\":\"%s\",\"gen_summary\":\"%s\","
+			 "\"band\":%u,\"freq_mhz\":%.3f,\"rate_msps\":%.3f,\"gain_db\":%.3f,"
+			 "\"mode\":\"%s\",\"armed\":%d,\"allow_antenna\":%s,\"dma_tx\":%d,\"synthetic\":%d,"
+			 "\"lpbk_guard_verified\":%s,\"epa_off\":%s,"
+			 "\"imrr_db\":%s,\"lo_dbc\":%s,\"iq_port\":%d,\"ctl_port\":%d}\n",
+			 state_str, rf_on ? "true" : "false", tx_gen_mode_name(s->gen_mode), sum_esc,
+			 s->band, s->freq_mhz, s->rate_msps, s->gain_db,
+			 tx_mode_name(s->mode), s->armed, s->allow_antenna ? "true" : "false",
+			 s->use_dma_tx, s->synthetic,
 			 s->lpbk_guard_verified ? "true" : "false",
-			 epa_off ? "true" : "false");
+			 epa_off ? "true" : "false",
+			 imrr_str, lo_str, s->iq_port, s->ctl_port);
 	if (n > 0 && (size_t)n < sizeof(body))
 		(void)tx_write_file_atomic(path, body);
 }
@@ -1633,6 +2764,7 @@ static void srv_send_http_json(int fd, int status, const char *status_text, cons
 	int hlen = snprintf(hdr, sizeof(hdr),
 			    "HTTP/1.1 %d %s\r\n"
 			    "Content-Type: application/json\r\n"
+			    "X-Content-Type-Options: nosniff\r\n"
 			    "Cache-Control: no-store\r\n"
 			    "Content-Length: %zu\r\n"
 			    "Connection: close\r\n\r\n",
@@ -1641,6 +2773,36 @@ static void srv_send_http_json(int fd, int status, const char *status_text, cons
 		srv_send_all(fd, hdr, (size_t)hlen);
 	if (blen > 0)
 		srv_send_all(fd, body, blen);
+}
+
+static void srv_send_http_html(int fd, int head_only)
+{
+	char hdr[512];
+	int hlen = snprintf(hdr, sizeof(hdr),
+			    "HTTP/1.1 200 OK\r\n"
+			    "Content-Type: text/html; charset=utf-8\r\n"
+			    "X-Content-Type-Options: nosniff\r\n"
+			    "Cache-Control: no-store\r\n"
+			    "Content-Length: %zu\r\n"
+			    "Connection: close\r\n\r\n",
+			    tx_web_index_html_len);
+	if (hlen > 0 && (size_t)hlen < sizeof(hdr))
+		srv_send_all(fd, hdr, (size_t)hlen);
+	if (!head_only && tx_web_index_html_len > 0u)
+		srv_send_all(fd, (const char *)tx_web_index_html, tx_web_index_html_len);
+}
+
+static const char *http_status_reason(int code)
+{
+	switch (code) {
+	case 200: return "OK";
+	case 400: return "Bad Request";
+	case 403: return "Forbidden";
+	case 404: return "Not Found";
+	case 405: return "Method Not Allowed";
+	case 413: return "Payload Too Large";
+	default:  return "Internal Server Error";
+	}
 }
 
 /* Parse HTTP headers for Content-Length & Transfer-Encoding.
@@ -1707,16 +2869,57 @@ static void srv_handle_http(struct srv_state *s, int fd, const char *req, size_t
 		return;
 	}
 
-	if (!strcmp(path, "/api/status") && !strcmp(method, "GET")) {
-		char *resp = malloc(1024u);
+	if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
+		if (!strcmp(method, "GET") || !strcmp(method, "HEAD")) {
+			srv_send_http_html(fd, !strcmp(method, "HEAD"));
+			return;
+		}
+		srv_send_http_json(fd, 405, "Method Not Allowed",
+				   "{\"ok\":false,\"err\":\"use GET /\"}\n");
+		return;
+	}
+
+	if (!strcmp(path, "/api/status")) {
+		if (strcmp(method, "GET") != 0) {
+			srv_send_http_json(fd, 405, "Method Not Allowed",
+					   "{\"ok\":false,\"err\":\"use GET /api/status\"}\n");
+			return;
+		}
+		char *resp = malloc(TX_SRV_RESP_CAP);
 		if (!resp) {
 			srv_send_http_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"err\":\"OOM\"}\n");
 			return;
 		}
 		pthread_mutex_lock(&s->lock);
-		srv_handle_ctl(s, "{\"cmd\":\"status\"}", resp, 1024u);
+		int st_code = srv_handle_ctl(s, "{\"cmd\":\"status\"}", resp, TX_SRV_RESP_CAP);
 		pthread_mutex_unlock(&s->lock);
-		srv_send_http_json(fd, 200, "OK", resp);
+		srv_send_http_json(fd, st_code, http_status_reason(st_code), resp);
+		free(resp);
+		return;
+	}
+
+	if (!strcmp(path, "/api/ctl")) {
+		if (strcmp(method, "POST") != 0) {
+			srv_send_http_json(fd, 405, "Method Not Allowed",
+					   "{\"ok\":false,\"err\":\"use POST /api/ctl\"}\n");
+			return;
+		}
+		const char *bp = body;
+		while (*bp == ' ' || *bp == '\t' || *bp == '\r' || *bp == '\n') bp++;
+		if (*bp != '{') {
+			srv_send_http_json(fd, 400, "Bad Request",
+					   "{\"ok\":false,\"err\":\"JSON object body required\"}\n");
+			return;
+		}
+		char *resp = malloc(TX_SRV_RESP_CAP);
+		if (!resp) {
+			srv_send_http_json(fd, 500, "Internal Server Error", "{\"ok\":false,\"err\":\"OOM\"}\n");
+			return;
+		}
+		pthread_mutex_lock(&s->lock);
+		int st_code = srv_handle_ctl(s, bp, resp, TX_SRV_RESP_CAP);
+		pthread_mutex_unlock(&s->lock);
+		srv_send_http_json(fd, st_code, http_status_reason(st_code), resp);
 		free(resp);
 		return;
 	}
@@ -1849,7 +3052,8 @@ static void *srv_iq_thread(void *arg)
 				iq_cli = -1;
 				carry_len = 0;
 				pthread_mutex_lock(&st->lock);
-				srv_disarm(st);
+				if (st->streaming || st->gen_mode == TX_GEN_IQ_STREAM)
+					srv_disarm(st);
 				pthread_mutex_unlock(&st->lock);
 			} else if (n > 0) {
 				size_t total = carry_len + (size_t)n;
@@ -2005,8 +3209,15 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 		.freq_mhz = band == 0 ? 2442.0 : band == 1 ? 5180.0 : 6105.0,
 		.rate_msps = 0.25, .gain_db = 0.0, .amp = 650,
 		.i_bias = 0, .q_bias = -1024, .iq_gain = 16384, .iq_phase = 0,
-		.fmt = 0, .use_dma_tx = use_dma_tx, .allow_antenna = allow_antenna,
+		.fmt = 0, .gen_mode = TX_GEN_IDLE,
+		.tone1_khz = 1250.0, .tone2_khz = 2500.0, .tone_amp = 650,
+		.siggen_preset = "off",
+		.fmcw_f0_khz = -2000.0, .fmcw_f1_khz = 2000.0, .fmcw_len = 1024u, .fmcw_tri = 0, .fmcw_amp = 650,
+		.gfsk_text = "W1700K-SDR", .gfsk_bitrate_kbps = 1000.0, .gfsk_dev_khz = 250.0, .gfsk_if_khz = 0.0, .gfsk_loop = 1,
+		.lora_sf = 7, .lora_bw_khz = 500.0, .lora_pre = 8, .lora_sw = 0x12, .lora_if_khz = 0.0, .lora_loop = 1,
+		.use_dma_tx = use_dma_tx, .allow_antenna = allow_antenna,
 		.synthetic = synthetic, .lpbk_guard_verified = lpbk_ok,
+		.iq_port = iq_port, .ctl_port = ctl_port,
 		.tcp_iq = tcp_iq, .udp_iq = udp_iq,
 	};
 	atomic_init(&st.iq_stop, 0);
@@ -2014,7 +3225,7 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	if (!synthetic)
 		tx_state_write(tx_state_path(), st.band, st.freq_mhz, tx_mode_name(st.mode));
 	srv_write_status(status_path, &st, "ready");
-	printf("w1700k-txd serve listening (2-thread) on %s: IQ TCP/UDP :%d (CF32/CS16/CS8), Control/HTTP TCP :%d (JSON+HTTP), "
+	printf("w1700k-txd serve listening (2-thread) on %s: IQ TCP/UDP :%d (CF32/CS16/CS8), Control/HTTP/WebUI TCP :%d, "
 	       "band=%u mode=%s allow_antenna=%d lpbk=%d synthetic=%d path=%s\n",
 	       listen_ip && *listen_ip ? listen_ip : "0.0.0.0",
 	       iq_port, ctl_port, band, tx_mode_name(mode), allow_antenna, lpbk_ok, synthetic,
@@ -2025,13 +3236,13 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 	int have_iq_tid = (pthread_create(&iq_tid, NULL, srv_iq_thread, &st) == 0);
 
 	struct tx_ctl_client *pool = calloc(TX_CTL_MAX_CLIENTS, sizeof(*pool));
-	char *rpc_resp = malloc(8192u);
+	char *rpc_resp = malloc(TX_SRV_RESP_CAP);
 	if (pool) {
 		for (int i = 0; i < TX_CTL_MAX_CLIENTS; i++)
 			pool[i].fd = -1;
 	}
 
-	/* Main thread: multi-client JSON control, HTTP /api/selftest & full-duplex RX capture loop */
+	/* Main thread: multi-client JSON control, HTTP WebUI/API & full-duplex RX capture loop */
 	while (!g_stop && pool && rpc_resp) {
 		struct pollfd pfds[2 + TX_CTL_MAX_CLIENTS];
 		pfds[0] = (struct pollfd){ .fd = tcp_ctl,  .events = POLLIN };
@@ -2111,7 +3322,7 @@ static int cmd_serve(struct dev *d, const struct radio_io *io, const char *liste
 				*nl = '\0';
 				if (*start && strchr(start, '{')) {
 					pthread_mutex_lock(&st.lock);
-					srv_handle_ctl(&st, start, rpc_resp, 8192u);
+					(void)srv_handle_ctl(&st, start, rpc_resp, TX_SRV_RESP_CAP);
 					pthread_mutex_unlock(&st.lock);
 					srv_send_all(c->fd, rpc_resp, strlen(rpc_resp));
 				}
