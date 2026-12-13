@@ -134,6 +134,31 @@ A critical design question is which observed TX limits are **hard silicon physic
    - **On-DSP modulation (already implemented, zero kernel changes):** host sends raw bytes/symbols (<125 KB/s), DSP synthesizes **5.000 Msps** RF directly → **effective 5–16 Msps with <5% CTL bandwidth**.
    - **Full-rate 17.78 Msps unbounded DMA streaming (Section 5):** via the already-bound **`SDR_DMA_WM_TX` (WFDMA0 TX17)** → **`MCU_DMA0 RX0`** → **`MEM_DMA` (verified 718–852 MB/s to DSP0/1/2 DTCM!)**.
 
+### 3.3 Why 17.78 Msps Cannot Be Pipelined Past & Firmware Audit for Faster TX Paths
+
+#### Why Cache / MPU Write-Pipelining Cannot Bypass `BN +0xfc08`
+- **Service time (throughput) vs. round-trip latency:** Write buffering/pipelining only improves steady-state throughput when the downstream slave can accept a new beat every 1–2 cycles (high latency, high throughput). `BN +0xfc08` (`0x8308fc08`) sits behind a non-pipelined 160 MHz PHY register bridge (AXI → APB/AHB + CDC) whose **service time** is 9 PHY-bus cycles (`36.00` DSP cycles at 640 MHz) per 32-bit write. Once any write buffer fills after the first few posted writes, steady-state throughput is strictly bounded by `1 / service_time = 160 MHz / 9 = 17.78 Msps`.
+- **Caching and write-combining break a single-address MMIO DAC port:** Every TX sample is written to the exact same 32-bit address (`0x8308fc08`). Write-back caching coalesces consecutive stores into a single dirty cache line (never reaching the DAC until eviction), while write-through store-merging / write-combining collapses back-to-back writes to the same address and silently drops intermediate IQ samples.
+- **The DSP core is already saturating the bridge:** `services/tx/src/dsp_start.S` already applies the vendor MRV5 MPU layout (region 3 `0x80000000..0xc0000000` with attr `0x2c0`, cache/buffer CSR `0x7c0 = 0x37fc`), and `run_bench()` in `services/tx/src/dsp_tx.c` runs an 8× unrolled stream of zero-dependency `sw` instructions that hits the exact same `36.00` cycles/write wall for both constant-register and DTCM-loaded loops across `BW20`/`BW40`/`BW80`. Running right against posted-write backpressure also injects sample-timing jitter (phase noise/spurs), which is why real-time modulators explicitly pace writes with `rdcycle` at `<= 16 Msps`.
+
+#### Phase 1 Firmware Audit for Alternative Arbitrary-IQ TX Engines
+To check whether the MT7996 contains a hidden full-rate TX DMA or SRAM-to-DAC playback engine (the TX twin of `ICAP0`), all three shipped `linux-firmware` MT7996 images (`2026-03-11` build) were decrypted, string-scanned, and RISC-V MMIO-audited, including MediaTek's factory **ATE / TestMode** firmware (`mt7996_wm_tm.bin`):
+
+| Image Audited | Size | Unique `0x8xxxxxxx` MMIO Refs | Arbitrary-IQ TX Playback / DMA Finding |
+| --- | ---: | ---: | --- |
+| `mt7996_wm.bin` (Production WM) | 2.6 MiB | 1,223 | Uses only `TONEGEN` (`BN +0xfc00..fc0c`), `SIGGEN` (`BN +0xa004..a054`), and normal 802.11 MAC/PHY TX |
+| **`mt7996_wm_tm.bin` (Factory ATE / TestMode WM)** | 2.1 MiB | 1,229 (**74** TM-only WF/PHY/TOP/ICAP regs) | **Zero** new TX DMA or SRAM playback blocks; factory TestMode TX uses only `TONEGEN`, `SIGGEN` presets, and 802.11 MAC/PHY `testEngStartTxV2` |
+| `mt7996_dsp.bin` (Per-Band MRV5 DSP) | 189 KiB | 91 | Strictly `MemDPD` (`XCAP` DFE→DTCM capture + Cholesky/MMSE solver) and `OTFIQ`; zero TX sample output |
+
+Block-by-block findings:
+1. **Factory TestMode MMIO diff (`mt7996_wm_tm.bin` \ `mt7996_wm.bin`, 74 WF/PHY/TOP/ICAP addresses):** Every TM-only register maps to known non-arbitrary blocks — `TONEGEN` Band 0–2 teardown (`0x8318fc00..fc0c`, `0x8328fc00..fc0c`), a 6-preset `SIGGEN` switch (`0x8308a00c..a04c`, `+0xb004/b020`), a short calibration/measurement polling loop (`0x830ad470/474/568..578` + `0x8300f800`), read-only PHY/TXV/RX counters (`0x830a68a8..a6a68`, `0x83081010..1024`, `0x83082010..203c`), and standard 802.11 MAC/PHY packet TX (`testEngTxFrames`, `testEngListMode*`, `muruTestMode*`).
+2. **`ICAP0/1/2` (`0x80023000..0x80025fff`) & `CAP_ROUTE` (`0x88009000..0x8800902c`):** Zero additional registers or output modes in TestMode; `halRbistQueryIQData` / `halICapQuerySysRam*` are strictly one-way DFE→SRAM RX capture.
+3. **`SIGGEN` (`BN +0xa004..+0xa054`):** Confirmed to be a register-programmed wideband hardware multitone / subcarrier-mask / PRBS synthesizer running at full channel clock (20–320 MHz) via 20 config words (`+0xa008..+0xa054`, started with `0xc1000000`/`0xc1000001` at `+0xa004`), with no SRAM address or sample DMA registers.
+4. **Adjacent `BN +0xfc30..+0xfcb4`:** Ruled out as a TX waveform FIFO; WM populates static sequential byte-index mapping constants (`0x00010203..0x0c0d0e0f`, `0x01234567`).
+5. **`MemDPD` / `XCAP` (`0x830ad594..+0xeb4`):** Confirmed capture-only (`Ref-X` / `Cal-Y` DFE→DTCM capture into `0x00206000..0x00210000` for DSP DPD coefficient solving; never plays samples back out of DTCM).
+
+**Remaining untested scope (Phase 2):** No shipped firmware — not even factory ATE TestMode — uses a faster arbitrary-IQ TX engine. Only an undocumented silicon-bringup DFT playback block that factory firmware never enables could still exist (requiring live register-mask probing of untouched gaps such as `ICAP +0x00..0x8c`, `CAP_ROUTE +0x10..0x20`, `BN +0xa058..+0xaffc`, or `BN +0xfc10..+0xfc2c`, subject to clock-gating and bus-hang hazards). Absent such a block, exceeding 17.78 Msps per band requires structured non-arbitrary hardware TX engines (`SIGGEN` wideband multitone/OFDM-comb modes or standard 802.11 MAC/PHY OFDM framing).
+
 ---
 
 ## 4. On-DSP Real-Time Modulators & Live Pre-Distortion (`dsp_tx.c` v2.2)
