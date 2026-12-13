@@ -60,7 +60,7 @@ jobs:
 
       - name: Build the firmware, host programs, and host services
         run: |
-          python3 build.py --native firmware host sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb auracast tap ism soapyremote hub netd mesh
+          python3 build.py --native firmware host sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb auracast tap wireguard ism soapyremote hub netd mesh
           python3 build.py --native --with-tx tx
 
       - name: Run the tests

@@ -164,7 +164,7 @@ class Failed(RuntimeError):
     pass
 
 
-SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'ism', 'soapyremote', 'hub', 'netd', 'mesh', 'tx')
+SERVICE_TARGETS = ('sniffer', 'sigwatch', 'gps', 'elrs', 'esb', 'esb-video', 'droneid', 'spectrum', 'radar', 'ddc', 'fpv', 'wfb', 'auracast', 'tap', 'wireguard', 'ism', 'soapyremote', 'hub', 'netd', 'mesh', 'tx')
 
 
 def _load_pkg_manager():

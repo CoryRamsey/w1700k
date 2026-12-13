@@ -1188,6 +1188,56 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
         for svc in build.SERVICE_TARGETS:
             self.assertRegex(ci_yml, rf'\b{re.escape(svc)}\b', f'tests.yml missing service target {svc}')
 
+    def test_all_services_wired_across_build_scripts(self):
+        import importlib.util
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import pkg_manager
+
+        def _load(rel, name):
+            spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        sdr_mod = _load('platform/linux/sdr.py', 'test_linux_sdr')
+        sandbox_mod = _load('tools/sandbox_deploy.py', 'test_sandbox_deploy_parity')
+        rootfs_src = (ROOT / 'platform/rootfs/build.py').read_text(encoding='utf-8')
+        mf = pkg_manager.load_manifest()
+
+        service_dirs = sorted(
+            p.name for p in (ROOT / 'services').iterdir()
+            if p.is_dir() and (p / 'build.py').is_file()
+        )
+        art_dirs = {d for d, _ in build.ARTIFACTS}
+        for svc in service_dirs:
+            self.assertIn(svc, build.TARGETS, f'build.py TARGETS missing {svc}')
+            self.assertIn(svc, build.LINUX_ONLY, f'build.py LINUX_ONLY missing {svc}')
+            self.assertIn(svc, build.SERVICE_TARGETS, f'build.py SERVICE_TARGETS missing {svc}')
+            if svc != 'tx':
+                self.assertIn(svc, build.TARGETS['all'][0], f'build.py TARGETS["all"] missing {svc}')
+            self.assertIn(f'services/{svc}/build', build.CLEAN, f'build.py CLEAN missing {svc}')
+            self.assertIn(f'services/{svc}/build', build.DISTCLEAN, f'build.py DISTCLEAN missing {svc}')
+            self.assertIn(f'services/{svc}/build/host', art_dirs, f'build.py ARTIFACTS host missing {svc}')
+            self.assertIn(f'services/{svc}/build/unit', art_dirs, f'build.py ARTIFACTS unit missing {svc}')
+            step = sdr_mod.TARGET_TO_STEP.get(svc, svc)
+            self.assertIn(step, sdr_mod.STEPS, f'platform/linux/sdr.py STEPS missing {svc} (step={step})')
+            self.assertIn(svc, sandbox_mod.SERVICES, f'tools/sandbox_deploy.py SERVICES missing {svc}')
+
+        # Every manifest profile (including full --with-tx) resolves cleanly to sdr.py STEPS & rootfs artifacts.
+        for prof in mf.profiles:
+            with_tx = (prof == 'full')
+            sel = pkg_manager.resolve_selection(profile=prof, with_tx=(True if with_tx else False), manifest=mf)
+            self.assertTrue(sel.ok, f'profile {prof} conflicts: {sel.conflicts}')
+            for tgt in pkg_manager.selected_build_targets(sel.resolved, mf):
+                step = sdr_mod.TARGET_TO_STEP.get(tgt, tgt)
+                self.assertIn(step, sdr_mod.STEPS, f'profile {prof}: target {tgt} missing in sdr.py STEPS')
+                self.assertIn(tgt, build.TARGETS, f'profile {prof}: target {tgt} missing in build.py TARGETS')
+        for pid, pkg in mf.packages.items():
+            if not pkg.is_implemented:
+                continue
+            for art in pkg.built_artifacts:
+                self.assertIn(art, rootfs_src, f'platform/rootfs/build.py missing artifact {art} for {pid}')
+
 
 if __name__ == '__main__':
     unittest.main()
