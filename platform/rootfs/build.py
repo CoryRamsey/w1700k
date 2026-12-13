@@ -129,10 +129,41 @@ def install_shim():
     return shim
 
 
+def clean_buildroot_path(raw_path):
+    """Strip PATH entries Buildroot rejects (whitespace such as WSL /mnt/c/Program Files, empty, or '.')."""
+    entries = []
+    for entry in (raw_path or '').split(os.pathsep):
+        if not entry or entry == '.' or any(ch.isspace() for ch in entry):
+            continue
+        entries.append(entry)
+    return os.pathsep.join(entries)
+
+
+def check_case_sensitive(directory):
+    """Fail fast on case-insensitive filesystems (e.g. WSL /mnt/c drvfs) before Buildroot/Linux break."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    probe_lo = directory / '.w1700k_case_probe'
+    probe_hi = directory / '.W1700K_CASE_PROBE'
+    try:
+        probe_lo.write_bytes(b'1')
+        case_sensitive = not probe_hi.exists()
+    finally:
+        probe_lo.unlink(missing_ok=True)
+    require(
+        case_sensitive,
+        f'{directory} is on a case-insensitive filesystem (such as WSL /mnt/c); '
+        'Buildroot and the Linux kernel require case-sensitive paths. '
+        'Clone/build under WSL native ext4 (e.g. ~/w1700k) or run `uv run build.py --docker ...`.'
+    )
+
+
 def buildroot_make(*targets):
     env = os.environ.copy()
     env.update(REPRODUCIBLE_ENV)
-    env['PATH'] = str(install_shim()) + os.pathsep + env['PATH']
+    cleaned = clean_buildroot_path(env.get('PATH', ''))
+    shim = str(install_shim())
+    env['PATH'] = (shim + os.pathsep + cleaned) if cleaned else shim
     # Buildroot refuses to run with these set in the environment.
     for name in ('PERL_MM_OPT', 'CROSS_COMPILE', 'ARCH'):
         env.pop(name, None)
@@ -380,6 +411,7 @@ def stage_overlay(files):
 
 def configure():
     """Generate the Buildroot defconfig and apply it when it changed."""
+    check_case_sensitive(BUILD)
     source = fetch.buildroot()
     seed = (UNIT / 'config.seed').read_text(encoding='utf-8')
     seed += (f'BR2_ROOTFS_OVERLAY="{OVERLAY.as_posix()}"\n'

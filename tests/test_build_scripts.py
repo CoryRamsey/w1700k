@@ -1238,6 +1238,17 @@ class CrossPlatformBuildFixesTest(unittest.TestCase):
             for art in pkg.built_artifacts:
                 self.assertIn(art, rootfs_src, f'platform/rootfs/build.py missing artifact {art} for {pid}')
 
+    def test_buildroot_path_sanitizer_strips_wsl_spaces_and_empty_entries(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('test_rootfs_build', ROOT / 'platform/rootfs/build.py')
+        rb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rb)
+        raw = '/usr/local/bin:/mnt/c/Program Files/Git/cmd::.:/usr/bin:/mnt/c/Windows/System32:/tmp/a\tb'
+        self.assertEqual(
+            rb.clean_buildroot_path(raw),
+            '/usr/local/bin:/usr/bin:/mnt/c/Windows/System32',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
