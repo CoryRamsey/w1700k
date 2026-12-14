@@ -965,7 +965,7 @@ class SoapyRemoteBuildAndKernelTests(unittest.TestCase):
         out_bin = tmp / 'w1700k-soapyremoted-aarch64'
         srcs = [
             str(SERVICE_DIR / 'src' / s)
-            for s in ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c')
+            for s in ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c', 'soapy_ssdp.c')
         ] + [str(ROOT / 'services' / 'common' / 'src' / 'radio.c')]
         incs = [
             f'-I{ROOT / p}'
@@ -1628,7 +1628,7 @@ class SoapyRemoteAdversarialTests(unittest.TestCase):
         asan_bin = tmp / 'w1700k-soapyremoted-asan'
         srcs = [
             str(SERVICE_DIR / 'src' / s)
-            for s in ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c')
+            for s in ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c', 'soapy_ssdp.c')
         ] + [str(ROOT / 'services' / 'common' / 'src' / 'radio.c')]
         incs = [
             f'-I{ROOT / p}'

@@ -174,6 +174,8 @@ struct iiod_state {
 	double gain_db;
 	int32_t xo_correction;
 	int rx_lo_powerdown;
+	uint64_t tx_lo_hz;
+	int tx_lo_powerdown;
 	int filter_fir_en;
 	int quad_track_en;
 	int rf_dc_track_en;

@@ -418,30 +418,38 @@ static const char IIOD_CONTEXT_XML[] =
 	"<context-attribute name=\"fw_version\" value=\"w1700k-ddcd\"/>"
 	"<device id=\"iio:device0\" name=\"ad9361-phy\">"
 	"<channel id=\"altvoltage0\" name=\"RX_LO\" type=\"output\">"
-	"<attribute name=\"frequency\"/>"
-	"<attribute name=\"frequency_available\"/>"
-	"<attribute name=\"powerdown\"/>"
+	"<attribute name=\"frequency\" filename=\"out_altvoltage0_RX_LO_frequency\"/>"
+	"<attribute name=\"frequency_available\" filename=\"out_altvoltage0_RX_LO_frequency_available\"/>"
+	"<attribute name=\"powerdown\" filename=\"out_altvoltage0_RX_LO_powerdown\"/>"
+	"</channel>"
+	"<channel id=\"altvoltage1\" name=\"TX_LO\" type=\"output\">"
+	"<attribute name=\"frequency\" filename=\"out_altvoltage1_TX_LO_frequency\"/>"
+	"<attribute name=\"frequency_available\" filename=\"out_altvoltage1_TX_LO_frequency_available\"/>"
+	"<attribute name=\"powerdown\" filename=\"out_altvoltage1_TX_LO_powerdown\"/>"
 	"</channel>"
 	"<channel id=\"voltage0\" type=\"input\">"
-	"<attribute name=\"sampling_frequency\"/>"
-	"<attribute name=\"sampling_frequency_available\"/>"
-	"<attribute name=\"rf_bandwidth\"/>"
-	"<attribute name=\"rf_bandwidth_available\"/>"
-	"<attribute name=\"gain_control_mode\"/>"
-	"<attribute name=\"gain_control_mode_available\"/>"
-	"<attribute name=\"hardwaregain\"/>"
-	"<attribute name=\"hardwaregain_available\"/>"
-	"<attribute name=\"rf_port_select\"/>"
-	"<attribute name=\"rf_port_select_available\"/>"
-	"<attribute name=\"filter_fir_en\"/>"
-	"<attribute name=\"quadrature_tracking_en\"/>"
-	"<attribute name=\"rf_dc_offset_tracking_en\"/>"
-	"<attribute name=\"bb_dc_offset_tracking_en\"/>"
+	"<attribute name=\"sampling_frequency\" filename=\"in_voltage_sampling_frequency\"/>"
+	"<attribute name=\"sampling_frequency_available\" filename=\"in_voltage_sampling_frequency_available\"/>"
+	"<attribute name=\"rf_bandwidth\" filename=\"in_voltage_rf_bandwidth\"/>"
+	"<attribute name=\"rf_bandwidth_available\" filename=\"in_voltage_rf_bandwidth_available\"/>"
+	"<attribute name=\"gain_control_mode\" filename=\"in_voltage0_gain_control_mode\"/>"
+	"<attribute name=\"gain_control_mode_available\" filename=\"in_voltage_gain_control_mode_available\"/>"
+	"<attribute name=\"hardwaregain\" filename=\"in_voltage0_hardwaregain\"/>"
+	"<attribute name=\"hardwaregain_available\" filename=\"in_voltage0_hardwaregain_available\"/>"
+	"<attribute name=\"rf_port_select\" filename=\"in_voltage0_rf_port_select\"/>"
+	"<attribute name=\"rf_port_select_available\" filename=\"in_voltage0_rf_port_select_available\"/>"
+	"<attribute name=\"filter_fir_en\" filename=\"in_voltage_filter_fir_en\"/>"
+	"<attribute name=\"quadrature_tracking_en\" filename=\"in_voltage_quadrature_tracking_en\"/>"
+	"<attribute name=\"rf_dc_offset_tracking_en\" filename=\"in_voltage_rf_dc_offset_tracking_en\"/>"
+	"<attribute name=\"bb_dc_offset_tracking_en\" filename=\"in_voltage_bb_dc_offset_tracking_en\"/>"
 	"</channel>"
 	"<attribute name=\"ensm_mode\"/>"
 	"<attribute name=\"ensm_mode_available\"/>"
 	"<attribute name=\"xo_correction\"/>"
 	"<attribute name=\"filter_fir_en\"/>"
+	"<attribute name=\"filter_fir_config\"/>"
+	"<attribute name=\"rx_path_rates\"/>"
+	"<attribute name=\"tx_path_rates\"/>"
 	"<attribute name=\"w1700k_band\"/>"
 	"<attribute name=\"w1700k_lo_hz\"/>"
 	"<attribute name=\"w1700k_fs_in_hz\"/>"
@@ -450,11 +458,22 @@ static const char IIOD_CONTEXT_XML[] =
 	"<device id=\"iio:device1\" name=\"cf-ad9361-lpc\">"
 	"<channel id=\"voltage0\" type=\"input\">"
 	"<scan-element index=\"0\" format=\"le:s16/16&gt;&gt;0\"/>"
-	"<attribute name=\"sampling_frequency\"/>"
+	"<attribute name=\"sampling_frequency\" filename=\"in_voltage_sampling_frequency\"/>"
 	"</channel>"
 	"<channel id=\"voltage1\" type=\"input\">"
 	"<scan-element index=\"1\" format=\"le:s16/16&gt;&gt;0\"/>"
+	"<attribute name=\"sampling_frequency\" filename=\"in_voltage_sampling_frequency\"/>"
+	"</channel>"
 	"<attribute name=\"sampling_frequency\"/>"
+	"</device>"
+	"<device id=\"iio:device2\" name=\"cf-ad9361-dds-core-lpc\">"
+	"<channel id=\"voltage0\" type=\"output\">"
+	"<scan-element index=\"0\" format=\"le:s16/16&gt;&gt;0\"/>"
+	"<attribute name=\"sampling_frequency\" filename=\"out_voltage_sampling_frequency\"/>"
+	"</channel>"
+	"<channel id=\"voltage1\" type=\"output\">"
+	"<scan-element index=\"1\" format=\"le:s16/16&gt;&gt;0\"/>"
+	"<attribute name=\"sampling_frequency\" filename=\"out_voltage_sampling_frequency\"/>"
 	"</channel>"
 	"<attribute name=\"sampling_frequency\"/>"
 	"</device>"
@@ -482,7 +501,8 @@ static const char IIOD_HELP_TEXT[] =
 enum iiod_dev_id {
 	IIOD_DEV_UNKNOWN = -1,
 	IIOD_DEV_PHY = 0,
-	IIOD_DEV_RX_DMA = 1
+	IIOD_DEV_RX_DMA = 1,
+	IIOD_DEV_TX_DMA = 2
 };
 
 enum iiod_attr_scope {
@@ -501,6 +521,8 @@ static enum iiod_dev_id match_dev(const char *s)
 		return IIOD_DEV_PHY;
 	if (strcmp(s, "iio:device1") == 0 || strcmp(s, "cf-ad9361-lpc") == 0)
 		return IIOD_DEV_RX_DMA;
+	if (strcmp(s, "iio:device2") == 0 || strcmp(s, "cf-ad9361-dds-core-lpc") == 0)
+		return IIOD_DEV_TX_DMA;
 	return IIOD_DEV_UNKNOWN;
 }
 
@@ -579,6 +601,23 @@ static int iiod_read_attr(struct ddc_app *app, const char *dev_s, enum iiod_attr
 			} else if (strcmp(attr, "filter_fir_en") == 0) {
 				snprintf(val_out, cap, "%d", iio->filter_fir_en ? 1 : 0);
 				rc = 0;
+			} else if (strcmp(attr, "filter_fir_config") == 0) {
+				snprintf(val_out, cap, "FIR Rx: 0,0 Tx: 0,0");
+				rc = 0;
+			} else if (strcmp(attr, "rx_path_rates") == 0) {
+				snprintf(val_out, cap,
+					 "BBPLL:983040000 ADC:%" PRIu64 " R2:%" PRIu64 " R1:%" PRIu64
+					 " RF:%" PRIu64 " RXSAMP:%" PRIu32,
+					 fs_hz, (uint64_t)(fs_hz / 2u), (uint64_t)(fs_hz / 4u),
+					 (uint64_t)(fs_hz / 8u), iio->sample_rate_hz);
+				rc = 0;
+			} else if (strcmp(attr, "tx_path_rates") == 0) {
+				snprintf(val_out, cap,
+					 "BBPLL:983040000 DAC:%" PRIu64 " T2:%" PRIu64 " T1:%" PRIu64
+					 " TF:%" PRIu64 " TXSAMP:%" PRIu32,
+					 fs_hz, (uint64_t)(fs_hz / 2u), (uint64_t)(fs_hz / 4u),
+					 (uint64_t)(fs_hz / 8u), iio->sample_rate_hz);
+				rc = 0;
 			} else if (strcmp(attr, "w1700k_band") == 0) {
 				snprintf(val_out, cap, "%d", app->band);
 				rc = 0;
@@ -605,6 +644,22 @@ static int iiod_read_attr(struct ddc_app *app, const char *dev_s, enum iiod_attr
 				rc = 0;
 			} else if (strcmp(attr, "powerdown") == 0) {
 				snprintf(val_out, cap, "%d", iio->rx_lo_powerdown ? 1 : 0);
+				rc = 0;
+			}
+		} else if (scope == IIOD_SCOPE_OUTPUT && chn_s &&
+			   (strcmp(chn_s, "altvoltage1") == 0 || strcmp(chn_s, "TX_LO") == 0)) {
+			if (strcmp(attr, "frequency") == 0) {
+				snprintf(val_out, cap, "%" PRIu64,
+					 iio->tx_lo_hz ? iio->tx_lo_hz : iio->center_hz);
+				rc = 0;
+			} else if (strcmp(attr, "frequency_available") == 0) {
+				if (app->band == 0)
+					snprintf(val_out, cap, "[2070000000 1 2750000000]");
+				else
+					snprintf(val_out, cap, "[4640000000 1 8000000000]");
+				rc = 0;
+			} else if (strcmp(attr, "powerdown") == 0) {
+				snprintf(val_out, cap, "%d", iio->tx_lo_powerdown ? 1 : 0);
 				rc = 0;
 			}
 		} else if (scope == IIOD_SCOPE_INPUT && chn_s && strcmp(chn_s, "voltage0") == 0) {
@@ -670,6 +725,14 @@ static int iiod_read_attr(struct ddc_app *app, const char *dev_s, enum iiod_attr
 			snprintf(val_out, cap, "%" PRIu32, iio->sample_rate_hz);
 			rc = 0;
 		}
+	} else if (dev == IIOD_DEV_TX_DMA) {
+		if ((scope == IIOD_SCOPE_DEV ||
+		     (scope == IIOD_SCOPE_OUTPUT && chn_s &&
+		      (strcmp(chn_s, "voltage0") == 0 || strcmp(chn_s, "voltage1") == 0))) &&
+		    strcmp(attr, "sampling_frequency") == 0) {
+			snprintf(val_out, cap, "%" PRIu32, iio->sample_rate_hz);
+			rc = 0;
+		}
 	}
 
 	pthread_mutex_unlock(&app->cfg_lock);
@@ -724,6 +787,11 @@ static int iiod_write_attr(struct ddc_app *app, const char *dev_s, enum iiod_att
 				rc = parse_bool_01(val, &b);
 				if (rc == 0)
 					iio->filter_fir_en = b;
+			} else if (strcmp(attr, "filter_fir_config") == 0 ||
+				   strcmp(attr, "rx_path_rates") == 0 ||
+				   strcmp(attr, "tx_path_rates") == 0) {
+				/* Stubs for libad9361 ad9361_set_bb_rate() compatibility. */
+				rc = 0;
 			} else if (strcmp(attr, "ensm_mode_available") == 0 ||
 				   strcmp(attr, "w1700k_band") == 0 ||
 				   strcmp(attr, "w1700k_lo_hz") == 0 ||
@@ -777,6 +845,27 @@ static int iiod_write_attr(struct ddc_app *app, const char *dev_s, enum iiod_att
 			} else if (strcmp(attr, "frequency_available") == 0) {
 				rc = -EACCES;
 			}
+		} else if (scope == IIOD_SCOPE_OUTPUT && chn_s &&
+			   (strcmp(chn_s, "altvoltage1") == 0 || strcmp(chn_s, "TX_LO") == 0)) {
+			if (strcmp(attr, "frequency") == 0) {
+				uint64_t req_hz = 0;
+
+				if (parse_u64_strict(val, &req_hz) != 0 || req_hz == 0u) {
+					rc = -EINVAL;
+				} else {
+					/* RX-only stub: store TX_LO without enabling any TX hardware. */
+					iio->tx_lo_hz = req_hz;
+					rc = 0;
+				}
+			} else if (strcmp(attr, "powerdown") == 0) {
+				int b = 0;
+
+				rc = parse_bool_01(val, &b);
+				if (rc == 0)
+					iio->tx_lo_powerdown = b;
+			} else if (strcmp(attr, "frequency_available") == 0) {
+				rc = -EACCES;
+			}
 		} else if (scope == IIOD_SCOPE_INPUT && chn_s && strcmp(chn_s, "voltage0") == 0) {
 			if (strcmp(attr, "sampling_frequency") == 0) {
 				uint64_t req_fs = 0;
@@ -825,7 +914,8 @@ static int iiod_write_attr(struct ddc_app *app, const char *dev_s, enum iiod_att
 			} else if (strcmp(attr, "hardwaregain") == 0) {
 				double db = 0.0;
 
-				if (parse_gain_db(val, &db) != 0 || db < 0.0 || db > 76.0) {
+				/* Accept PlutoSDR/AD9361 range incl. SDR++ default -1.0 dB; clamp to MT7996 [0, 42] dB. */
+				if (parse_gain_db(val, &db) != 0 || db < -10.0 || db > 76.0) {
 					rc = -EINVAL;
 				} else {
 					int lna = 0, lpf = 0;
@@ -884,6 +974,16 @@ static int iiod_write_attr(struct ddc_app *app, const char *dev_s, enum iiod_att
 				apply_sampling_frequency_locked(app, req_fs);
 				rc = 0;
 			}
+		}
+	} else if (dev == IIOD_DEV_TX_DMA) {
+		if ((scope == IIOD_SCOPE_DEV ||
+		     (scope == IIOD_SCOPE_OUTPUT && chn_s &&
+		      (strcmp(chn_s, "voltage0") == 0 || strcmp(chn_s, "voltage1") == 0))) &&
+		    strcmp(attr, "sampling_frequency") == 0) {
+			uint64_t req_fs = 0;
+
+			rc = (parse_u64_strict(val, &req_fs) == 0 && req_fs > 0u && req_fs <= 320000000ull) ?
+			     0 : -EINVAL;
 		}
 	}
 
@@ -1037,12 +1137,13 @@ static int handle_readbuf(struct iiod_client_ctx *cli, char **tok, int ntok)
 	if ((req_bytes_u64 % (uint64_t)sample_bytes) != 0u)
 		return iiod_send_int(cli, -EINVAL);
 
-	size_t remaining = (size_t)req_bytes_u64;
-	int first_chunk = 1;
-	uint64_t start_ms = mono_ms();
+	const size_t total_bytes = (size_t)req_bytes_u64;
+	size_t remaining = total_bytes;
+	int header_sent = 0;
 
 	while (remaining > 0u) {
 		size_t take_samples = 0;
+		uint64_t stall_start_ms = mono_ms();
 
 		pthread_mutex_lock(&iio->buf_lock);
 		while (iio->ring_used < 4u &&
@@ -1051,11 +1152,11 @@ static int handle_readbuf(struct iiod_client_ctx *cli, char **tok, int ntok)
 			uint32_t slice_ms = IIOD_POLL_SLICE_MS;
 
 			if (cli->timeout_ms > 0u) {
-				uint64_t elapsed = mono_ms() - start_ms;
+				uint64_t elapsed = mono_ms() - stall_start_ms;
 
 				if (elapsed >= (uint64_t)cli->timeout_ms) {
 					pthread_mutex_unlock(&iio->buf_lock);
-					return iiod_send_int(cli, -ETIMEDOUT);
+					return header_sent ? -ETIMEDOUT : iiod_send_int(cli, -ETIMEDOUT);
 				}
 				uint64_t rem_ms = (uint64_t)cli->timeout_ms - elapsed;
 
@@ -1080,11 +1181,11 @@ static int handle_readbuf(struct iiod_client_ctx *cli, char **tok, int ntok)
 
 		if (atomic_load(&cli->app->stopping)) {
 			pthread_mutex_unlock(&iio->buf_lock);
-			return iiod_send_int(cli, -EINTR);
+			return header_sent ? -EINTR : iiod_send_int(cli, -EINTR);
 		}
 		if (!iio->buf_open || iio->buf_owner_slot != cli->slot_id) {
 			pthread_mutex_unlock(&iio->buf_lock);
-			return iiod_send_int(cli, -EBADF);
+			return header_sent ? -EBADF : iiod_send_int(cli, -EBADF);
 		}
 
 		size_t avail_samples = iio->ring_used / 4u;
@@ -1125,20 +1226,20 @@ static int handle_readbuf(struct iiod_client_ctx *cli, char **tok, int ntok)
 		iio->ring_used -= take_samples * 4u;
 		pthread_mutex_unlock(&iio->buf_lock);
 
-		size_t chunk_bytes = take_samples * sample_bytes;
-		char hdr[48];
-		int hn;
+		/* Emit ONE single chunk header for the entire READBUF request (matches upstream
+		 * iiod/ops.c & Linux libiio network_get_buffer, avoiding multi-chunk TCP desync). */
+		if (!header_sent) {
+			char hdr[48];
+			int hn = snprintf(hdr, sizeof(hdr), "%zu\n%08x\n", total_bytes, mask);
 
-		if (first_chunk) {
-			hn = snprintf(hdr, sizeof(hdr), "%zu\n%08x\n", chunk_bytes, mask);
-			first_chunk = 0;
-		} else {
-			hn = snprintf(hdr, sizeof(hdr), "%zu\n", chunk_bytes);
+			if (hn <= 0 || (size_t)hn >= sizeof(hdr))
+				return -EIO;
+			if (iiod_send_all(cli, hdr, (size_t)hn) < 0)
+				return -EIO;
+			header_sent = 1;
 		}
-		if (hn <= 0 || (size_t)hn >= sizeof(hdr))
-			return -EIO;
-		if (iiod_send_all(cli, hdr, (size_t)hn) < 0)
-			return -EIO;
+		size_t chunk_bytes = take_samples * sample_bytes;
+
 		if (iiod_send_all(cli, cli->xfer_buf, chunk_bytes) < 0)
 			return -EIO;
 
@@ -1403,10 +1504,8 @@ static void *iiod_client_thread(void *arg)
 				else
 					io_rc = iiod_send_str_payload(cli, IIOD_CONTEXT_XML);
 			} else if (strcmp(tok[0], "ZPRINT") == 0) {
-				if (ntok != 1)
-					io_rc = iiod_send_int(cli, -EINVAL);
-				else
-					io_rc = iiod_send_int(cli, -ENOSYS);
+				/* Upstream libiio WITH_ZSTD=ON only falls back to PRINT on -EINVAL (-22). */
+				io_rc = iiod_send_int(cli, -EINVAL);
 			} else if (strcmp(tok[0], "READ") == 0) {
 				io_rc = handle_read_cmd(cli, tok, ntok);
 			} else if (strcmp(tok[0], "WRITE") == 0) {
@@ -1616,6 +1715,8 @@ int iiod_init(struct ddc_app *app)
 	unsigned def_decim = rtltcp_pick_decim(app->fs_in, init_rate);
 
 	iio->center_hz = (uint64_t)llround(app->lo_hz + app->ddc_offset_hz);
+	iio->tx_lo_hz = iio->center_hz;
+	iio->tx_lo_powerdown = 1;
 	iio->decim = def_decim;
 	iio->sample_rate_hz = (uint32_t)llround(app->fs_in / (double)def_decim);
 	iio->rf_bandwidth_hz = iio->sample_rate_hz;

@@ -10,15 +10,19 @@
 #include "soapy_conv.h"
 #include "soapy_radio.h"
 #include "soapy_rpc.h"
+#include "soapy_ssdp.h"
 #include "soapy_stream.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <net/if.h>
+#include <net/if_arp.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -31,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -67,10 +72,14 @@ struct soapy_server {
 	char sdr_state_file[256];
 	char sdr_lock_file[256];
 	char server_uuid[64];
+	char device_serial[32];
 	enum soapy_sample_fmt native_fmt;
 	int worker_cpu;
+	bool ssdp_enabled;
+	uint16_t ssdp_port;
 
 	struct soapy_radio radio;
+	struct soapy_ssdp ssdp;
 
 	/* Exclusive device owner tracking & status serialization */
 	pthread_mutex_t dev_lock;
@@ -124,26 +133,116 @@ static int64_t monotonic_ns(void)
 	return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-static void generate_server_uuid(char out[64])
+static uint64_t fnv1a_update(uint64_t h, const void *data, size_t len)
 {
-	FILE *f = fopen("/proc/sys/kernel/random/uuid", "r");
+	const uint8_t *p = (const uint8_t *)data;
+
+	for (size_t i = 0; i < len; i++) {
+		h ^= (uint64_t)p[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static bool read_first_nonloop_mac(uint8_t mac_out[6])
+{
+	struct ifaddrs *list = NULL;
+
+	if (getifaddrs(&list) != 0)
+		return false;
+	int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+	if (sock < 0) {
+		freeifaddrs(list);
+		return false;
+	}
+	bool found = false;
+
+	for (struct ifaddrs *ifa = list; ifa != NULL && !found; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_name || (ifa->ifa_flags & IFF_LOOPBACK))
+			continue;
+		struct ifreq ifr;
+
+		memset(&ifr, 0, sizeof(ifr));
+		snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifa->ifa_name);
+		if (ioctl(sock, SIOCGIFHWADDR, &ifr) != 0)
+			continue;
+		if (ifr.ifr_hwaddr.sa_family != ARPHRD_ETHER)
+			continue;
+		uint8_t nonzero = 0U;
+
+		for (int i = 0; i < 6; i++) {
+			mac_out[i] = (uint8_t)ifr.ifr_hwaddr.sa_data[i];
+			nonzero |= mac_out[i];
+		}
+		if (nonzero != 0U)
+			found = true;
+	}
+	close(sock);
+	freeifaddrs(list);
+	return found;
+}
+
+/* Derive stable runtime UUID + serial from unit identity (zero hardcoded MACs/serials). */
+static void derive_server_identity(bool mock, char uuid_out[64], char serial_out[32])
+{
+	if (mock) {
+		snprintf(serial_out, 32U, "w1700k-mock");
+		snprintf(uuid_out, 64U, "77313730-306b-4d6f-836b-736f61707930");
+		return;
+	}
+	uint64_t h1 = 14695981039346656037ULL;
+	uint64_t h2 = 0x84222325cbf29ce4ULL;
+	bool got_seed = false;
+
+	FILE *f = fopen("/etc/machine-id", "r");
 
 	if (f) {
-		size_t n = fread(out, 1U, 63U, f);
+		char mid[64];
+		size_t n = fread(mid, 1U, sizeof(mid) - 1U, f);
 
 		fclose(f);
-		out[n] = '\0';
-		while (n > 0 && isspace((unsigned char)out[n - 1U]))
-			out[--n] = '\0';
-		if (n >= 16U)
-			return;
+		while (n > 0U && isspace((unsigned char)mid[n - 1U]))
+			n--;
+		if (n >= 8U) {
+			h1 = fnv1a_update(h1, mid, n);
+			h2 = fnv1a_update(h2, mid, n);
+			got_seed = true;
+		}
 	}
-	uint64_t t = (uint64_t)monotonic_ns();
-	uint32_t pid = (uint32_t)getpid();
+	uint8_t mac[6];
 
-	snprintf(out, 64U, "%08x-%04x-4000-8000-%012llx",
-		 (unsigned)(t ^ pid), (unsigned)(pid & 0xffffU),
-		 (unsigned long long)(t & 0xffffffffffffULL));
+	if (!got_seed && read_first_nonloop_mac(mac)) {
+		h1 = fnv1a_update(h1, mac, sizeof(mac));
+		h2 = fnv1a_update(h2, mac, sizeof(mac));
+		got_seed = true;
+	}
+	char host[128] = "";
+
+	if (gethostname(host, sizeof(host) - 1U) == 0 && host[0]) {
+		host[sizeof(host) - 1U] = '\0';
+		h1 = fnv1a_update(h1, host, strlen(host));
+		h2 = fnv1a_update(h2, host, strlen(host));
+		got_seed = true;
+	}
+	if (!got_seed) {
+		snprintf(serial_out, 32U, "w1700k-0000");
+		snprintf(uuid_out, 64U, "77313730-306b-4000-8000-000000000000");
+		return;
+	}
+	/* Mix finalization tag so h1 and h2 are independent 64-bit halves. */
+	h1 = fnv1a_update(h1, "w1700k-soapy-id1", 16U);
+	h2 = fnv1a_update(h2, "w1700k-soapy-id2", 16U);
+
+	uint32_t s32 = (uint32_t)(h1 ^ (h1 >> 32));
+
+	snprintf(serial_out, 32U, "w1700k-%08x", (unsigned)s32);
+	snprintf(uuid_out, 64U, "%08x-%04x-%04x-%04x-%012llx",
+		 (unsigned)(h1 >> 32),
+		 (unsigned)((h1 >> 16) & 0xffffU),
+		 (unsigned)((h1 & 0x0fffU) | 0x4000U),
+		 (unsigned)(((h2 >> 48) & 0x3fffU) | 0x8000U),
+		 (unsigned long long)(h2 & 0xffffffffffffULL));
 }
 
 static void write_file_atomic(const char *path, const char *text)
@@ -184,10 +283,13 @@ static void get_last_stream_path(struct soapy_server *srv, char out[32])
 }
 
 static void collect_stream_stats(struct soapy_server *srv, int *clients_out,
-				 uint64_t *bytes_out, uint64_t *drops_out)
+				 uint64_t *bytes_out, uint64_t *drops_out,
+				 bool *any_active_out, const char **active_path_out)
 {
 	int ncli = 0;
 	uint64_t bytes = 0, drops = 0;
+	bool any_active = false;
+	const char *apath = NULL;
 
 	pthread_mutex_lock(&srv->cli_lock);
 	for (int i = 0; i < SOAPY_MAX_CLIENTS; i++) {
@@ -201,6 +303,12 @@ static void collect_stream_stats(struct soapy_server *srv, int *clients_out,
 				continue;
 			bytes += atomic_load_explicit(&st->bytes_tx, memory_order_relaxed);
 			drops += atomic_load_explicit(&st->overflows, memory_order_relaxed);
+			pthread_mutex_lock(&st->state_lock);
+			if (st->active) {
+				any_active = true;
+				apath = soapy_stream_path_name(st->active_path);
+			}
+			pthread_mutex_unlock(&st->state_lock);
 		}
 	}
 	pthread_mutex_unlock(&srv->cli_lock);
@@ -210,6 +318,10 @@ static void collect_stream_stats(struct soapy_server *srv, int *clients_out,
 		*bytes_out = bytes;
 	if (drops_out)
 		*drops_out = drops;
+	if (any_active_out)
+		*any_active_out = any_active;
+	if (active_path_out)
+		*active_path_out = apath;
 }
 
 static void write_radio_state_file(struct soapy_server *srv, bool active)
@@ -249,9 +361,16 @@ static size_t format_status_json(struct soapy_server *srv, const char *state, ch
 	char path[32];
 	int ncli = 0;
 	uint64_t bytes = 0, drops = 0;
+	bool any_active = false;
+	const char *apath = NULL;
 
 	soapy_radio_get_ddc_snapshot(&srv->radio, &snap);
-	collect_stream_stats(srv, &ncli, &bytes, &drops);
+	collect_stream_stats(srv, &ncli, &bytes, &drops, &any_active, &apath);
+
+	pthread_mutex_lock(&srv->dev_lock);
+	bool has_owner = (srv->dev_owner != NULL);
+
+	pthread_mutex_unlock(&srv->dev_lock);
 
 	pthread_mutex_lock(&srv->status_lock);
 	uint64_t now = sdr_state_now_ms();
@@ -265,8 +384,14 @@ static size_t format_status_json(struct soapy_server *srv, const char *state, ch
 	srv->prev_stat_ms = now;
 	uint64_t tp_bps = srv->throughput_bps;
 
-	if (state && state[0])
+	if (state && state[0]) {
 		snprintf(srv->cur_state, sizeof(srv->cur_state), "%.23s", state);
+	} else if (strcmp(srv->cur_state, "streaming") == 0 && !any_active) {
+		snprintf(srv->cur_state, sizeof(srv->cur_state), "%s", has_owner ? "ready" : "idle");
+		snprintf(srv->last_stream_path, sizeof(srv->last_stream_path), "idle");
+	}
+	if (any_active && apath)
+		snprintf(srv->last_stream_path, sizeof(srv->last_stream_path), "%s", apath);
 	const char *st_s = srv->cur_state[0] ? srv->cur_state : "ready";
 
 	snprintf(path, sizeof(path), "%s", srv->last_stream_path[0] ? srv->last_stream_path : "idle");
@@ -353,11 +478,19 @@ static void write_status_json(struct soapy_server *srv, const char *state)
 
 static void client_close_all_streams(struct soapy_client *cli)
 {
+	struct soapy_server *srv = cli->srv;
+	struct soapy_stream *to_free[SOAPY_MAX_STREAMS_PER_CLIENT];
+
+	pthread_mutex_lock(&srv->cli_lock);
 	for (int i = 0; i < SOAPY_MAX_STREAMS_PER_CLIENT; i++) {
-		if (cli->streams[i]) {
-			soapy_stream_destroy(cli->streams[i]);
-			cli->streams[i] = NULL;
-		}
+		to_free[i] = cli->streams[i];
+		cli->streams[i] = NULL;
+	}
+	pthread_mutex_unlock(&srv->cli_lock);
+
+	for (int i = 0; i < SOAPY_MAX_STREAMS_PER_CLIENT; i++) {
+		if (to_free[i])
+			soapy_stream_destroy(to_free[i]);
 	}
 }
 
@@ -370,20 +503,24 @@ static struct soapy_stream *client_find_stream(struct soapy_client *cli, int str
 	return NULL;
 }
 
-static void client_release_device(struct soapy_client *cli)
+static bool client_release_device(struct soapy_client *cli)
 {
 	struct soapy_server *srv = cli->srv;
+	bool released = false;
 
 	client_close_all_streams(cli);
 	pthread_mutex_lock(&srv->dev_lock);
 	if (cli->owns_device && srv->dev_owner == cli) {
 		soapy_radio_close(&srv->radio);
+		soapy_radio_reset_session_ddc(&srv->radio);
 		write_radio_state_file(srv, false);
 		srv->dev_owner = NULL;
 		cli->owns_device = false;
 		set_last_stream_path(srv, "idle");
+		released = true;
 	}
 	pthread_mutex_unlock(&srv->dev_lock);
+	return released;
 }
 
 static int parse_u16_port(const char *s, uint16_t *out)
@@ -442,21 +579,24 @@ static bool handle_rpc(struct soapy_client *cli, struct soapy_unpacker *u, struc
 			break;
 		}
 		const char *drv = soapy_kwargs_find(&args, "driver");
-		bool match = (!drv || !drv[0] || strcmp(drv, "w1700k") == 0);
+		const char *ser = soapy_kwargs_find(&args, "serial");
+		bool match = (!drv || !drv[0] || strcmp(drv, "w1700k") == 0) &&
+			     (!ser || !ser[0] || strcmp(ser, srv->device_serial) == 0);
 
 		soapy_kwargs_free(&args);
 		if (!match) {
 			soapy_pack_kwargs_list_begin(p, 0);
 		} else {
-			const char *keys[4] = { "driver", "hardware", "label", "remote:prot" };
-			const char *vals[4] = {
+			const char *keys[5] = { "driver", "hardware", "label", "serial", "remote:prot" };
+			const char *vals[5] = {
 				"w1700k",
 				"W1700K",
 				srv->radio.mock ? "W1700K SDR (mock)" : "W1700K SDR (MT7996)",
+				srv->device_serial,
 				"udp"
 			};
 			soapy_pack_kwargs_list_begin(p, 1);
-			soapy_pack_kwargs_pairs(p, keys, vals, 4);
+			soapy_pack_kwargs_pairs(p, keys, vals, 5);
 		}
 	} break;
 
@@ -468,10 +608,16 @@ static bool handle_rpc(struct soapy_client *cli, struct soapy_unpacker *u, struc
 			break;
 		}
 		const char *drv = soapy_kwargs_find(&args, "driver");
+		const char *ser = soapy_kwargs_find(&args, "serial");
 
 		if (drv && drv[0] && strcmp(drv, "w1700k") != 0) {
-			soapy_kwargs_free(&args);
 			soapy_pack_exceptionf(p, "MAKE: unknown driver '%s'", drv);
+			soapy_kwargs_free(&args);
+			break;
+		}
+		if (ser && ser[0] && strcmp(ser, srv->device_serial) != 0) {
+			soapy_pack_exceptionf(p, "MAKE: unknown serial '%s'", ser);
+			soapy_kwargs_free(&args);
 			break;
 		}
 		soapy_kwargs_free(&args);
@@ -501,8 +647,8 @@ static bool handle_rpc(struct soapy_client *cli, struct soapy_unpacker *u, struc
 	} break;
 
 	case SOAPY_REMOTE_UNMAKE: {
-		client_release_device(cli);
-		write_status_json(srv, "idle");
+		if (client_release_device(cli))
+			write_status_json(srv, "idle");
 		soapy_pack_void(p);
 	} break;
 
@@ -534,17 +680,18 @@ static bool handle_rpc(struct soapy_client *cli, struct soapy_unpacker *u, struc
 	} break;
 
 	case SOAPY_REMOTE_GET_HARDWARE_INFO: {
-		const char *keys[5] = {
-			"hardware", "chip", "mode", "kernel_export", "remote:version"
+		const char *keys[6] = {
+			"hardware", "chip", "serial", "mode", "kernel_export", "remote:version"
 		};
-		const char *vals[5] = {
+		const char *vals[6] = {
 			"W1700K",
 			"MT7996",
+			srv->device_serial,
 			srv->radio.mock ? "mock" : "live",
 			srv->radio.kernel_export_enable ? "auto" : "off",
 			SOAPY_SERVER_VERSION
 		};
-		soapy_pack_kwargs_pairs(p, keys, vals, 5);
+		soapy_pack_kwargs_pairs(p, keys, vals, 6);
 	} break;
 
 	case SOAPY_REMOTE_SET_FRONTEND_MAPPING: {
@@ -820,7 +967,9 @@ static bool handle_rpc(struct soapy_client *cli, struct soapy_unpacker *u, struc
 			soapy_pack_exception(p, errbuf[0] ? errbuf : "stream setup failed");
 			break;
 		}
+		pthread_mutex_lock(&srv->cli_lock);
 		cli->streams[slot] = st;
+		pthread_mutex_unlock(&srv->cli_lock);
 		soapy_pack_int32(p, sid);
 		if (!is_bypass)
 			soapy_pack_string(p, srv_port_str);
@@ -833,20 +982,22 @@ static bool handle_rpc(struct soapy_client *cli, struct soapy_unpacker *u, struc
 			soapy_pack_exception(p, "CLOSE_STREAM: bad args");
 			break;
 		}
-		bool found = false;
+		struct soapy_stream *to_close = NULL;
 
+		pthread_mutex_lock(&srv->cli_lock);
 		for (int i = 0; i < SOAPY_MAX_STREAMS_PER_CLIENT; i++) {
 			if (cli->streams[i] && cli->streams[i]->id == sid) {
-				soapy_stream_destroy(cli->streams[i]);
+				to_close = cli->streams[i];
 				cli->streams[i] = NULL;
-				found = true;
 				break;
 			}
 		}
-		if (!found) {
+		pthread_mutex_unlock(&srv->cli_lock);
+		if (!to_close) {
 			soapy_pack_exceptionf(p, "CLOSE_STREAM: unknown streamId %d", sid);
 			break;
 		}
+		soapy_stream_destroy(to_close);
 		set_last_stream_path(srv, "idle");
 		write_status_json(srv, "ready");
 		soapy_pack_void(p);
@@ -1786,6 +1937,39 @@ static bool handle_rpc(struct soapy_client *cli, struct soapy_unpacker *u, struc
 		free(key);
 	} break;
 
+	case SOAPY_REMOTE_WRITE_CHANNEL_SETTING: {
+		int8_t dir = 0;
+		int32_t ch = 0;
+		char *key = NULL, *val = NULL;
+
+		if (soapy_unpack_char(u, &dir) != 0 || soapy_unpack_int32(u, &ch) != 0 ||
+		    soapy_unpack_string(u, &key) != 0 || soapy_unpack_string(u, &val) != 0) {
+			free(key);
+			free(val);
+			soapy_pack_exception(p, "WRITE_CHANNEL_SETTING: bad args");
+			break;
+		}
+		free(key);
+		free(val);
+		/* Match upstream SoapySDR::Device default no-op so SDRangel applySettings succeeds. */
+		soapy_pack_void(p);
+	} break;
+
+	case SOAPY_REMOTE_READ_CHANNEL_SETTING: {
+		int8_t dir = 0;
+		int32_t ch = 0;
+		char *key = NULL;
+
+		if (soapy_unpack_char(u, &dir) != 0 || soapy_unpack_int32(u, &ch) != 0 ||
+		    soapy_unpack_string(u, &key) != 0) {
+			free(key);
+			soapy_pack_exception(p, "READ_CHANNEL_SETTING: bad args");
+			break;
+		}
+		free(key);
+		soapy_pack_string(p, "");
+	} break;
+
 	case SOAPY_REMOTE_GET_CHANNEL_SETTING_INFO: {
 		int8_t dir = 0;
 		int32_t ch = 0;
@@ -1854,7 +2038,8 @@ static void *client_thread_main(void *arg)
 	}
 
 	soapy_packer_free(&packer);
-	client_release_device(cli);
+	if (client_release_device(cli))
+		write_status_json(srv, "idle");
 
 	pthread_mutex_lock(&srv->cli_lock);
 	if (cli->fd >= 0) {
@@ -2098,7 +2283,9 @@ static void usage(void)
 		"  --state PATH              Optional radio state file path\n"
 		"  --ctl-sock PATH           Optional AF_UNIX 0600 control socket for live tune\n"
 		"  --sdr-state PATH          Unified SDR state JSON file (default /run/w1700k/sdr-state.json)\n"
-		"  --sdr-lock PATH           Unified SDR flock file (default /run/w1700k/sdr.lock)\n");
+		"  --sdr-lock PATH           Unified SDR flock file (default /run/w1700k/sdr.lock)\n"
+		"  --ssdp-port PORT          UDP port for SSDP discovery (default 1900; 0 = disabled)\n"
+		"  --no-ssdp                 Disable SSDP auto-discovery responder\n");
 }
 
 int main(int argc, char **argv)
@@ -2113,6 +2300,9 @@ int main(int argc, char **argv)
 	srv.native_fmt = SOAPY_FMT_CS16;
 	srv.listen_fd = -1;
 	srv.ctl_fd = -1;
+	srv.ssdp.fd = -1;
+	srv.ssdp_enabled = true;
+	srv.ssdp_port = SOAPY_SSDP_DEFAULT_PORT;
 	srv.worker_cpu = -1;
 	snprintf(srv.cur_state, sizeof(srv.cur_state), "idle");
 
@@ -2196,6 +2386,18 @@ int main(int argc, char **argv)
 			snprintf(srv.sdr_state_file, sizeof(srv.sdr_state_file), "%s", argv[++i]);
 		} else if (strcmp(a, "--sdr-lock") == 0 && i + 1 < argc) {
 			snprintf(srv.sdr_lock_file, sizeof(srv.sdr_lock_file), "%s", argv[++i]);
+		} else if (strcmp(a, "--ssdp-port") == 0 && i + 1 < argc) {
+			int sp = atoi(argv[++i]);
+
+			if (sp < 0 || sp > 65535) {
+				log_msg("invalid --ssdp-port");
+				return 2;
+			}
+			srv.ssdp_port = (uint16_t)sp;
+			srv.ssdp_enabled = (sp > 0);
+		} else if (strcmp(a, "--no-ssdp") == 0) {
+			srv.ssdp_enabled = false;
+			srv.ssdp_port = 0U;
 		} else {
 			log_msg("unknown option: %s", a);
 			usage();
@@ -2220,7 +2422,7 @@ int main(int argc, char **argv)
 	pthread_mutex_init(&srv.cli_lock, NULL);
 	for (int i = 0; i < SOAPY_MAX_CLIENTS; i++)
 		srv.clients[i].fd = -1;
-	generate_server_uuid(srv.server_uuid);
+	derive_server_identity(rcfg.mock, srv.server_uuid, srv.device_serial);
 	soapy_radio_init(&srv.radio, &rcfg);
 	g_srv = &srv;
 
@@ -2229,6 +2431,15 @@ int main(int argc, char **argv)
 		log_msg("failed to listen on %s:%d", srv.bind_addr, srv.port);
 		soapy_radio_destroy(&srv.radio);
 		return 1;
+	}
+	if (srv.ssdp_enabled && srv.ssdp_port > 0U) {
+		char ssdp_err[128] = "";
+
+		if (soapy_ssdp_init(&srv.ssdp, srv.bind_addr, srv.bound_port,
+				    srv.ssdp_port, srv.server_uuid, sdr_state_now_ms(),
+				    ssdp_err, sizeof(ssdp_err)) != 0) {
+			log_msg("warning: SSDP disabled (%s)", ssdp_err);
+		}
 	}
 	if (srv.port_file[0]) {
 		char pbuf[32];
@@ -2250,17 +2461,24 @@ int main(int argc, char **argv)
 	uint64_t last_stat_ms = sdr_state_now_ms();
 
 	while (!atomic_load_explicit(&srv.stopping, memory_order_acquire)) {
-		struct pollfd pfds[2];
-		nfds_t nfds = 1;
+		struct pollfd pfds[3];
+		nfds_t nfds = 0;
+		int idx_listen = -1, idx_ctl = -1, idx_ssdp = -1;
 
-		pfds[0] = (struct pollfd){ .fd = srv.listen_fd, .events = POLLIN, .revents = 0 };
+		idx_listen = (int)nfds;
+		pfds[nfds++] = (struct pollfd){ .fd = srv.listen_fd, .events = POLLIN, .revents = 0 };
 		if (srv.ctl_fd >= 0) {
-			pfds[1] = (struct pollfd){ .fd = srv.ctl_fd, .events = POLLIN, .revents = 0 };
-			nfds = 2;
+			idx_ctl = (int)nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = srv.ctl_fd, .events = POLLIN, .revents = 0 };
+		}
+		if (srv.ssdp.fd >= 0) {
+			idx_ssdp = (int)nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = srv.ssdp.fd, .events = POLLIN, .revents = 0 };
 		}
 		int pr = poll(pfds, nfds, 200);
 		uint64_t now_m = sdr_state_now_ms();
 
+		soapy_ssdp_tick(&srv.ssdp, now_m);
 		if (now_m - last_stat_ms >= 1000ull) {
 			write_status_json(&srv, NULL);
 			last_stat_ms = now_m;
@@ -2272,7 +2490,9 @@ int main(int argc, char **argv)
 		}
 		if (pr == 0)
 			continue;
-		if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+		if (idx_ssdp >= 0 && (pfds[idx_ssdp].revents & POLLIN))
+			soapy_ssdp_poll_read(&srv.ssdp, now_m);
+		if (idx_ctl >= 0 && (pfds[idx_ctl].revents & POLLIN)) {
 			for (;;) {
 				int ufd = accept4(srv.ctl_fd, NULL, NULL, SOCK_CLOEXEC);
 
@@ -2281,7 +2501,7 @@ int main(int argc, char **argv)
 				handle_ctl_client(&srv, ufd);
 			}
 		}
-		if (!(pfds[0].revents & POLLIN))
+		if (!(pfds[idx_listen].revents & POLLIN))
 			continue;
 		int cfd = accept4(srv.listen_fd, NULL, NULL, SOCK_CLOEXEC);
 
@@ -2291,9 +2511,14 @@ int main(int argc, char **argv)
 			continue;
 		}
 		int one = 1;
+		int ka_idle = 15, ka_intvl = 5, ka_cnt = 3;
 		struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
 
 		(void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		(void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof(ka_idle));
+		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intvl, sizeof(ka_intvl));
+		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof(ka_cnt));
 		(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -2339,7 +2564,8 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* Graceful shutdown: wake any blocked client I/O and join every started thread. */
+	/* Graceful shutdown: announce SSDP byebye, wake blocked client I/O, join threads. */
+	soapy_ssdp_close(&srv.ssdp);
 	if (srv.ctl_fd >= 0) {
 		close(srv.ctl_fd);
 		srv.ctl_fd = -1;

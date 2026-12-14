@@ -16,6 +16,7 @@
 #define SDR_STATE_IMPLEMENTATION
 #include "sdr_state.h"
 #include "w1700k_sdr.h"
+#include "wm/wm.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -817,27 +818,11 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 		set_app_error(app, "radio busy (held by %.80s)", owner[0] ? owner : "another session");
 		return 1;
 	}
-	if (run_load_cmd(app->load_cmd) < 0) {
-		set_app_error(app, "firmware load failed (%.96s)", app->load_cmd);
-		return 1;
-	}
-
-	uint8_t *eeprom = calloc(1, RADIO_EEPROM_BYTES);
-
-	if (!eeprom)
-		return 1;
-	if (read_eeprom_strict(app->eeprom_path, eeprom) < 0) {
-		set_app_error(app, "eeprom missing or short: %.96s",
-			      app->eeprom_path[0] ? app->eeprom_path : "(unset)");
-		free(eeprom);
-		return 1;
-	}
 
 	dev.fd = open(app->dev_path, O_RDWR | O_CLOEXEC);
 	dev.cpu = app->pump_cpu;
 	if (dev.fd < 0) {
 		set_app_error(app, "open %.80s: %.48s", app->dev_path, strerror(errno));
-		free(eeprom);
 		return 1;
 	}
 	struct w1700k_sdr_info info;
@@ -845,38 +830,88 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 	memset(&info, 0, sizeof(info));
 	if (ioctl(dev.fd, W1700K_SDR_GET_INFO, &info) < 0 || info.abi_version != W1700K_SDR_ABI_VERSION) {
 		set_app_error(app, "driver ABI mismatch");
-		free(eeprom);
 		close(dev.fd);
 		return 1;
 	}
 	if (ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0) {
 		set_app_error(app, "acquire host: %.96s", strerror(errno));
-		free(eeprom);
 		close(dev.fd);
 		return 1;
 	}
 
 	struct radio_io io = { .ctl = dev_ctl, .nap = dev_nap, .ctx = &dev };
 	struct radio_err rerr;
+	uint32_t st_words[WM_STATUS_WORDS] = { 0 };
+	int wm_running = 0;
+	int already_up = 0;
 
 	memset(&rerr, 0, sizeof(rerr));
-	uint32_t bw = (app->fs_in >= 150e6) ? 2u : (app->fs_in >= 70e6 ? 1u : 0u);
-	uint64_t b0_lo = (app->band == 0) ? (uint64_t)llround(app->lo_hz) : 2442000000ull;
-	struct radio_plan plan = {
-		.lo_hz = b0_lo,
-		.bw = bw,
-		.filter_mhz = (uint32_t)app->filter_mhz,
-		.lna = app->lna,
-		.lpf = app->lpf,
-	};
-	if (radio_bring_up(&io, &plan, eeprom, &rerr) != 0) {
-		set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "radio_bring_up failed");
-		free(eeprom);
+	if (radio_status(&io, st_words, &rerr) == 0 &&
+	    st_words[WM_MAGIC_AT / 4] == WM_MAGIC &&
+	    st_words[WM_STATE_AT / 4] == WM_STATE_RUNNING) {
+		wm_running = 1;
+		already_up = ((st_words[WM_RADIO_STATE / 4] & RADIO_STATE_UP) != 0u);
+	}
+	if (!wm_running && app->load_cmd[0]) {
+		close(dev.fd);
+		dev.fd = -1;
+		if (run_load_cmd(app->load_cmd) < 0) {
+			set_app_error(app, "firmware load failed (%.96s)", app->load_cmd);
+			return 1;
+		}
+		dev.fd = open(app->dev_path, O_RDWR | O_CLOEXEC);
+		if (dev.fd < 0 || ioctl(dev.fd, W1700K_SDR_ACQUIRE_HOST, 0) < 0) {
+			set_app_error(app, "reopen after load: %.96s", strerror(errno));
+			if (dev.fd >= 0)
+				close(dev.fd);
+			return 1;
+		}
+		if (radio_status(&io, st_words, &rerr) == 0 &&
+		    st_words[WM_MAGIC_AT / 4] == WM_MAGIC &&
+		    st_words[WM_STATE_AT / 4] == WM_STATE_RUNNING) {
+			wm_running = 1;
+			already_up = ((st_words[WM_RADIO_STATE / 4] & RADIO_STATE_UP) != 0u);
+		}
+	}
+	if (!wm_running) {
+		set_app_error(app, "W1700K WM firmware is not running");
 		close(dev.fd);
 		return 1;
 	}
-	free(eeprom);
-	if (app->band > 0) {
+
+	uint32_t bw = (app->fs_in >= 150e6) ? 2u : (app->fs_in >= 70e6 ? 1u : 0u);
+
+	if (!already_up) {
+		uint8_t *eeprom = calloc(1, RADIO_EEPROM_BYTES);
+
+		if (!eeprom) {
+			close(dev.fd);
+			return 1;
+		}
+		if (read_eeprom_strict(app->eeprom_path, eeprom) < 0) {
+			set_app_error(app, "eeprom missing or short: %.96s",
+				      app->eeprom_path[0] ? app->eeprom_path : "(unset)");
+			free(eeprom);
+			close(dev.fd);
+			return 1;
+		}
+		uint64_t b0_lo = (app->band == 0) ? (uint64_t)llround(app->lo_hz) : 2442000000ull;
+		struct radio_plan plan = {
+			.lo_hz = b0_lo,
+			.bw = bw,
+			.filter_mhz = (uint32_t)app->filter_mhz,
+			.lna = app->lna,
+			.lpf = app->lpf,
+		};
+		if (radio_bring_up(&io, &plan, eeprom, &rerr) != 0) {
+			set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "radio_bring_up failed");
+			free(eeprom);
+			close(dev.fd);
+			return 1;
+		}
+		free(eeprom);
+	}
+	if (already_up || app->band > 0) {
 		uint64_t lo = (uint64_t)llround(app->lo_hz);
 
 		if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, (uint32_t)app->band, (uint32_t)app->filter_mhz, 0, NULL, &rerr) < 0 ||
@@ -886,6 +921,14 @@ static int run_radio_mode(struct ddc_app *app, int16_t *iq_buf, uint8_t *out_buf
 			set_app_error(app, "%.159s", rerr.text[0] ? rerr.text : "band select failed");
 			close(dev.fd);
 			return 1;
+		}
+		if (app->band == 0) {
+			(void)radio_gain(&io, app->lna, app->lpf, &rerr);
+		} else {
+			uint32_t a1 = (app->lna < 0) ? MT7996_PROBE_CTL_RF_GAIN_AGC : (uint32_t)app->lna;
+			uint32_t a2 = (app->lna < 0) ? 0u : (uint32_t)app->lpf;
+
+			(void)radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)app->band, a1, a2, NULL, &rerr);
 		}
 	}
 

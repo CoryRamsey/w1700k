@@ -1232,7 +1232,7 @@ class SdrUnifiedBuildAndShellQualityGatesTest(unittest.TestCase):
         sr_asan = tmp / 'w1700k-soapyremoted-asan'
         sr_srcs = [
             ROOT / 'services/soapyremote/src' / s
-            for s in ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c')
+            for s in ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c', 'soapy_ssdp.c')
         ] + [ROOT / 'services/common/src/radio.c']
         r_s = subprocess.run(
             [*san_flags, f'-I{ROOT / "services/soapyremote/src"}', f'-I{ROOT / "services/common/src"}',
@@ -1310,7 +1310,7 @@ class SdrUnifiedBuildAndShellQualityGatesTest(unittest.TestCase):
                 [f'-I{ROOT / "services/soapyremote/src"}', f'-I{ROOT / "services/common/src"}',
                  f'-I{ROOT / "include"}', f'-I{ROOT / "include/uapi"}', f'-I{ROOT / "firmware"}'],
                 [str(ROOT / 'services/soapyremote/src' / s) for s in (
-                    'main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c',
+                    'main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c', 'soapy_ssdp.c',
                 )] + [str(ROOT / 'services/common/src/radio.c')],
             ),
         ]

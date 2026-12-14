@@ -623,6 +623,33 @@ void soapy_radio_close(struct soapy_radio *r)
 	pthread_mutex_unlock(&r->lock);
 }
 
+void soapy_radio_reset_session_ddc(struct soapy_radio *r)
+{
+	pthread_mutex_lock(&r->lock);
+	r->ddc_offset_hz = 0.0;
+	r->rf_lo_pinned = false;
+
+	struct ddc_rate_plan plan;
+	double target_out = (r->out_rate_hz > 0.0 && isfinite(r->out_rate_hz)) ?
+			    r->out_rate_hz : r->rate_hz;
+
+	if (ddc_plan_rate(target_out, 0.0, 0.0, 0, &plan) == 0) {
+		if (fabs(r->rate_hz - plan.rf_rate_hz) > 1.0) {
+			r->rate_hz = plan.rf_rate_hz;
+			r->config_dirty = true;
+		}
+		if (r->bw_hz > plan.rf_rate_hz || r->bw_hz < 20e6)
+			r->bw_hz = plan.rf_rate_hz;
+		r->ddc_engaged = (plan.engaged != 0);
+		r->ddc_auto = (plan.auto_engaged != 0);
+		r->ddc_offset_hz = 0.0;
+		r->ddc_decim = plan.decim;
+		r->out_rate_hz = plan.out_rate_hz;
+	}
+	atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+	pthread_mutex_unlock(&r->lock);
+}
+
 int soapy_radio_set_antenna(struct soapy_radio *r, const char *name, char *errbuf, size_t errcap)
 {
 	int target = -1;
@@ -757,11 +784,16 @@ int soapy_radio_set_freq(struct soapy_radio *r, double hz, char *errbuf, size_t 
 			/* Glitch-free narrowband retune inside captured wideband span! */
 			bool next_engaged = r->ddc_engaged || (fabs(diff) > 1.0);
 
-			if (r->pumping && r->pumping_export && next_engaged != r->ddc_engaged) {
+			if (r->pumping && r->pumping_export && next_engaged && !r->ddc_engaged) {
+				/* Live transition from kernel export -> userspace mmap pump for DDC. */
+				stop_pump_locked(r);
+				r->ddc_offset_hz = diff;
+				r->ddc_engaged = true;
+				atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+				int prc = start_pump_locked(r, NULL, errbuf, errcap);
+
 				pthread_mutex_unlock(&r->lock);
-				set_err(errbuf, errcap,
-					"cannot engage DDC while kernel export stream is active; restart stream");
-				return -1;
+				return prc;
 			}
 			r->ddc_offset_hz = diff;
 			r->ddc_engaged = next_engaged;
@@ -839,12 +871,10 @@ int soapy_radio_set_ddc_offset(struct soapy_radio *r, double offset_hz, char *er
 		set_err(errbuf, errcap, "DDC offset %.3f MHz exceeds Nyquist margin", offset_hz / 1e6);
 		return -1;
 	}
-	if (r->pumping && r->pumping_export && (plan.engaged != 0) != r->ddc_engaged) {
-		pthread_mutex_unlock(&r->lock);
-		set_err(errbuf, errcap,
-			"cannot toggle DDC while kernel export stream is active; restart stream");
-		return -1;
-	}
+	bool transition_from_export = (r->pumping && r->pumping_export && (plan.engaged != 0));
+
+	if (transition_from_export)
+		stop_pump_locked(r);
 	int rc = apply_rf_rate_locked(r, plan.rf_rate_hz, errbuf, errcap);
 
 	if (rc == 0) {
@@ -854,6 +884,8 @@ int soapy_radio_set_ddc_offset(struct soapy_radio *r, double offset_hz, char *er
 		r->ddc_decim = plan.decim;
 		r->out_rate_hz = plan.out_rate_hz;
 		atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+		if (transition_from_export)
+			rc = start_pump_locked(r, NULL, errbuf, errcap);
 	}
 	pthread_mutex_unlock(&r->lock);
 	return rc;
@@ -900,12 +932,10 @@ int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, si
 			rate_hz / 1e6, use_off / 1e6);
 		return -1;
 	}
-	if (r->pumping && r->pumping_export && (plan.engaged != 0) != r->ddc_engaged) {
-		pthread_mutex_unlock(&r->lock);
-		set_err(errbuf, errcap,
-			"cannot switch between wideband kernel export and DDC while streaming; restart stream");
-		return -1;
-	}
+	bool transition_from_export = (r->pumping && r->pumping_export && (plan.engaged != 0));
+
+	if (transition_from_export)
+		stop_pump_locked(r);
 	int rc = apply_rf_rate_locked(r, plan.rf_rate_hz, errbuf, errcap);
 
 	if (rc == 0) {
@@ -915,6 +945,8 @@ int soapy_radio_set_rate(struct soapy_radio *r, double rate_hz, char *errbuf, si
 		r->ddc_decim = plan.decim;
 		r->out_rate_hz = plan.out_rate_hz;
 		atomic_fetch_add_explicit(&r->ddc_gen, 1u, memory_order_release);
+		if (transition_from_export)
+			rc = start_pump_locked(r, NULL, errbuf, errcap);
 	}
 	pthread_mutex_unlock(&r->lock);
 	return rc;
@@ -1282,7 +1314,19 @@ int soapy_radio_resolve_export(struct soapy_radio *r, const struct sockaddr_in *
 	out->dst_port = dst->sin_port;
 	out->src_ports = (uint16_t)(mtu > 65500U ? 65500U : mtu);
 	memcpy(out->dst_mac, dst_mac, 6U);
-	out->cpu = (r->pump_cpu >= 0) ? (uint16_t)(r->pump_cpu + 1) : 0U;
+	/* Pin kernel sdr-export kthread to an online CPU OTHER than pump_cpu so it
+	 * never collides with pump_thread_main (avoids -ENOBUFS starvation on CPU 1). */
+	long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+
+	if (r->pump_cpu >= 0 && ncpus > 1L) {
+		int exp_cpu = (r->pump_cpu + 1) % (int)ncpus;
+
+		if (exp_cpu == 0 && ncpus > 2L)
+			exp_cpu = (r->pump_cpu == 1) ? 2 : 1;
+		out->cpu = (uint16_t)(exp_cpu + 1);
+	} else {
+		out->cpu = 0U;
+	}
 	out->flags = flags;
 	out->drain_ms = 200U;
 	return 0;

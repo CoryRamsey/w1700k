@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import cbuild                                  # noqa: E402
 
 NAME = 'w1700k-soapyremoted'
-SOURCES = ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c')
+SOURCES = ('main.c', 'soapy_rpc.c', 'soapy_conv.c', 'soapy_radio.c', 'soapy_stream.c', 'soapy_ssdp.c')
 SHARED_COMMON = ('services/common/src/radio.c',)
 INCLUDES = ('services/soapyremote/src', 'services/common/src', 'include', 'include/uapi', 'firmware')
 CFLAGS = ('-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror', '-fno-strict-aliasing',
@@ -41,8 +41,12 @@ def build(kind):
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     includes = [f'-I{ROOT / path}' for path in INCLUDES]
     flags = [*CFLAGS, *extra, *cbuild.words('CFLAGS'), *includes]
-    sources = [HERE / 'src' / name for name in SOURCES] + [ROOT / path for path in SHARED_COMMON]
-    objects = cbuild.compile_all(compiler, flags, sources, out / 'obj')
+    hot_flags = [*CFLAGS, '-O3', *extra, *cbuild.words('CFLAGS'), *includes]
+    hot_names = {'soapy_stream.c', 'soapy_conv.c'}
+    cold_sources = [HERE / 'src' / name for name in SOURCES if name not in hot_names] + [ROOT / path for path in SHARED_COMMON]
+    hot_sources = [HERE / 'src' / name for name in SOURCES if name in hot_names]
+    objects = (cbuild.compile_all(compiler, flags, cold_sources, out / 'obj') +
+               cbuild.compile_all(compiler, hot_flags, hot_sources, out / 'obj'))
     target = out / cbuild.exe_name(NAME, kind)
     cbuild.link(compiler, ['-pthread', *ldflags, *cbuild.words('LDFLAGS')], objects, ['-lm'], target)
     return target

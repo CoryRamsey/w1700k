@@ -117,6 +117,8 @@ void soapy_radio_destroy(struct soapy_radio *r);
 /* Open/close radio session (called on MAKE / UNMAKE). Returns 0 or -1 with errbuf filled. */
 int soapy_radio_open(struct soapy_radio *r, char *errbuf, size_t errcap);
 void soapy_radio_close(struct soapy_radio *r);
+/* Reset per-client DDC offset & pinned LO across client sessions. */
+void soapy_radio_reset_session_ddc(struct soapy_radio *r);
 
 /* RF & interleaved DDC parameter controls (RX-only). */
 int soapy_radio_set_antenna(struct soapy_radio *r, const char *name, char *errbuf, size_t errcap);
