@@ -47,6 +47,20 @@ def _free_udp_port(bind_ip='127.0.0.1'):
         return s.getsockname()[1]
 
 
+def _free_udp_ports(count, bind_ip='127.0.0.1'):
+    """Allocate `count` guaranteed-distinct UDP ports (avoids SO_REUSEPORT collisions)."""
+    socks = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            socks.append(s)
+            s.bind((bind_ip, 0))
+        return tuple(s.getsockname()[1] for s in socks)
+    finally:
+        for s in socks:
+            s.close()
+
+
 def _host_lan_broadcast_addrs():
     """Return list of (ifname, ip, bcast) for non-loopback UP+BROADCAST AF_INET interfaces."""
     out = []
@@ -174,19 +188,25 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
         self.procs = []
         self.addCleanup(self._stop_all)
 
-    def _stop_all(self):
-        for p in self.procs:
-            if p.poll() is None:
+    def _stop_procs(self, procs):
+        for p in procs:
+            if p is not None and p.poll() is None:
                 p.terminate()
+        for p in procs:
+            if p is not None and p.poll() is None:
                 try:
                     p.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait()
-            if p.stdout:
-                p.stdout.close()
-            if p.stderr:
-                p.stderr.close()
+            if p is not None:
+                if p.stdout:
+                    p.stdout.close()
+                if p.stderr:
+                    p.stderr.close()
+
+    def _stop_all(self):
+        self._stop_procs(self.procs)
 
     def _spawn_node(self, node_id, mac, udp_port, peer_ports, hub_port=80, prio=100,
                     trust=None, advertise_ip='127.0.0.1'):
@@ -221,6 +241,10 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
             '--role-script', str(role_script),
             '--net-state', str(ndir / 'no-net.json'),
             '--radio-state', str(ndir / 'no-radio.json'),
+            '--gps-status', str(ndir / 'no-gps.json'),
+            '--radar-status', str(ndir / 'no-radar.json'),
+            '--esb-in-sock', str(ndir / 'no-esb.sock'),
+            '--esb-relay-port', '0',
             '--prio', str(prio),
             '--beacon-ms', '150',
             '--lease-ms', '800',
@@ -228,7 +252,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
         ]
         if trust is not None:
             cmd += ['--trust', trust]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs.append(p)
         http_port = _wait_for_port_file(port_file)
         return {
@@ -259,150 +283,168 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
             ('live', '127.0.0.1', '127.0.0.1'),
         ):
             with self.subTest(subnet=tag):
-                # Spawn a real peer Hub so we can also prove /peer/<id>/ works in default open mode
-                peer_pf = self.tmp / f'peer-hub-{tag}.port'
-                peer_hub = subprocess.Popen(
-                    [
-                        str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
-                        '--port-file', str(peer_pf),
-                        '--state', str(self.tmp / f'p-radio-{tag}.json'),
-                        '--net-state', str(self.tmp / f'p-net-{tag}.json'),
-                        '--mesh-state', str(self.tmp / f'p-mesh-{tag}.json'),
-                    ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                )
-                self.procs.append(peer_hub)
-                peer_hub_port = _wait_for_port_file(peer_pf)
+                proc_start = len(self.procs)
+                try:
+                    # Spawn a real peer Hub so we can also prove /peer/<id>/ works in default open mode
+                    peer_pf = self.tmp / f'peer-hub-{tag}.port'
+                    peer_hub = subprocess.Popen(
+                        [
+                            str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                            '--port-file', str(peer_pf),
+                            '--state', str(self.tmp / f'p-radio-{tag}.json'),
+                            '--net-state', str(self.tmp / f'p-net-{tag}.json'),
+                            '--mesh-state', str(self.tmp / f'p-mesh-{tag}.json'),
+                        ],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    self.procs.append(peer_hub)
+                    peer_hub_port = _wait_for_port_file(peer_pf)
 
-                u1, u2 = _free_udp_port(), _free_udp_port()
-                na = self._spawn_node(
-                    f'{tag}-a', '02:aa:00:00:00:01', u1, [u2],
-                    hub_port=18101, advertise_ip=ip_a, trust=None,
-                )
-                nb = self._spawn_node(
-                    f'{tag}-b', '02:aa:00:00:00:02', u2, [u1],
-                    hub_port=peer_hub_port, advertise_ip=ip_b, trust=None,
-                )
+                    u1, u2 = _free_udp_ports(2)
+                    na = self._spawn_node(
+                        f'{tag}-a', '02:aa:00:00:00:01', u1, [u2],
+                        hub_port=18101, advertise_ip=ip_a, trust=None,
+                    )
+                    nb = self._spawn_node(
+                        f'{tag}-b', '02:aa:00:00:00:02', u2, [u1],
+                        hub_port=peer_hub_port, advertise_ip=ip_b, trust=None,
+                    )
 
-                def auto_linked():
-                    _, _, ra = _http_req(na['http_port'], 'GET', '/api/state')
-                    _, _, rb = _http_req(nb['http_port'], 'GET', '/api/state')
-                    sa, sb = json.loads(ra), json.loads(rb)
-                    if (sa['trust_mode'] == 'open' and sb['trust_mode'] == 'open' and
-                            sa['cluster_size'] == 2 and sb['cluster_size'] == 2 and
-                            sa['unpaired_count'] == 0 and sb['unpaired_count'] == 0 and
-                            sa['is_leader'] and sa['lease_valid'] and not sb['is_leader'] and
-                            sb['leader']['node_id'] == f'{tag}-a'):
-                        return sa, sb
-                    return None
-
-                sa, sb = _wait_until(auto_linked, timeout=4.0, msg=f'{tag} default open auto-link')
-                self.assertEqual(sa['self']['ip'], ip_a)
-                self.assertEqual(sb['self']['ip'], ip_b)
-                self.assertEqual(sa['peers'][0]['auth_mode'], 'open')
-                self.assertTrue(sa['peers'][0]['paired'])
-                # In open mode, peer IP MUST bind strictly to real UDP src_ip (127.0.0.1), ignoring spoofable advertise_ip
-                self.assertEqual(sa['peers'][0]['ip'], '127.0.0.1')
-
-                # Verify leader.state files written automatically with zero PSK
-                la = na['leader_file'].read_text(encoding='utf-8')
-                lb = nb['leader_file'].read_text(encoding='utf-8')
-                self.assertIn('role=leader\n', la)
-                self.assertIn('lease_valid=1\n', la)
-                self.assertIn('role=follower\n', lb)
-                self.assertIn('lease_valid=0\n', lb)
-
-                # Wire Leader Hub to na's live mesh state & HTTP API
-                leader_pf = self.tmp / f'leader-hub-{tag}.port'
-                leader_hub = subprocess.Popen(
-                    [
-                        str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
-                        '--port-file', str(leader_pf),
-                        '--state', str(self.tmp / f'l-radio-{tag}.json'),
-                        '--net-state', str(self.tmp / f'l-net-{tag}.json'),
-                        '--mesh-state', str(na['state_file']),
-                        '--mesh-host', '127.0.0.1',
-                        '--mesh-port', str(na['http_port']),
-                    ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                )
-                self.procs.append(leader_hub)
-                leader_hub_port = _wait_for_port_file(leader_pf)
-
-                # Federated /peer/<id>/ works out-of-the-box for auto-linked sibling in OPEN mode!
-                cp, _, rp = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
-                self.assertEqual(cp, 200, rp)
-                self.assertEqual(json.loads(rp)['listen'], f'127.0.0.1:{peer_hub_port}')
-
-                if tag == 'live':
-                    # 2. Invalid trust values return HTTP 400
-                    for bad_body in ({'trust': 'invalid'}, {'trust': ''}, {}):
-                        c_bad, _, _ = _http_req(leader_hub_port, 'POST', '/api/mesh/trust', bad_body)
-                        self.assertEqual(c_bad, 400, f'expected 400 for {bad_body}')
-
-                    # 3. Live switch open -> paired via Hub POST /api/mesh/trust
-                    c_sw, _, r_sw = _http_req(leader_hub_port, 'POST', '/api/mesh/trust', {'trust': 'paired'})
-                    self.assertEqual(c_sw, 200, r_sw)
-                    sw_json = json.loads(r_sw)
-                    self.assertEqual(sw_json['trust'], 'paired')
-                    self.assertEqual(sw_json['cluster_size'], 1)
-                    self.assertIn('MESH_TRUST=paired\n', na['override_file'].read_text(encoding='utf-8'))
-
-                    # Unauthenticated open peer MUST immediately be denied /peer/<id>/ (403)!
-                    c_deny, _, _ = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
-                    self.assertEqual(c_deny, 403)
-
-                    # Switch peer B to paired as well, then pair with shared HMAC-SHA256 PSK
-                    c_swb, _, _ = _http_req(nb['http_port'], 'POST', '/api/trust', {'trust': 'paired'})
-                    self.assertEqual(c_swb, 200)
-                    c_tok, _, r_tok = _http_req(leader_hub_port, 'POST', '/api/mesh/pair/token', {})
-                    self.assertEqual(c_tok, 200)
-                    tok = json.loads(r_tok)['token']
-                    self.assertEqual(len(tok), 64)
-
-                    c_join, _, _ = _http_req(nb['http_port'], 'POST', '/api/pair/join', {'token': tok})
-                    self.assertEqual(c_join, 200)
-
-                    def hmac_paired():
-                        _, _, r_st = _http_req(leader_hub_port, 'GET', '/api/mesh/state')
-                        st = json.loads(r_st)
-                        if (st['trust_mode'] == 'paired' and st['cluster_size'] == 2 and
-                                st['peers'] and st['peers'][0]['auth_mode'] == 'hmac'):
-                            return r_st.decode('utf-8'), st
+                    def auto_linked():
+                        try:
+                            _, _, ra = _http_req(na['http_port'], 'GET', '/api/state')
+                            _, _, rb = _http_req(nb['http_port'], 'GET', '/api/state')
+                        except (OSError, http.client.HTTPException):
+                            return None
+                        sa, sb = json.loads(ra), json.loads(rb)
+                        if (sa['trust_mode'] == 'open' and sb['trust_mode'] == 'open' and
+                                sa['cluster_size'] == 2 and sb['cluster_size'] == 2 and
+                                sa['unpaired_count'] == 0 and sb['unpaired_count'] == 0 and
+                                sa['is_leader'] and sa['lease_valid'] and not sb['is_leader'] and
+                                sb['leader']['node_id'] == f'{tag}-a'):
+                            return sa, sb
                         return None
 
-                    raw_st, _ = _wait_until(hmac_paired, timeout=4.0, msg='HMAC pairing after live trust switch')
-                    # Zero raw PSK leakage in /api/mesh/state!
-                    self.assertNotIn(tok, raw_st)
-                    self.assertNotIn(tok[:16], raw_st)
+                    sa, sb = _wait_until(auto_linked, timeout=4.0, msg=f'{tag} default open auto-link')
+                    self.assertEqual(sa['self']['ip'], ip_a)
+                    self.assertEqual(sb['self']['ip'], ip_b)
+                    self.assertEqual(sa['peers'][0]['auth_mode'], 'open')
+                    self.assertTrue(sa['peers'][0]['paired'])
+                    # In open mode, peer IP MUST bind strictly to real UDP src_ip (127.0.0.1), ignoring spoofable advertise_ip
+                    self.assertEqual(sa['peers'][0]['ip'], '127.0.0.1')
 
-                    # Wait for state.json flush & confirm /peer/<id>/ succeeds again once HMAC-paired!
-                    def peer_ok():
-                        c_p, _, _ = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
-                        return c_p == 200
+                    # Verify leader.state files written automatically with zero PSK
+                    la = na['leader_file'].read_text(encoding='utf-8')
+                    lb = nb['leader_file'].read_text(encoding='utf-8')
+                    self.assertIn('role=leader\n', la)
+                    self.assertIn('lease_valid=1\n', la)
+                    self.assertIn('role=follower\n', lb)
+                    self.assertIn('lease_valid=0\n', lb)
 
-                    _wait_until(peer_ok, timeout=4.0, msg='peer proxy restored after HMAC pairing')
+                    # Wire Leader Hub to na's live mesh state & HTTP API
+                    leader_pf = self.tmp / f'leader-hub-{tag}.port'
+                    leader_hub = subprocess.Popen(
+                        [
+                            str(HUB_BIN), '--listen', '127.0.0.1', '--port', '0',
+                            '--port-file', str(leader_pf),
+                            '--state', str(self.tmp / f'l-radio-{tag}.json'),
+                            '--net-state', str(self.tmp / f'l-net-{tag}.json'),
+                            '--mesh-state', str(na['state_file']),
+                            '--mesh-host', '127.0.0.1',
+                            '--mesh-port', str(na['http_port']),
+                        ],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    self.procs.append(leader_hub)
+                    leader_hub_port = _wait_for_port_file(leader_pf)
 
-                    # Clear PSK -> isolates key & immediately drops peer
-                    c_clr, _, r_clr = _http_req(leader_hub_port, 'POST', '/api/mesh/pair/clear', {})
-                    self.assertEqual(c_clr, 200, r_clr)
-                    c_deny2, _, _ = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
-                    self.assertEqual(c_deny2, 403)
+                    # Federated /peer/<id>/ works out-of-the-box for auto-linked sibling in OPEN mode!
+                    cp, _, rp = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
+                    self.assertEqual(cp, 200, rp)
+                    self.assertEqual(json.loads(rp)['listen'], f'127.0.0.1:{peer_hub_port}')
 
-                    # Live switch paired -> open on both nodes -> auto-relinks without PSK!
-                    self.assertEqual(_http_req(leader_hub_port, 'POST', '/api/mesh/trust', {'trust': 'open'})[0], 200)
-                    self.assertEqual(_http_req(nb['http_port'], 'POST', '/api/trust', {'trust': 'open'})[0], 200)
-                    self.assertIn('MESH_TRUST=open\n', na['override_file'].read_text(encoding='utf-8'))
+                    if tag == 'live':
+                        # 2. Invalid trust values return HTTP 400
+                        for bad_body in ({'trust': 'invalid'}, {'trust': ''}, {}):
+                            c_bad, _, _ = _http_req(leader_hub_port, 'POST', '/api/mesh/trust', bad_body)
+                            self.assertEqual(c_bad, 400, f'expected 400 for {bad_body}')
 
-                    def relinked_open():
-                        _, _, r_st = _http_req(leader_hub_port, 'GET', '/api/mesh/state')
-                        st = json.loads(r_st)
-                        return st if st['trust_mode'] == 'open' and st['cluster_size'] == 2 else None
+                        # 3. Live switch open -> paired via Hub POST /api/mesh/trust
+                        c_sw, _, r_sw = _http_req(leader_hub_port, 'POST', '/api/mesh/trust', {'trust': 'paired'})
+                        self.assertEqual(c_sw, 200, r_sw)
+                        sw_json = json.loads(r_sw)
+                        self.assertEqual(sw_json['trust'], 'paired')
+                        self.assertEqual(sw_json['cluster_size'], 1)
+                        self.assertIn('MESH_TRUST=paired\n', na['override_file'].read_text(encoding='utf-8'))
 
-                    _wait_until(relinked_open, timeout=4.0, msg='re-link after switching back to open')
+                        # Unauthenticated open peer MUST immediately be denied /peer/<id>/ (403)!
+                        c_deny, _, _ = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
+                        self.assertEqual(c_deny, 403)
+
+                        # Switch peer B to paired as well, then pair with shared HMAC-SHA256 PSK
+                        c_swb, _, _ = _http_req(nb['http_port'], 'POST', '/api/trust', {'trust': 'paired'})
+                        self.assertEqual(c_swb, 200)
+                        c_tok, _, r_tok = _http_req(leader_hub_port, 'POST', '/api/mesh/pair/token', {})
+                        self.assertEqual(c_tok, 200)
+                        tok = json.loads(r_tok)['token']
+                        self.assertEqual(len(tok), 64)
+
+                        c_join, _, _ = _http_req(nb['http_port'], 'POST', '/api/pair/join', {'token': tok})
+                        self.assertEqual(c_join, 200)
+
+                        def hmac_paired():
+                            try:
+                                _, _, r_st = _http_req(leader_hub_port, 'GET', '/api/mesh/state')
+                            except (OSError, http.client.HTTPException):
+                                return None
+                            st = json.loads(r_st)
+                            if (st['trust_mode'] == 'paired' and st['cluster_size'] == 2 and
+                                    st['peers'] and st['peers'][0]['auth_mode'] == 'hmac'):
+                                return r_st.decode('utf-8'), st
+                            return None
+
+                        raw_st, _ = _wait_until(hmac_paired, timeout=4.0, msg='HMAC pairing after live trust switch')
+                        # Zero raw PSK leakage in /api/mesh/state!
+                        self.assertNotIn(tok, raw_st)
+                        self.assertNotIn(tok[:16], raw_st)
+
+                        # Wait for state.json flush & confirm /peer/<id>/ succeeds again once HMAC-paired!
+                        def peer_ok():
+                            try:
+                                c_p, _, _ = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
+                            except (OSError, http.client.HTTPException):
+                                return False
+                            return c_p == 200
+
+                        _wait_until(peer_ok, timeout=4.0, msg='peer proxy restored after HMAC pairing')
+
+                        # Clear PSK -> isolates key & immediately drops peer
+                        c_clr, _, r_clr = _http_req(leader_hub_port, 'POST', '/api/mesh/pair/clear', {})
+                        self.assertEqual(c_clr, 200, r_clr)
+                        c_deny2, _, _ = _http_req(leader_hub_port, 'GET', f'/peer/{tag}-b/api/services')
+                        self.assertEqual(c_deny2, 403)
+
+                        # Live switch paired -> open on both nodes -> auto-relinks without PSK!
+                        self.assertEqual(_http_req(leader_hub_port, 'POST', '/api/mesh/trust', {'trust': 'open'})[0], 200)
+                        self.assertEqual(_http_req(nb['http_port'], 'POST', '/api/trust', {'trust': 'open'})[0], 200)
+                        self.assertIn('MESH_TRUST=open\n', na['override_file'].read_text(encoding='utf-8'))
+
+                        def relinked_open():
+                            try:
+                                _, _, r_st = _http_req(leader_hub_port, 'GET', '/api/mesh/state')
+                            except (OSError, http.client.HTTPException):
+                                return None
+                            st = json.loads(r_st)
+                            return st if st['trust_mode'] == 'open' and st['cluster_size'] == 2 else None
+
+                        _wait_until(relinked_open, timeout=4.0, msg='re-link after switching back to open')
+                finally:
+                    # Clean up each subtest's daemons (including any started before a timeout)
+                    # so earlier subtests do not accumulate 11+ concurrent daemons on CI runners.
+                    self._stop_procs(self.procs[proc_start:])
 
     def test_three_node_discovery_hmac_pairing_election_partition_and_failover(self):
-        u1, u2, u3 = _free_udp_port(), _free_udp_port(), _free_udp_port()
+        u1, u2, u3 = _free_udp_ports(3)
         na = self._spawn_node('node-a', '02:00:00:00:00:01', u1, [u2, u3], hub_port=18081, trust='paired')
         nb = self._spawn_node('node-b', '02:00:00:00:00:02', u2, [u1, u3], hub_port=18082, trust='paired')
         nc = self._spawn_node('node-c', '02:00:00:00:00:03', u3, [u1, u2], hub_port=18083, trust='paired')
@@ -583,7 +625,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
                 '--mesh-state', str(peer_mesh_state),
                 '--spectrum-port', str(spa_port),
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.procs.append(peer_hub)
         peer_hub_port = _wait_for_port_file(peer_pf)
@@ -603,7 +645,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
                 '--mesh-port', str(mesh_node['http_port']),
                 '--spectrum-port', str(spa_port),
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.procs.append(leader_hub)
         leader_hub_port = _wait_for_port_file(leader_pf)
@@ -803,7 +845,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
                 '--beacon-ms', '200',
                 '--lease-ms', '1500',
             ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.procs.append(proc)
             return {
                 'id': node_id,
@@ -901,7 +943,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
                 '--beacon-ms', '200',
                 '--lease-ms', '1000',
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.procs.append(proc)
         http_port = _wait_for_port_file(pf)
@@ -982,7 +1024,7 @@ class MultiNodeMeshAndHubProxyTest(unittest.TestCase):
                 '--beacon-ms', '200',
                 '--lease-ms', '1000',
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.procs.append(proc)
         http_port = _wait_for_port_file(pf)
