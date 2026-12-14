@@ -358,6 +358,8 @@ static void clear_fix_telemetry(struct gnss_state *st)
 	st->have_fix = 0;
 	st->have_clock_off = 0;
 	st->clock_off_ms = 0;
+	st->utc_epoch_ms = 0;
+	st->last_utc_ms = 0;
 	st->utc_date[0] = '\0';
 	st->utc_time[0] = '\0';
 	st->have_gst = 0;
@@ -807,6 +809,16 @@ static void handle_pair(struct gnss_state *st, char *f[], int nf, uint64_t now_m
 		st->last_ack.last_ms = now_ms;
 		if (st->on_ack)
 			st->on_ack(st->cb_ctx, cid, res);
+	} else if (!strcmp(f[0], "PAIR010") && nf >= 2) {
+		int ptype = atoi(f[1]);
+		int psys = (nf >= 3 && *f[2]) ? atoi(f[2]) : -1;
+		int pwn = (nf >= 4 && *f[3]) ? atoi(f[3]) : -1;
+		int ptow = (nf >= 5 && *f[4]) ? atoi(f[4]) : -1;
+
+		st->pair010_count++;
+		st->last_pair010_ms = now_ms;
+		if (st->on_pair010)
+			st->on_pair010(st->cb_ctx, ptype, psys, pwn, ptow);
 	} else if (!strcmp(f[0], "PAIR021") && nf >= 4) {
 		snprintf(st->fw_version, sizeof(st->fw_version), "%s", f[1]);
 		snprintf(st->fw_band, sizeof(st->fw_band), "%s", f[2]);
@@ -1040,6 +1052,8 @@ static void parse_nmea_fields(struct gnss_state *st, const char *line, size_t bl
 				 * is still 'V'. Preserve have_fix/position/time/GST/EPE and clear
 				 * only RMC-derived date/clock offset so 1980 epochs never leak. */
 				st->utc_date[0] = '\0';
+				st->utc_epoch_ms = 0;
+				st->last_utc_ms = 0;
 				st->have_clock_off = 0;
 				st->clock_off_ms = 0;
 			} else {
@@ -1098,6 +1112,7 @@ static void parse_nmea_fields(struct gnss_state *st, const char *line, size_t bl
 						}
 						if (sec > 1704067200 && sec < 3471292800LL) {
 							st->utc_epoch_ms = (int64_t)sec * 1000ll + ms;
+							st->last_utc_ms = now_ms;
 							struct timespec sys_ts;
 							clock_gettime(CLOCK_REALTIME, &sys_ts);
 							int64_t sys_ms = (int64_t)sys_ts.tv_sec * 1000ll + sys_ts.tv_nsec / 1000000ll;
@@ -1111,11 +1126,15 @@ static void parse_nmea_fields(struct gnss_state *st, const char *line, size_t bl
 				}
 			} else {
 				st->utc_date[0] = '\0';
+				st->utc_epoch_ms = 0;
+				st->last_utc_ms = 0;
 				st->have_clock_off = 0;
 				st->clock_off_ms = 0;
 			}
 		} else if (st->rmc_valid) {
 			st->utc_date[0] = '\0';
+			st->utc_epoch_ms = 0;
+			st->last_utc_ms = 0;
 			st->have_clock_off = 0;
 			st->clock_off_ms = 0;
 		}
@@ -1261,6 +1280,8 @@ static void parse_nmea_fields(struct gnss_state *st, const char *line, size_t bl
 					 yy, mo, da);
 			} else if (yy < 2024 || yy >= 2080) {
 				st->utc_date[0] = '\0';
+				st->utc_epoch_ms = 0;
+				st->last_utc_ms = 0;
 				st->have_clock_off = 0;
 				st->clock_off_ms = 0;
 			}

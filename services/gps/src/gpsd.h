@@ -132,6 +132,7 @@ typedef void (*jam_done_cb)(void *ctx);
 typedef void (*wf_sweep_cb)(void *ctx, int band, const struct wf_sweep *sw);
 typedef void (*unexpected_jam_cb)(void *ctx);
 typedef void (*utc_fix_cb)(void *ctx, int64_t utc_epoch_ms, int64_t off_ms);
+typedef void (*pair010_cb)(void *ctx, int type, int sys, int wn, int tow);
 
 struct gnss_state {
 	/* Fix & Position */
@@ -149,6 +150,7 @@ struct gnss_state {
 	char utc_time[16];  /* "HH:MM:SS.sss" */
 	char utc_date[16];  /* "YYYY-MM-DD" */
 	int64_t utc_epoch_ms;
+	uint64_t last_utc_ms;
 	int64_t clock_off_ms;
 	int have_clock_off;
 
@@ -207,6 +209,8 @@ struct gnss_state {
 	int hw_baud;        /* reported by PAIR865 */
 	int hw_aic;         /* reported by PAIR075 (-1 unknown, 0 off, 1 on) */
 	struct pair_ack last_ack;
+	uint64_t pair010_count;
+	uint64_t last_pair010_ms;
 
 	/* RF Interference / AGC ($PAIR357 -> $PAIRAGC) & Jamming Scanner ($PAIR392 -> $PAIRJAM) */
 	int agc_valid;
@@ -287,6 +291,7 @@ struct gnss_state {
 	wf_sweep_cb on_wf_sweep;
 	unexpected_jam_cb on_unexpected_jam;
 	utc_fix_cb on_utc_fix;
+	pair010_cb on_pair010;
 	void *cb_ctx;
 	int dirty;
 	uint64_t last_fix_ms;

@@ -55,6 +55,19 @@
 #define JSON_CAP             65536
 #define REQ_MAX              4096
 
+#define AGNSS_MAX_PEERS            16
+#define AGNSS_HTTP_BUF_MAX         32768u
+#define AGNSS_CONNECT_TIMEOUT_MS   2000u
+#define AGNSS_IO_TIMEOUT_MS        3000u
+#define AGNSS_FRESH_MAX_MS         5000u
+#define AGNSS_UART_INIT_DELAY_MS   2000u
+#define AGNSS_INJECT_COOLDOWN_MS   60000u
+#define AGNSS_NO_PEER_RETRY_MS     15000u
+#define AGNSS_PAIR010_DEBOUNCE_MS  3000u
+#define AGNSS_MAX_AUTO_EPISODE     5
+#define AGNSS_UTC_MIN_SEC          1704067200LL  /* 2024-01-01T00:00:00Z */
+#define AGNSS_UTC_MAX_SEC          4102444800LL  /* 2100-01-01T00:00:00Z */
+
 #define RAW_TAG_BASE         MAX_HTTP_CLIENTS
 #define NMEA_TAG_BASE        (RAW_TAG_BASE + MAX_RAW_CLIENTS)
 
@@ -256,6 +269,34 @@ static int json_get_double(const char *json, const char *key, double *out)
 	return 1;
 }
 
+static int json_get_int64(const char *json, const char *key, int64_t *out)
+{
+	char pat[64];
+
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(json, pat);
+
+	if (!p || !out)
+		return 0;
+	p = strchr(p + strlen(pat), ':');
+	if (!p)
+		return 0;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (*p != '-' && !isdigit((unsigned char)*p))
+		return 0;
+	char *end = NULL;
+
+	errno = 0;
+	long long v = strtoll(p, &end, 10);
+
+	if (!end || end == p || errno == ERANGE)
+		return 0;
+	*out = (int64_t)v;
+	return 1;
+}
+
 /* Returns 0 if key absent, 1 if valid int array parsed, -1 if malformed. */
 static int json_get_int_array(const char *json, const char *key, int *out, int max_n, int *out_n)
 {
@@ -334,10 +375,24 @@ static void write_file_atomic(const char *path, const char *content)
 /* ---- PAIR Command Queue ---- */
 struct pair_cmd {
 	int cmd_id;
-	char body[64];
+	char body[96];
+	int is_auto;
 	int tries;
 	uint64_t first_tx_ms;
 	uint64_t last_tx_ms;
+};
+
+struct agnss_peer {
+	char node_id[32];
+	char ip[64];
+	int port;
+};
+
+enum agnss_http_phase {
+	AGNSS_HTTP_IDLE = 0,
+	AGNSS_HTTP_CONNECTING = 1,
+	AGNSS_HTTP_SENDING = 2,
+	AGNSS_HTTP_RECVING = 3,
 };
 
 struct http_client {
@@ -461,7 +516,204 @@ struct gpsd_app {
 	char rtk_last_err[96];
 	uint64_t rtk_scope_last_epochs;
 	uint64_t rtk_scope_last_solved_ms;
+
+	/* Automatic Mesh A-GNSS Time & Position Aiding ($PAIR590 + $PAIR600) */
+	int agnss_enabled;
+	int agnss_allow_loopback;
+	char agnss_cli_ip[64];
+	int agnss_cli_port;
+	char agnss_state[16];
+	char agnss_source_node[32];
+	char agnss_source_ip[64];
+	char agnss_last_error[96];
+	uint64_t agnss_injected_count;
+	int agnss_auto_count;
+	int agnss_prev_have_fix;
+	int agnss_time_ack;
+	int agnss_loc_ack;
+	int agnss_loc_supported;
+	uint64_t agnss_uart_open_ms;
+	uint64_t agnss_last_inject_ms;
+	uint64_t agnss_last_sweep_ms;
+	uint64_t agnss_next_try_ms;
+	int agnss_pair010_pending;
+	int64_t agnss_inject_utc_ms;
+	uint64_t agnss_inject_mono_ms;
+
+	/* Non-blocking A-GNSS HTTP peer fetch client */
+	int agnss_fd;
+	enum agnss_http_phase agnss_http_phase;
+	int agnss_fallback_status;
+	int agnss_manual_req;
+	char agnss_req[256];
+	size_t agnss_req_len;
+	size_t agnss_req_sent;
+	char *agnss_resp;
+	size_t agnss_resp_len;
+	int agnss_resp_truncated;
+	uint64_t agnss_phase_start_ms;
+	uint64_t agnss_req_sent_ms;
+	struct agnss_peer agnss_candidates[AGNSS_MAX_PEERS];
+	int agnss_cand_count;
+	int agnss_cand_idx;
+	int agnss_peer_cursor;
 };
+
+static int agnss_utc_sec_valid(int64_t sec)
+{
+	return sec >= AGNSS_UTC_MIN_SEC && sec < AGNSS_UTC_MAX_SEC;
+}
+
+static int agnss_utc_ms_valid(int64_t utc_ms)
+{
+	return utc_ms >= AGNSS_UTC_MIN_SEC * 1000LL && utc_ms < AGNSS_UTC_MAX_SEC * 1000LL;
+}
+
+static int agnss_format_utc_iso(int64_t utc_ms, char *date_out, size_t dcap,
+				char *time_out, size_t tcap)
+{
+	if (!agnss_utc_ms_valid(utc_ms))
+		return 0;
+	int64_t sec64 = utc_ms / 1000LL;
+	int64_t ms64 = utc_ms % 1000LL;
+
+	if (ms64 < 0) {
+		ms64 += 1000LL;
+		sec64--;
+	}
+	if (!agnss_utc_sec_valid(sec64))
+		return 0;
+	time_t t = (time_t)sec64;
+	struct tm tm;
+
+	if (!gmtime_r(&t, &tm))
+		return 0;
+	int yy = tm.tm_year + 1900;
+	int mo = tm.tm_mon + 1;
+	int dd = tm.tm_mday;
+	int hh = tm.tm_hour;
+	int mi = tm.tm_min;
+	int ss = tm.tm_sec;
+
+	if (yy < 2024 || yy > 2099 || mo < 1 || mo > 12 || dd < 1 || dd > 31 ||
+	    hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 60)
+		return 0;
+	if (date_out && dcap > 0) {
+		int n = snprintf(date_out, dcap, "%04u-%02u-%02u",
+				 (unsigned)yy, (unsigned)mo, (unsigned)dd);
+		if (n <= 0 || (size_t)n >= dcap)
+			return 0;
+	}
+	if (time_out && tcap > 0) {
+		int n = snprintf(time_out, tcap, "%02u:%02u:%02u.%03u",
+				 (unsigned)hh, (unsigned)mi, (unsigned)ss, (unsigned)ms64);
+		if (n <= 0 || (size_t)n >= tcap)
+			return 0;
+	}
+	return 1;
+}
+
+static int agnss_format_pair590(int64_t utc_ms, char *out, size_t cap)
+{
+	if (!out || cap < 32 || !agnss_utc_ms_valid(utc_ms))
+		return 0;
+	int64_t sec64 = (utc_ms + 500LL) / 1000LL;
+
+	if (!agnss_utc_sec_valid(sec64))
+		return 0;
+	time_t t = (time_t)sec64;
+	struct tm tm;
+
+	if (!gmtime_r(&t, &tm))
+		return 0;
+	int yy = tm.tm_year + 1900;
+	int mo = tm.tm_mon + 1;
+	int dd = tm.tm_mday;
+	int hh = tm.tm_hour;
+	int mi = tm.tm_min;
+	int ss = tm.tm_sec;
+
+	if (yy < 2024 || yy > 2099 || mo < 1 || mo > 12 || dd < 1 || dd > 31 ||
+	    hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59)
+		return 0;
+	int n = snprintf(out, cap, "PAIR590,%04u,%02u,%02u,%02u,%02u,%02u",
+			 (unsigned)yy, (unsigned)mo, (unsigned)dd,
+			 (unsigned)hh, (unsigned)mi, (unsigned)ss);
+
+	return (n > 0 && (size_t)n < cap) ? 1 : 0;
+}
+
+static int agnss_parse_iso_utc(const char *date_s, const char *time_s, int64_t *utc_ms_out)
+{
+	if (!date_s || !time_s || !utc_ms_out)
+		return 0;
+	if (strlen(date_s) != 10 || date_s[4] != '-' || date_s[7] != '-')
+		return 0;
+	for (int i = 0; i < 10; i++) {
+		if (i == 4 || i == 7)
+			continue;
+		if (!isdigit((unsigned char)date_s[i]))
+			return 0;
+	}
+	size_t tlen = strlen(time_s);
+
+	if (tlen < 8 || time_s[2] != ':' || time_s[5] != ':')
+		return 0;
+	for (int i = 0; i < 8; i++) {
+		if (i == 2 || i == 5)
+			continue;
+		if (!isdigit((unsigned char)time_s[i]))
+			return 0;
+	}
+	int ms = 0;
+
+	if (tlen > 8) {
+		if (time_s[8] != '.' || tlen == 9)
+			return 0;
+		for (size_t i = 9; i < tlen; i++) {
+			if (!isdigit((unsigned char)time_s[i]))
+				return 0;
+		}
+		double frac = strtod(time_s + 8, NULL);
+
+		if (!isfinite(frac) || frac < 0.0 || frac >= 1.0)
+			return 0;
+		ms = (int)llround(frac * 1000.0);
+		if (ms > 999)
+			ms = 999;
+	}
+	int yy = (date_s[0] - '0') * 1000 + (date_s[1] - '0') * 100 +
+		 (date_s[2] - '0') * 10 + (date_s[3] - '0');
+	int mo = (date_s[5] - '0') * 10 + (date_s[6] - '0');
+	int dd = (date_s[8] - '0') * 10 + (date_s[9] - '0');
+	int hh = (time_s[0] - '0') * 10 + (time_s[1] - '0');
+	int mi = (time_s[3] - '0') * 10 + (time_s[4] - '0');
+	int ss = (time_s[6] - '0') * 10 + (time_s[7] - '0');
+
+	if (yy < 2024 || yy > 2099 || mo < 1 || mo > 12 || dd < 1 || dd > 31 ||
+	    hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59)
+		return 0;
+	struct tm tm;
+
+	memset(&tm, 0, sizeof(tm));
+	tm.tm_year = yy - 1900;
+	tm.tm_mon = mo - 1;
+	tm.tm_mday = dd;
+	tm.tm_hour = hh;
+	tm.tm_min = mi;
+	tm.tm_sec = ss;
+	time_t sec = timegm(&tm);
+
+	if (!agnss_utc_sec_valid((int64_t)sec))
+		return 0;
+	struct tm chk;
+
+	if (!gmtime_r(&sec, &chk) ||
+	    chk.tm_year != tm.tm_year || chk.tm_mon != tm.tm_mon || chk.tm_mday != tm.tm_mday)
+		return 0;
+	*utc_ms_out = (int64_t)sec * 1000LL + ms;
+	return 1;
+}
 
 static size_t format_pair_pkt(const char *body, char *out, size_t cap)
 {
@@ -474,7 +726,7 @@ static size_t format_pair_pkt(const char *body, char *out, size_t cap)
 	return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
 }
 
-static void pair_queue_push(struct gpsd_app *app, int cmd_id, const char *body)
+static void pair_queue_push_ex(struct gpsd_app *app, int cmd_id, const char *body, int is_auto)
 {
 	if (app->pq_count >= PAIR_Q_MAX)
 		return;
@@ -482,10 +734,16 @@ static void pair_queue_push(struct gpsd_app *app, int cmd_id, const char *body)
 
 	app->pq[idx].cmd_id = cmd_id;
 	snprintf(app->pq[idx].body, sizeof(app->pq[idx].body), "%s", body);
+	app->pq[idx].is_auto = is_auto ? 1 : 0;
 	app->pq[idx].tries = 0;
 	app->pq[idx].first_tx_ms = 0;
 	app->pq[idx].last_tx_ms = 0;
 	app->pq_count++;
+}
+
+static void pair_queue_push(struct gpsd_app *app, int cmd_id, const char *body)
+{
+	pair_queue_push_ex(app, cmd_id, body, 0);
 }
 
 static void pair_queue_pop(struct gpsd_app *app)
@@ -524,6 +782,25 @@ static void pair_queue_on_ack(void *ctx, int cmd_id, int result)
 	}
 	if (result == 1 && cmd_id != 4)
 		return; /* 1 = command processing; wait for final 0/err (except PAIR004 hot start) */
+	if (cmd_id == 590) {
+		app->agnss_time_ack = result;
+		if (result == 0) {
+			snprintf(app->agnss_state, sizeof(app->agnss_state), "acked");
+			app->agnss_last_error[0] = '\0';
+		} else {
+			snprintf(app->agnss_last_error, sizeof(app->agnss_last_error),
+				 "PAIR590 err %d", result);
+		}
+		app->st.dirty = 1;
+	} else if (cmd_id == 600) {
+		app->agnss_loc_ack = result;
+		if (result == 2 || result == 3)
+			app->agnss_loc_supported = 0;
+		if (result != 0 && app->agnss_time_ack != 0)
+			snprintf(app->agnss_last_error, sizeof(app->agnss_last_error),
+				 "PAIR600 err %d", result);
+		app->st.dirty = 1;
+	}
 	if (cmd_id == 392 && result != 0) {
 		app->st.jam_scanning = 0;
 		app->st.jam_want_scan = 0;
@@ -640,6 +917,10 @@ static void pair_queue_apply_mode(struct gpsd_app *app, enum gps_op_mode mode, i
 	app->st.rate_ms = rate_ms;
 	/* Clear pending queue so operator switches take immediate effect, while
 	 * preserving any queued $PAIR004 scan-exit and active hot-start settle hold. */
+	if ((pair_queue_has_cmd(app, 590) || pair_queue_has_cmd(app, 600)) &&
+	    strcmp(app->agnss_state, "injected") == 0 && app->agnss_time_ack < 0)
+		snprintf(app->agnss_state, sizeof(app->agnss_state),
+			 app->agnss_enabled ? "idle" : "disabled");
 	app->pq_head = 0;
 	app->pq_count = 0;
 	app->pq_hold_until_ms = keep_hold;
@@ -772,6 +1053,31 @@ static void pair_queue_query_info(struct gpsd_app *app)
 	pair_queue_push(app, 357, "PAIR357,1");
 }
 
+static int pair_prepare_cmd_tx(struct gpsd_app *app, struct pair_cmd *c, uint64_t now)
+{
+	if (c->cmd_id == 590 || c->cmd_id == 600) {
+		if (c->is_auto && app->st.have_fix) {
+			if (c->cmd_id == 590 && strcmp(app->agnss_state, "injected") == 0 &&
+			    app->agnss_time_ack < 0)
+				snprintf(app->agnss_state, sizeof(app->agnss_state), "idle");
+			return 0;
+		}
+		if (c->cmd_id == 590 && app->agnss_inject_utc_ms > 0) {
+			if (now < app->agnss_inject_mono_ms || now - app->agnss_inject_mono_ms > 15000ULL) {
+				snprintf(app->agnss_last_error, sizeof(app->agnss_last_error),
+					 "PAIR590 stale");
+				return 0;
+			}
+			int64_t adj_ms = app->agnss_inject_utc_ms +
+					 (int64_t)(now - app->agnss_inject_mono_ms);
+
+			if (!agnss_format_pair590(adj_ms, c->body, sizeof(c->body)))
+				return 0;
+		}
+	}
+	return 1;
+}
+
 static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
 {
 	if (app->uart_fd < 0 || !app->uart_writable || app->pq_count <= 0 || app->uart_tx_len > 0)
@@ -779,48 +1085,84 @@ static void pair_queue_tick(struct gpsd_app *app, uint64_t now)
 	if (app->pq_hold_until_ms && now < app->pq_hold_until_ms)
 		return;
 	app->pq_hold_until_ms = 0;
-	struct pair_cmd *c = &app->pq[app->pq_head];
-	if (c->cmd_id == 392 && app->st.jam_got_hdr) {
-		/* $PAIRJAM,1 already arrived even if $PAIR001,392,0 ACK was dropped */
-		pair_queue_pop(app);
-		return;
-	}
-	int max_tries = (c->cmd_id == 392 || c->cmd_id == 4) ? 50 : 25;
-	uint64_t max_ms = (c->cmd_id == 392 || c->cmd_id == 4) ? 9500ULL : 5000ULL;
+	while (app->pq_count > 0) {
+		struct pair_cmd *c = &app->pq[app->pq_head];
 
-	if (c->tries >= max_tries || (c->first_tx_ms > 0 && now >= c->first_tx_ms + max_ms)) {
-		/* Give up on this command and advance; fail-fast if $PAIR392 never got an ACK */
-		int exhausted_id = c->cmd_id;
-
-		pair_queue_pop(app);
-		if (exhausted_id == 392 && app->st.jam_scanning && !app->st.jam_got_hdr) {
-			app->st.jam_scanning = 0;
-			app->st.jam_want_scan = 0;
-			app->st.jam_got_hdr = 0;
-			app->st.jam_err = 1;
-			app->st.dirty = 1;
-			if (app->st.jam_continuous)
-				schedule_next_jam_band(app, now);
-			else if (app->st.jam_in_scan_mode)
-				pair_queue_exit_jam_scan(app, now);
+		if (c->cmd_id == 392 && app->st.jam_got_hdr) {
+			/* $PAIRJAM,1 already arrived even if $PAIR001,392,0 ACK was dropped */
+			pair_queue_pop(app);
+			continue;
 		}
+		int max_tries = 25;
+		uint64_t max_ms = 5000ULL;
+
+		if (c->cmd_id == 392 || c->cmd_id == 4) {
+			max_tries = 50;
+			max_ms = 9500ULL;
+		} else if (c->cmd_id == 600) {
+			max_tries = 14;
+			max_ms = 2200ULL;
+		} else if (c->cmd_id == 590) {
+			max_tries = 18;
+			max_ms = 3000ULL;
+		}
+
+		if (c->tries >= max_tries || (c->first_tx_ms > 0 && now >= c->first_tx_ms + max_ms)) {
+			/* Give up on this command and advance; fail-fast if $PAIR392 never got an ACK */
+			int exhausted_id = c->cmd_id;
+
+			pair_queue_pop(app);
+			if (exhausted_id == 392 && app->st.jam_scanning && !app->st.jam_got_hdr) {
+				app->st.jam_scanning = 0;
+				app->st.jam_want_scan = 0;
+				app->st.jam_got_hdr = 0;
+				app->st.jam_err = 1;
+				app->st.dirty = 1;
+				if (app->st.jam_continuous)
+					schedule_next_jam_band(app, now);
+				else if (app->st.jam_in_scan_mode)
+					pair_queue_exit_jam_scan(app, now);
+				return;
+			}
+			if (exhausted_id == 590) {
+				app->agnss_time_ack = -2;
+				snprintf(app->agnss_last_error, sizeof(app->agnss_last_error),
+					 "PAIR590 timeout");
+				app->st.dirty = 1;
+				continue;
+			}
+			if (exhausted_id == 600) {
+				app->agnss_loc_ack = -2;
+				app->agnss_loc_supported = 0;
+				if (app->agnss_time_ack != 0)
+					snprintf(app->agnss_last_error, sizeof(app->agnss_last_error),
+						 "PAIR600 timeout");
+				app->st.dirty = 1;
+				continue;
+			}
+			return;
+		}
+		if (!pair_prepare_cmd_tx(app, c, now)) {
+			pair_queue_pop(app);
+			continue;
+		}
+		if (c->tries > 0 && now < c->last_tx_ms + 180)
+			return;
+		char pkt[128];
+		size_t n = format_pair_pkt(c->body, pkt, sizeof(pkt));
+
+		if (n > 0) {
+			ssize_t w = write(app->uart_fd, pkt, n);
+
+			if (w > 0)
+				app->uart_tx_bytes += (uint64_t)w;
+		}
+		if (c->first_tx_ms == 0)
+			c->first_tx_ms = now;
+		c->tries++;
+		c->last_tx_ms = now;
 		return;
 	}
-	if (c->tries > 0 && now < c->last_tx_ms + 180)
-		return;
-	char pkt[96];
-	size_t n = format_pair_pkt(c->body, pkt, sizeof(pkt));
-
-	if (n > 0) {
-		ssize_t w = write(app->uart_fd, pkt, n);
-
-		if (w > 0)
-			app->uart_tx_bytes += (uint64_t)w;
-	}
-	if (c->first_tx_ms == 0)
-		c->first_tx_ms = now;
-	c->tries++;
-	c->last_tx_ms = now;
 }
 
 /* AG3352Q sleeps UART0 RX between 1 Hz bursts and opens a narrow RX window right when
@@ -833,25 +1175,32 @@ static void pair_queue_kick_on_rx(struct gpsd_app *app, uint64_t now)
 	if (app->pq_hold_until_ms && now < app->pq_hold_until_ms)
 		return;
 	app->pq_hold_until_ms = 0;
-	struct pair_cmd *c = &app->pq[app->pq_head];
+	while (app->pq_count > 0) {
+		struct pair_cmd *c = &app->pq[app->pq_head];
 
-	if (c->tries > 0 && c->last_tx_ms >= now)
-		return; /* Already transmitted on this wake burst (e.g., via gnss_feed callback) */
-	char pkt[96];
-	size_t n = format_pair_pkt(c->body, pkt, sizeof(pkt));
+		if (c->tries > 0 && c->last_tx_ms >= now)
+			return; /* Already transmitted on this wake burst (e.g., via gnss_feed callback) */
+		if (!pair_prepare_cmd_tx(app, c, now)) {
+			pair_queue_pop(app);
+			continue;
+		}
+		char pkt[128];
+		size_t n = format_pair_pkt(c->body, pkt, sizeof(pkt));
 
-	if (n > 0) {
-		ssize_t w = write(app->uart_fd, pkt, n);
+		if (n > 0) {
+			ssize_t w = write(app->uart_fd, pkt, n);
 
-		if (w > 0)
-			app->uart_tx_bytes += (uint64_t)w;
+			if (w > 0)
+				app->uart_tx_bytes += (uint64_t)w;
+		}
+		if (c->first_tx_ms == 0)
+			c->first_tx_ms = now;
+		if (c->tries == 0)
+			c->tries = 1;
+		c->last_tx_ms = now;
+		app->uart_last_kick_ms = now;
+		return;
 	}
-	if (c->first_tx_ms == 0)
-		c->first_tx_ms = now;
-	if (c->tries == 0)
-		c->tries = 1;
-	c->last_tx_ms = now;
-	app->uart_last_kick_ms = now;
 }
 
 /* Restore WAAS ON and RTCM3 OFF on clean shutdown so RTK raw stream stops with the service. */
@@ -1344,11 +1693,11 @@ static int is_loopback_ipv4_str(const char *ip)
 	return (h & 0xff000000u) == 0x7f000000u;
 }
 
-/* Strictly validate an IPv4[:port] RTK base endpoint.
+/* Strictly validate an IPv4[:port] endpoint.
  * Rejects 0.0.0.0/8, multicast 224.0.0.0/4, broadcast/reserved 240.0.0.0/4,
  * and loopback 127.0.0.0/8 unless allow_loopback != 0. */
-static int parse_rtk_base_endpoint(const char *spec, int allow_loopback,
-				   char *ip_out, size_t ip_cap, int *port_out)
+static int parse_ipv4_endpoint(const char *spec, int default_port, int allow_loopback,
+			       char *ip_out, size_t ip_cap, int *port_out)
 {
 	if (!spec || !spec[0] || !ip_out || ip_cap < 16 || !port_out)
 		return -1;
@@ -1358,7 +1707,7 @@ static int parse_rtk_base_endpoint(const char *spec, int allow_loopback,
 		return -1;
 	snprintf(tmp, sizeof(tmp), "%s", spec);
 
-	int port = 57020;
+	int port = default_port;
 	char *colon = strchr(tmp, ':');
 
 	if (colon) {
@@ -1392,6 +1741,12 @@ static int parse_rtk_base_endpoint(const char *spec, int allow_loopback,
 		 (unsigned)((h >> 8) & 0xffu), (unsigned)(h & 0xffu));
 	*port_out = port;
 	return 0;
+}
+
+static int parse_rtk_base_endpoint(const char *spec, int allow_loopback,
+				   char *ip_out, size_t ip_cap, int *port_out)
+{
+	return parse_ipv4_endpoint(spec, 57020, allow_loopback, ip_out, ip_cap, port_out);
 }
 
 /* Depth-aware top-level key lookup inside a JSON object starting at '{'. */
@@ -1494,6 +1849,74 @@ static int json_obj_int(const char *obj, const char *key, int *out)
 	if (!end || end == p)
 		return 0;
 	*out = (int)v;
+	return 1;
+}
+
+static int json_obj_is_complete(const char *obj)
+{
+	if (!obj)
+		return 0;
+	const char *p = obj;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	if (*p != '{')
+		return 0;
+	int depth = 0, in_str = 0;
+
+	while (*p) {
+		if (in_str) {
+			if (*p == '\\' && p[1]) {
+				p += 2;
+				continue;
+			}
+			if (*p == '"')
+				in_str = 0;
+		} else {
+			if (*p == '"') {
+				in_str = 1;
+			} else if (*p == '{') {
+				depth++;
+			} else if (*p == '}') {
+				depth--;
+				if (depth == 0)
+					return 1;
+			}
+		}
+		p++;
+	}
+	return 0;
+}
+
+static int json_obj_int64(const char *obj, const char *key, int64_t *out)
+{
+	const char *p = json_obj_find(obj, key);
+
+	if (!p || !out || (*p != '-' && !isdigit((unsigned char)*p)))
+		return 0;
+	char *end = NULL;
+
+	errno = 0;
+	long long v = strtoll(p, &end, 10);
+
+	if (!end || end == p || errno == ERANGE)
+		return 0;
+	*out = (int64_t)v;
+	return 1;
+}
+
+static int json_obj_double(const char *obj, const char *key, double *out)
+{
+	const char *p = json_obj_find(obj, key);
+
+	if (!p || !out || (*p != '-' && *p != '+' && !isdigit((unsigned char)*p)))
+		return 0;
+	char *end = NULL;
+	double v = strtod(p, &end);
+
+	if (!end || end == p || !isfinite(v))
+		return 0;
+	*out = v;
 	return 1;
 }
 
@@ -1848,6 +2271,842 @@ static void rtk_sync_and_tick(struct gpsd_app *app, uint64_t now)
 	rtk_sync_scope(app, now);
 }
 
+/* ---- Automatic Mesh A-GNSS Time & Position Aiding ($PAIR590 + $PAIR600) ---- */
+static void agnss_http_close(struct gpsd_app *app)
+{
+	if (app->agnss_fd >= 0) {
+		close(app->agnss_fd);
+		app->agnss_fd = -1;
+	}
+	free(app->agnss_resp);
+	app->agnss_resp = NULL;
+	app->agnss_resp_len = 0;
+	app->agnss_resp_truncated = 0;
+	app->agnss_http_phase = AGNSS_HTTP_IDLE;
+	app->agnss_req_len = 0;
+	app->agnss_req_sent = 0;
+	app->agnss_phase_start_ms = 0;
+	app->agnss_req_sent_ms = 0;
+}
+
+static void agnss_add_candidate(struct gpsd_app *app, const char *node_id,
+				const char *ip, int port)
+{
+	if (!ip || !ip[0] || port < 1 || port > 65535 || app->agnss_cand_count >= AGNSS_MAX_PEERS)
+		return;
+	for (int i = 0; i < app->agnss_cand_count; i++) {
+		if (app->agnss_candidates[i].port == port &&
+		    strcmp(app->agnss_candidates[i].ip, ip) == 0)
+			return;
+	}
+	struct agnss_peer *dst = &app->agnss_candidates[app->agnss_cand_count++];
+
+	snprintf(dst->node_id, sizeof(dst->node_id), "%.31s",
+		 (node_id && node_id[0]) ? node_id : "mesh-peer");
+	snprintf(dst->ip, sizeof(dst->ip), "%.63s", ip);
+	dst->port = port;
+}
+
+static void agnss_build_candidates(struct gpsd_app *app, const char *manual_ip, int manual_port)
+{
+	app->agnss_cand_count = 0;
+	app->agnss_cand_idx = 0;
+
+	if (manual_ip && manual_ip[0] && manual_port > 0) {
+		agnss_add_candidate(app, "manual", manual_ip, manual_port);
+		return;
+	}
+	if (app->agnss_cli_ip[0] && app->agnss_cli_port > 0) {
+		agnss_add_candidate(app, "cli-peer", app->agnss_cli_ip, app->agnss_cli_port);
+		if (!app->mesh_state_path[0])
+			return;
+	}
+
+	int allow_lb = app->agnss_allow_loopback || app->rtk_allow_loopback;
+
+	/* Source A: active RTK Base fast path (prioritize its HTTP :57019) */
+	if (app->rtk_enabled && app->rtk_target_ip[0]) {
+		char clean_ip[64];
+		int clean_port = 57019;
+
+		if (parse_ipv4_endpoint(app->rtk_target_ip, 57019, allow_lb,
+					clean_ip, sizeof(clean_ip), &clean_port) == 0) {
+			agnss_add_candidate(app,
+					    app->rtk_target_node[0] ? app->rtk_target_node : "rtk-base",
+					    clean_ip, 57019);
+		}
+	}
+
+	/* Source B: mesh state peers[] (and rtk.base_ip if advertised) */
+	const char *paths[2] = { NULL, NULL };
+	int npaths = 0;
+
+	if (app->mesh_state_path[0]) {
+		paths[npaths++] = app->mesh_state_path;
+	} else {
+		paths[npaths++] = "/run/w1700k-mesh/state.json";
+		paths[npaths++] = "/tmp/w1700k-mesh-state.json";
+	}
+	FILE *f = NULL;
+
+	for (int i = 0; i < npaths && !f; i++)
+		f = fopen(paths[i], "r");
+	if (!f)
+		return;
+
+	char *buf = malloc(32768);
+
+	if (!buf) {
+		fclose(f);
+		return;
+	}
+	size_t n = fread(buf, 1, 32767, f);
+
+	fclose(f);
+	buf[n] = '\0';
+	if (n < 2) {
+		free(buf);
+		return;
+	}
+
+	char self_id[32] = "";
+	char self_ip[64] = "";
+	int self_http_port = app->bound_http_port > 0 ? app->bound_http_port : app->http_port;
+	const char *self_obj = json_obj_find(buf, "self");
+
+	if (self_obj && *self_obj == '{') {
+		(void)json_obj_str(self_obj, "node_id", self_id, sizeof(self_id));
+		(void)json_obj_str(self_obj, "ip", self_ip, sizeof(self_ip));
+	}
+
+	const char *rtk_obj = json_obj_find(buf, "rtk");
+
+	if (rtk_obj && *rtk_obj == '{') {
+		int rtk_en = 0;
+
+		if (json_obj_bool(rtk_obj, "enabled", &rtk_en) && rtk_en) {
+			char bid[32] = "";
+			char bip[64] = "";
+			int bport = 57019;
+
+			if (!json_obj_str(rtk_obj, "base_node_id", bid, sizeof(bid)) || !bid[0])
+				(void)json_obj_str(rtk_obj, "auto_base_node_id", bid, sizeof(bid));
+			(void)json_obj_str(rtk_obj, "base_ip", bip, sizeof(bip));
+			(void)json_obj_int(rtk_obj, "gps_port", &bport);
+			if (bport < 1 || bport > 65535)
+				bport = 57019;
+			if (bip[0]) {
+				char clean_ip[64];
+				int clean_port = bport;
+
+				if (parse_ipv4_endpoint(bip, bport, allow_lb,
+							clean_ip, sizeof(clean_ip), &clean_port) == 0) {
+					int is_self = (self_id[0] && bid[0] && strcmp(bid, self_id) == 0) ||
+						      (self_ip[0] && strcmp(clean_ip, self_ip) == 0 &&
+						       clean_port == self_http_port);
+					if (!is_self)
+						agnss_add_candidate(app, bid[0] ? bid : "mesh-base",
+								    clean_ip, clean_port);
+				}
+			}
+		}
+	}
+
+	const char *peers_arr = json_obj_find(buf, "peers");
+
+	if (peers_arr && *peers_arr == '[') {
+		struct agnss_peer prio[AGNSS_MAX_PEERS];
+		struct agnss_peer rest[AGNSS_MAX_PEERS];
+		int n_prio = 0, n_rest = 0;
+		const char *p = peers_arr + 1;
+
+		while (*p) {
+			while (*p && *p != '{' && *p != ']')
+				p++;
+			if (*p != '{')
+				break;
+			const char *obj_start = p;
+			int depth = 0, in_str = 0;
+
+			while (*p) {
+				if (in_str && *p == '\\' && p[1]) {
+					p += 2;
+					continue;
+				}
+				if (*p == '"')
+					in_str = !in_str;
+				else if (!in_str) {
+					if (*p == '{')
+						depth++;
+					else if (*p == '}') {
+						depth--;
+						if (depth == 0) {
+							p++;
+							break;
+						}
+					}
+				}
+				p++;
+			}
+			int paired = 0, online = 0, rtk_act = 0;
+			char pid[32] = "", pip[64] = "";
+			int gport = 57019;
+
+			if (!json_obj_bool(obj_start, "online", &online) || !online)
+				continue;
+			if (!json_obj_bool(obj_start, "paired", &paired) || !paired)
+				continue;
+			if (!json_obj_str(obj_start, "ip", pip, sizeof(pip)) || !pip[0])
+				continue;
+			(void)json_obj_str(obj_start, "node_id", pid, sizeof(pid));
+			(void)json_obj_bool(obj_start, "rtk_base_active", &rtk_act);
+			if (json_obj_int(obj_start, "gps_port", &gport)) {
+				if (gport < 1 || gport > 65535)
+					gport = 57019;
+			}
+			char clean_ip[64];
+			int clean_port = gport;
+
+			if (parse_ipv4_endpoint(pip, gport, allow_lb,
+						clean_ip, sizeof(clean_ip), &clean_port) != 0)
+				continue;
+			int is_self = (self_id[0] && pid[0] && strcmp(pid, self_id) == 0) ||
+				      (self_ip[0] && strcmp(clean_ip, self_ip) == 0 &&
+				       clean_port == self_http_port);
+			if (is_self)
+				continue;
+			double plat = 0.0, plon = 0.0;
+			int has_gps = json_obj_double(obj_start, "lat", &plat) &&
+				      json_obj_double(obj_start, "lon", &plon);
+			struct agnss_peer *dst = NULL;
+
+			if ((rtk_act || has_gps) && n_prio < AGNSS_MAX_PEERS)
+				dst = &prio[n_prio++];
+			else if (n_rest < AGNSS_MAX_PEERS)
+				dst = &rest[n_rest++];
+			if (dst) {
+				snprintf(dst->node_id, sizeof(dst->node_id), "%.31s",
+					 pid[0] ? pid : "mesh-peer");
+				snprintf(dst->ip, sizeof(dst->ip), "%.63s", clean_ip);
+				dst->port = clean_port;
+			}
+		}
+		if (n_prio > 0) {
+			int off = app->agnss_peer_cursor % n_prio;
+
+			for (int i = 0; i < n_prio; i++) {
+				struct agnss_peer *it = &prio[(off + i) % n_prio];
+
+				agnss_add_candidate(app, it->node_id, it->ip, it->port);
+			}
+		}
+		if (n_rest > 0) {
+			int off = app->agnss_peer_cursor % n_rest;
+
+			for (int i = 0; i < n_rest; i++) {
+				struct agnss_peer *it = &rest[(off + i) % n_rest];
+
+				agnss_add_candidate(app, it->node_id, it->ip, it->port);
+			}
+		}
+		if (n_prio > 0 || n_rest > 0)
+			app->agnss_peer_cursor++;
+	}
+	free(buf);
+}
+
+static int agnss_inject(struct gpsd_app *app, uint64_t now, int is_auto,
+			const char *src_node, const char *src_ip,
+			int64_t utc_ms, uint64_t fetch_mono_ms,
+			int have_pos, double lat, double lon, double alt)
+{
+	if (app->uart_fd < 0 || !app->uart_writable)
+		return 0;
+	if (is_auto && app->st.have_fix)
+		return 0;
+	if (!agnss_utc_ms_valid(utc_ms))
+		return 0;
+	int need_slots = (have_pos && app->agnss_loc_supported) ? 2 : 1;
+
+	if (app->pq_count + need_slots > PAIR_Q_MAX) {
+		snprintf(app->agnss_last_error, sizeof(app->agnss_last_error), "PAIR queue full");
+		return 0;
+	}
+
+	int64_t adj_ms = utc_ms;
+
+	if (fetch_mono_ms > 0 && now >= fetch_mono_ms && now - fetch_mono_ms < 15000ULL)
+		adj_ms += (int64_t)(now - fetch_mono_ms);
+	char body590[96];
+
+	if (!agnss_format_pair590(adj_ms, body590, sizeof(body590)))
+		return 0;
+
+	app->agnss_inject_utc_ms = utc_ms;
+	app->agnss_inject_mono_ms = (fetch_mono_ms > 0 && fetch_mono_ms <= now) ? fetch_mono_ms : now;
+	app->agnss_time_ack = -1;
+	snprintf(app->agnss_source_node, sizeof(app->agnss_source_node), "%.31s",
+		 (src_node && src_node[0]) ? src_node : "peer");
+	snprintf(app->agnss_source_ip, sizeof(app->agnss_source_ip), "%.63s",
+		 (src_ip && src_ip[0]) ? src_ip : "");
+	app->agnss_last_error[0] = '\0';
+
+	pair_queue_push_ex(app, 590, body590, is_auto);
+	if (have_pos && app->agnss_loc_supported &&
+	    isfinite(lat) && isfinite(lon) && isfinite(alt) &&
+	    lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 &&
+	    alt >= -1000.0 && alt <= 20000.0) {
+		char body600[96];
+		int n6 = snprintf(body600, sizeof(body600),
+				  "PAIR600,%.6f,%.6f,%.1f,50.0,50.0,0.0,100.0",
+				  lat, lon, alt);
+
+		if (n6 > 0 && (size_t)n6 < sizeof(body600)) {
+			app->agnss_loc_ack = -1;
+			pair_queue_push_ex(app, 600, body600, is_auto);
+		}
+	}
+
+	app->agnss_injected_count++;
+	if (is_auto)
+		app->agnss_auto_count++;
+	app->agnss_last_inject_ms = now;
+	app->agnss_next_try_ms = now + AGNSS_INJECT_COOLDOWN_MS;
+	snprintf(app->agnss_state, sizeof(app->agnss_state), "injected");
+	app->st.dirty = 1;
+	pair_queue_tick(app, now);
+	return 1;
+}
+
+static void agnss_finish_sweep_failed(struct gpsd_app *app, uint64_t now, const char *reason)
+{
+	agnss_http_close(app);
+	app->agnss_manual_req = 0;
+	app->agnss_last_sweep_ms = now;
+	app->agnss_next_try_ms = now + AGNSS_NO_PEER_RETRY_MS;
+	snprintf(app->agnss_state, sizeof(app->agnss_state), "no_peer");
+	snprintf(app->agnss_last_error, sizeof(app->agnss_last_error), "%.95s",
+		 (reason && reason[0]) ? reason : "no fixed peer");
+	app->st.dirty = 1;
+}
+
+static int agnss_connect_candidate(struct gpsd_app *app, uint64_t now, int fallback_status,
+				   char *err_out, size_t err_cap)
+{
+	if (app->agnss_cand_idx < 0 || app->agnss_cand_idx >= app->agnss_cand_count) {
+		snprintf(err_out, err_cap, "no mesh peers");
+		return 0;
+	}
+	const struct agnss_peer *peer = &app->agnss_candidates[app->agnss_cand_idx];
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)peer->port);
+	if (inet_pton(AF_INET, peer->ip, &sa.sin_addr) != 1) {
+		snprintf(err_out, err_cap, "invalid peer IP");
+		return 0;
+	}
+
+	char *rbuf = malloc(AGNSS_HTTP_BUF_MAX + 1);
+
+	if (!rbuf) {
+		snprintf(err_out, err_cap, "oom");
+		return 0;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0) {
+		snprintf(err_out, err_cap, "%.90s", strerror(errno));
+		free(rbuf);
+		return 0;
+	}
+	int one = 1;
+
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+	const char *path = fallback_status ? "/api/status" : "/api/aiding";
+	int rlen = snprintf(app->agnss_req, sizeof(app->agnss_req),
+			    "GET %s HTTP/1.0\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+			    path, peer->ip, peer->port);
+	if (rlen <= 0 || (size_t)rlen >= sizeof(app->agnss_req)) {
+		snprintf(err_out, err_cap, "request format error");
+		close(fd);
+		free(rbuf);
+		return 0;
+	}
+
+	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+
+	if (rc == 0) {
+		app->agnss_fd = fd;
+		app->agnss_resp = rbuf;
+		app->agnss_resp_len = 0;
+		app->agnss_resp_truncated = 0;
+		app->agnss_fallback_status = fallback_status;
+		app->agnss_req_len = (size_t)rlen;
+		app->agnss_req_sent = 0;
+		app->agnss_http_phase = AGNSS_HTTP_SENDING;
+		app->agnss_phase_start_ms = now;
+		app->agnss_req_sent_ms = 0;
+		return 1;
+	}
+	if (errno == EINPROGRESS) {
+		app->agnss_fd = fd;
+		app->agnss_resp = rbuf;
+		app->agnss_resp_len = 0;
+		app->agnss_resp_truncated = 0;
+		app->agnss_fallback_status = fallback_status;
+		app->agnss_req_len = (size_t)rlen;
+		app->agnss_req_sent = 0;
+		app->agnss_http_phase = AGNSS_HTTP_CONNECTING;
+		app->agnss_phase_start_ms = now;
+		app->agnss_req_sent_ms = 0;
+		return 1;
+	}
+	snprintf(err_out, err_cap, "%.90s", strerror(errno));
+	close(fd);
+	free(rbuf);
+	return 0;
+}
+
+static void agnss_try_candidates(struct gpsd_app *app, uint64_t now, int fallback_status,
+				 const char *prev_err)
+{
+	char last_err[96];
+
+	snprintf(last_err, sizeof(last_err), "%.95s", (prev_err && prev_err[0]) ? prev_err : "no fixed peer");
+	while (app->agnss_cand_idx < app->agnss_cand_count) {
+		if (agnss_connect_candidate(app, now, fallback_status, last_err, sizeof(last_err))) {
+			snprintf(app->agnss_state, sizeof(app->agnss_state), "fetching");
+			app->st.dirty = 1;
+			return;
+		}
+		fallback_status = 0;
+		app->agnss_cand_idx++;
+	}
+	agnss_finish_sweep_failed(app, now, last_err);
+}
+
+static void agnss_start_sweep(struct gpsd_app *app, uint64_t now, int is_manual,
+			      const char *manual_ip, int manual_port)
+{
+	agnss_http_close(app);
+	app->agnss_manual_req = is_manual ? 1 : 0;
+	app->agnss_last_error[0] = '\0';
+	agnss_build_candidates(app, manual_ip, manual_port);
+	if (app->agnss_cand_count <= 0) {
+		agnss_finish_sweep_failed(app, now, "no mesh peers");
+		return;
+	}
+	agnss_try_candidates(app, now, 0, "no mesh peers");
+}
+
+#define AGNSS_PARSE_FAIL       0
+#define AGNSS_PARSE_OK         1
+#define AGNSS_PARSE_TRY_STATUS 2
+
+static int agnss_parse_http_response(const struct gpsd_app *app,
+				     int64_t *utc_ms_out, int *have_pos_out,
+				     double *lat_out, double *lon_out, double *alt_out,
+				     char *err_out, size_t err_cap)
+{
+	const char *resp = app->agnss_resp;
+
+	if (!resp || app->agnss_resp_len < 12) {
+		snprintf(err_out, err_cap, "empty peer response");
+		return AGNSS_PARSE_FAIL;
+	}
+	if (strncmp(resp, "HTTP/1.", 7) != 0) {
+		snprintf(err_out, err_cap, "bad HTTP status line");
+		return AGNSS_PARSE_FAIL;
+	}
+	const char *sp = strchr(resp, ' ');
+
+	if (!sp) {
+		snprintf(err_out, err_cap, "malformed HTTP status");
+		return AGNSS_PARSE_FAIL;
+	}
+	while (*sp == ' ')
+		sp++;
+	int code = atoi(sp);
+
+	if (code == 404 && !app->agnss_fallback_status)
+		return AGNSS_PARSE_TRY_STATUS;
+	if (code != 200) {
+		snprintf(err_out, err_cap, "HTTP %d", code);
+		return AGNSS_PARSE_FAIL;
+	}
+
+	const char *body = strstr(resp, "\r\n\r\n");
+
+	if (body) {
+		body += 4;
+	} else {
+		body = strstr(resp, "\n\n");
+		if (!body) {
+			snprintf(err_out, err_cap, "missing HTTP body");
+			return AGNSS_PARSE_FAIL;
+		}
+		body += 2;
+	}
+	while (*body && isspace((unsigned char)*body))
+		body++;
+	if (*body != '{') {
+		snprintf(err_out, err_cap, "non-JSON peer body");
+		return AGNSS_PARSE_FAIL;
+	}
+
+	int valid = 0;
+	int64_t utc_ms = 0;
+	double lat = 0.0, lon = 0.0, alt = 0.0;
+	int have_pos = 0;
+
+	if (!app->agnss_fallback_status) {
+		/* /api/aiding (~180 B): reject truncated or incomplete JSON */
+		if (app->agnss_resp_truncated || !json_obj_is_complete(body)) {
+			snprintf(err_out, err_cap, "truncated /api/aiding");
+			return AGNSS_PARSE_FAIL;
+		}
+		if (!json_obj_bool(body, "valid", &valid) || !valid) {
+			snprintf(err_out, err_cap, "peer has no fix");
+			return AGNSS_PARSE_FAIL;
+		}
+		if (!json_obj_int64(body, "utc_epoch_ms", &utc_ms) || !agnss_utc_ms_valid(utc_ms)) {
+			char ds[16] = "", ts[24] = "";
+
+			if (!json_obj_str(body, "utc_date", ds, sizeof(ds)) ||
+			    !json_obj_str(body, "utc_time", ts, sizeof(ts)) ||
+			    !agnss_parse_iso_utc(ds, ts, &utc_ms)) {
+				snprintf(err_out, err_cap, "invalid peer UTC");
+				return AGNSS_PARSE_FAIL;
+			}
+		}
+		if (!json_obj_double(body, "lat", &lat) || !json_obj_double(body, "lon", &lon) ||
+		    lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+			snprintf(err_out, err_cap, "invalid peer coords");
+			return AGNSS_PARSE_FAIL;
+		}
+		if (!json_obj_double(body, "alt_ellip", &alt) && !json_obj_double(body, "alt_msl", &alt))
+			alt = 0.0;
+		if (alt < -1000.0 || alt > 20000.0) {
+			snprintf(err_out, err_cap, "invalid peer altitude");
+			return AGNSS_PARSE_FAIL;
+		}
+		have_pos = 1;
+	} else {
+		/* Fallback /api/status: may exceed 32 KiB, so verify "fix":{...} itself is complete */
+		const char *fix_obj = json_obj_find(body, "fix");
+
+		if (!fix_obj || *fix_obj != '{' || !json_obj_is_complete(fix_obj)) {
+			snprintf(err_out, err_cap, "incomplete /api/status fix");
+			return AGNSS_PARSE_FAIL;
+		}
+		if (!json_obj_bool(fix_obj, "valid", &valid) || !valid) {
+			snprintf(err_out, err_cap, "peer has no fix");
+			return AGNSS_PARSE_FAIL;
+		}
+		int64_t age_ms = -1;
+
+		if (!json_obj_int64(fix_obj, "age_ms", &age_ms) ||
+		    age_ms < 0 || age_ms >= (int64_t)AGNSS_FRESH_MAX_MS) {
+			snprintf(err_out, err_cap, "peer fix stale");
+			return AGNSS_PARSE_FAIL;
+		}
+		char ds[16] = "", ts[24] = "";
+
+		if (!json_obj_str(fix_obj, "utc_date", ds, sizeof(ds)) ||
+		    !json_obj_str(fix_obj, "utc_time", ts, sizeof(ts)) ||
+		    !agnss_parse_iso_utc(ds, ts, &utc_ms)) {
+			snprintf(err_out, err_cap, "invalid peer status UTC");
+			return AGNSS_PARSE_FAIL;
+		}
+		utc_ms += age_ms;
+		if (!agnss_utc_ms_valid(utc_ms)) {
+			snprintf(err_out, err_cap, "peer UTC out of range");
+			return AGNSS_PARSE_FAIL;
+		}
+		if (!json_obj_double(fix_obj, "lat", &lat) || !json_obj_double(fix_obj, "lon", &lon) ||
+		    lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+			snprintf(err_out, err_cap, "invalid peer coords");
+			return AGNSS_PARSE_FAIL;
+		}
+		if (!json_obj_double(fix_obj, "alt_ellip", &alt) &&
+		    !json_obj_double(fix_obj, "alt_msl", &alt))
+			alt = 0.0;
+		if (alt < -1000.0 || alt > 20000.0) {
+			snprintf(err_out, err_cap, "invalid peer altitude");
+			return AGNSS_PARSE_FAIL;
+		}
+		have_pos = 1;
+	}
+
+	*utc_ms_out = utc_ms;
+	*have_pos_out = have_pos;
+	*lat_out = lat;
+	*lon_out = lon;
+	*alt_out = alt;
+	return AGNSS_PARSE_OK;
+}
+
+static void agnss_finalize_http_resp(struct gpsd_app *app, uint64_t now)
+{
+	if (!app->agnss_resp) {
+		agnss_http_close(app);
+		app->agnss_cand_idx++;
+		agnss_try_candidates(app, now, 0, "empty response");
+		return;
+	}
+	app->agnss_resp[app->agnss_resp_len] = '\0';
+
+	int64_t utc_ms = 0;
+	int have_pos = 0;
+	double lat = 0.0, lon = 0.0, alt = 0.0;
+	char err[96] = "";
+	int pr = agnss_parse_http_response(app, &utc_ms, &have_pos, &lat, &lon, &alt,
+					   err, sizeof(err));
+	int is_manual = app->agnss_manual_req;
+	uint64_t sent_ms = app->agnss_req_sent_ms;
+	struct agnss_peer peer;
+
+	memset(&peer, 0, sizeof(peer));
+	if (app->agnss_cand_idx >= 0 && app->agnss_cand_idx < app->agnss_cand_count)
+		peer = app->agnss_candidates[app->agnss_cand_idx];
+
+	agnss_http_close(app);
+
+	if (pr == AGNSS_PARSE_TRY_STATUS) {
+		agnss_try_candidates(app, now, 1, "aiding 404");
+		return;
+	}
+	if (pr == AGNSS_PARSE_OK) {
+		app->agnss_manual_req = 0;
+		app->agnss_last_sweep_ms = now;
+		if (!is_manual && app->st.have_fix) {
+			snprintf(app->agnss_state, sizeof(app->agnss_state), "idle");
+			app->st.dirty = 1;
+			return;
+		}
+		uint64_t fetch_mono_ms = now;
+
+		if (sent_ms > 0 && sent_ms <= now)
+			fetch_mono_ms = sent_ms + (now - sent_ms) / 2;
+		if (!agnss_inject(app, now, !is_manual, peer.node_id, peer.ip,
+				  utc_ms, fetch_mono_ms, have_pos, lat, lon, alt))
+			agnss_finish_sweep_failed(app, now, app->agnss_last_error[0]
+							    ? app->agnss_last_error : "inject failed");
+		return;
+	}
+	app->agnss_cand_idx++;
+	agnss_try_candidates(app, now, 0, err);
+}
+
+static void agnss_handle_http_event(struct gpsd_app *app, short revents, uint64_t now)
+{
+	if (app->agnss_fd < 0 || app->agnss_http_phase == AGNSS_HTTP_IDLE)
+		return;
+
+	if (app->agnss_http_phase == AGNSS_HTTP_CONNECTING) {
+		int err = 0;
+		socklen_t elen = sizeof(err);
+
+		if (getsockopt(app->agnss_fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+			char msg[96];
+
+			snprintf(msg, sizeof(msg), "%.90s", err ? strerror(err) : "connect failed");
+			agnss_http_close(app);
+			app->agnss_cand_idx++;
+			agnss_try_candidates(app, now, 0, msg);
+			return;
+		}
+		app->agnss_http_phase = AGNSS_HTTP_SENDING;
+	}
+
+	if (app->agnss_http_phase == AGNSS_HTTP_SENDING) {
+		if ((revents & POLLERR) && !(revents & POLLOUT)) {
+			agnss_http_close(app);
+			app->agnss_cand_idx++;
+			agnss_try_candidates(app, now, 0, "send error");
+			return;
+		}
+		while (app->agnss_req_sent < app->agnss_req_len) {
+			ssize_t n = send(app->agnss_fd,
+					 app->agnss_req + app->agnss_req_sent,
+					 app->agnss_req_len - app->agnss_req_sent,
+					 MSG_NOSIGNAL | MSG_DONTWAIT);
+			if (n > 0) {
+				app->agnss_req_sent += (size_t)n;
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				return;
+			char msg[96];
+
+			snprintf(msg, sizeof(msg), "%.90s", n < 0 ? strerror(errno) : "send closed");
+			agnss_http_close(app);
+			app->agnss_cand_idx++;
+			agnss_try_candidates(app, now, 0, msg);
+			return;
+		}
+		app->agnss_req_sent_ms = now;
+		app->agnss_http_phase = AGNSS_HTTP_RECVING;
+		return;
+	}
+
+	if (app->agnss_http_phase == AGNSS_HTTP_RECVING) {
+		for (;;) {
+			if (app->agnss_resp_len >= AGNSS_HTTP_BUF_MAX) {
+				app->agnss_resp_truncated = 1;
+				agnss_finalize_http_resp(app, now);
+				return;
+			}
+			ssize_t n = recv(app->agnss_fd,
+					 app->agnss_resp + app->agnss_resp_len,
+					 AGNSS_HTTP_BUF_MAX - app->agnss_resp_len,
+					 MSG_DONTWAIT);
+			if (n > 0) {
+				app->agnss_resp_len += (size_t)n;
+				continue;
+			}
+			if (n == 0) {
+				agnss_finalize_http_resp(app, now);
+				return;
+			}
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				if (revents & POLLHUP) {
+					agnss_finalize_http_resp(app, now);
+				} else if (revents & POLLERR) {
+					agnss_http_close(app);
+					app->agnss_cand_idx++;
+					agnss_try_candidates(app, now, 0, "recv error");
+				}
+				return;
+			}
+			char msg[96];
+
+			snprintf(msg, sizeof(msg), "%.90s", strerror(errno));
+			agnss_http_close(app);
+			app->agnss_cand_idx++;
+			agnss_try_candidates(app, now, 0, msg);
+			return;
+		}
+	}
+}
+
+static void on_pair010(void *ctx, int type, int sys, int wn, int tow)
+{
+	struct gpsd_app *app = (struct gpsd_app *)ctx;
+
+	(void)type;
+	(void)sys;
+	(void)wn;
+	(void)tow;
+	if (!app || !app->agnss_enabled || app->st.have_fix)
+		return;
+	app->agnss_pair010_pending = 1;
+}
+
+static void agnss_tick(struct gpsd_app *app, uint64_t now)
+{
+	/* Detect fix loss (1 -> 0) to reset per-episode auto-injection cap */
+	if (app->agnss_prev_have_fix && !app->st.have_fix) {
+		app->agnss_auto_count = 0;
+		app->agnss_next_try_ms = now + AGNSS_UART_INIT_DELAY_MS;
+	}
+	app->agnss_prev_have_fix = app->st.have_fix ? 1 : 0;
+
+	/* Abort in-flight auto HTTP fetch immediately if receiver acquired a fix */
+	if (app->agnss_http_phase != AGNSS_HTTP_IDLE) {
+		if (!app->agnss_manual_req && app->st.have_fix) {
+			agnss_http_close(app);
+			snprintf(app->agnss_state, sizeof(app->agnss_state), "idle");
+			app->st.dirty = 1;
+			return;
+		}
+		uint64_t lim = (app->agnss_http_phase == AGNSS_HTTP_CONNECTING)
+			       ? AGNSS_CONNECT_TIMEOUT_MS : AGNSS_IO_TIMEOUT_MS;
+
+		if (app->agnss_phase_start_ms > 0 && now >= app->agnss_phase_start_ms + lim) {
+			const char *reason = (app->agnss_http_phase == AGNSS_HTTP_CONNECTING)
+					     ? "connect timeout" : "HTTP timeout";
+
+			agnss_http_close(app);
+			app->agnss_cand_idx++;
+			agnss_try_candidates(app, now, 0, reason);
+		}
+		return;
+	}
+
+	if (!app->agnss_enabled || app->st.have_fix) {
+		app->agnss_pair010_pending = 0;
+		return;
+	}
+	if (app->uart_fd < 0 || !app->uart_writable)
+		return;
+	int jam_busy = app->st.jam_scanning || app->st.jam_continuous ||
+		       app->st.jam_in_scan_mode || app->st.jam_want_scan;
+
+	if (jam_busy || app->pq_count > 0 || app->pq_hold_until_ms > now)
+		return;
+	if (app->agnss_auto_count >= AGNSS_MAX_AUTO_EPISODE) {
+		app->agnss_pair010_pending = 0;
+		return;
+	}
+
+	int trigger_pair010 = 0;
+
+	if (app->agnss_pair010_pending) {
+		int inject_ok = (app->agnss_last_inject_ms == 0 ||
+				 now >= app->agnss_last_inject_ms + AGNSS_INJECT_COOLDOWN_MS);
+		int sweep_ok = (app->agnss_last_sweep_ms == 0 ||
+				now >= app->agnss_last_sweep_ms + AGNSS_PAIR010_DEBOUNCE_MS);
+
+		if (inject_ok && sweep_ok) {
+			trigger_pair010 = 1;
+			app->agnss_pair010_pending = 0;
+		} else if (!inject_ok) {
+			app->agnss_pair010_pending = 0;
+		}
+	}
+
+	if (!trigger_pair010) {
+		if (app->agnss_uart_open_ms == 0 ||
+		    now < app->agnss_uart_open_ms + AGNSS_UART_INIT_DELAY_MS)
+			return;
+		if (app->agnss_next_try_ms > 0 && now < app->agnss_next_try_ms)
+			return;
+		if (app->agnss_last_inject_ms > 0 &&
+		    now < app->agnss_last_inject_ms + AGNSS_INJECT_COOLDOWN_MS)
+			return;
+	}
+	agnss_start_sweep(app, now, 0, NULL, 0);
+}
+
+static void sb_append_aiding_json(struct sb *sb, const struct gpsd_app *app, uint64_t now)
+{
+	long long age_ms = (app->agnss_last_inject_ms > 0 && now >= app->agnss_last_inject_ms)
+			   ? (long long)(now - app->agnss_last_inject_ms) : -1ll;
+
+	sb_printf(sb, "{\"enabled\":%s,\"state\":", app->agnss_enabled ? "true" : "false");
+	sb_json_str(sb, app->agnss_state);
+	sb_puts(sb, ",\"source_node\":");
+	sb_json_str(sb, app->agnss_source_node);
+	sb_puts(sb, ",\"source_ip\":");
+	sb_json_str(sb, app->agnss_source_ip);
+	sb_printf(sb, ",\"injected_count\":%llu,\"time_ack\":%d,\"loc_ack\":%d,"
+		  "\"pair010_count\":%llu,\"last_inject_age_ms\":%lld,\"last_error\":",
+		  (unsigned long long)app->agnss_injected_count,
+		  app->agnss_time_ack, app->agnss_loc_ack,
+		  (unsigned long long)app->st.pair010_count,
+		  age_ms);
+	sb_json_str(sb, app->agnss_last_error);
+	sb_puts(sb, "}");
+}
+
 static double rtk_fin(double x)
 {
 	return isfinite(x) ? x : 0.0;
@@ -2178,6 +3437,7 @@ static void try_open_uart(struct gpsd_app *app, uint64_t now)
 	app->uart_fd = fd;
 	app->uart_writable = writable;
 	app->uart_esc_pending = 0;
+	app->agnss_uart_open_ms = now;
 	snprintf(app->port_state, sizeof(app->port_state), "connected");
 	app->port_error[0] = '\0';
 
@@ -2524,6 +3784,10 @@ static size_t build_full_json(struct gpsd_app *app, char *buf, size_t cap, uint6
 	sb_puts(&sb, ",\"rtk_solver\":");
 	sb_append_rtk_solver_json(&sb, app, 0);
 
+	/* Automatic Mesh A-GNSS aiding telemetry */
+	sb_puts(&sb, ",\"aiding\":");
+	sb_append_aiding_json(&sb, app, now);
+
 	/* Satellite summary + full list */
 	sb_printf(&sb, ",\"sats_summary\":{\"used\":%d,\"tracked\":%d,\"in_view\":%d,\"max_snr\":%d,"
 		  "\"by_const\":{\"GP\":[%d,%d],\"GL\":[%d,%d],\"GA\":[%d,%d],\"GB\":[%d,%d],\"GQ\":[%d,%d]}}",
@@ -2718,6 +3982,48 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 		set_http_resp(c, 200, "OK", "application/json", app->json_buf, n);
 		return;
 	}
+	if (!strcmp(method, "GET") && !strcmp(path, "/api/aiding")) {
+		const struct gnss_state *st = &app->st;
+		char dstr[16] = "", tstr[24] = "";
+		int64_t live_utc_ms = 0;
+		int valid = 0;
+
+		if (st->have_fix && st->utc_epoch_ms > 0 && st->last_utc_ms > 0 && st->last_fix_ms > 0 &&
+		    now >= st->last_utc_ms && (now - st->last_utc_ms) < AGNSS_FRESH_MAX_MS &&
+		    now >= st->last_fix_ms && (now - st->last_fix_ms) < AGNSS_FRESH_MAX_MS &&
+		    isfinite(st->lat) && isfinite(st->lon) &&
+		    st->lat >= -90.0 && st->lat <= 90.0 && st->lon >= -180.0 && st->lon <= 180.0) {
+			live_utc_ms = st->utc_epoch_ms + (int64_t)(now - st->last_utc_ms);
+			if (agnss_format_utc_iso(live_utc_ms, dstr, sizeof(dstr), tstr, sizeof(tstr)))
+				valid = 1;
+		}
+		if (valid) {
+			double alt_msl = (st->have_alt && isfinite(st->alt_msl)) ? st->alt_msl : 0.0;
+			double alt_ellip = (st->have_alt && isfinite(st->alt_msl))
+					   ? (st->alt_msl + ((st->have_geoid && isfinite(st->geoid_sep))
+							     ? st->geoid_sep : 0.0))
+					   : 0.0;
+			double hdop = isfinite(st->hdop) ? st->hdop : 0.0;
+			char out[384];
+			int n = snprintf(out, sizeof(out),
+					 "{\"valid\":true,\"utc_epoch_ms\":%lld,\"utc_date\":\"%s\","
+					 "\"utc_time\":\"%s\",\"lat\":%.7f,\"lon\":%.7f,"
+					 "\"alt_ellip\":%.3f,\"alt_msl\":%.3f,"
+					 "\"hdop\":%.2f,\"sats_used\":%d}\n",
+					 (long long)live_utc_ms, dstr, tstr,
+					 st->lat, st->lon, alt_ellip, alt_msl,
+					 hdop, st->sats_used_gga);
+
+			if (n > 0 && (size_t)n < sizeof(out)) {
+				set_http_resp(c, 200, "OK", "application/json", out, (size_t)n);
+				return;
+			}
+		}
+		const char *inv = "{\"valid\":false}\n";
+
+		set_http_resp(c, 200, "OK", "application/json", inv, strlen(inv));
+		return;
+	}
 	if (!strcmp(method, "GET") && !strcmp(path, "/api/waterfall")) {
 		int band_filter = -1;
 		int limit = GPSD_WF_DEPTH;
@@ -2896,6 +4202,95 @@ static void handle_http_request(struct gpsd_app *app, struct http_client *c, uin
 				const char *ok = "{\"ok\":true,\"action\":\"refresh_info\"}\n";
 
 				set_http_resp(c, 200, "OK", "application/json", ok, strlen(ok));
+				return;
+			}
+			if (!strcmp(action, "agnss_aid")) {
+				if (app->uart_fd < 0 || !app->uart_writable) {
+					const char *err = "{\"ok\":false,\"error\":\"UART not connected\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
+				int jam_busy = app->st.jam_scanning || app->st.jam_continuous ||
+					       app->st.jam_in_scan_mode || app->st.jam_want_scan;
+
+				if (jam_busy) {
+					const char *err = "{\"ok\":false,\"error\":\"jam scan active\"}\n";
+
+					set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+					return;
+				}
+				int key_utc = (json_obj_find(body, "utc_epoch_ms") != NULL);
+				int key_lat = (json_obj_find(body, "lat") != NULL);
+				int key_lon = (json_obj_find(body, "lon") != NULL);
+				int key_alt = (json_obj_find(body, "alt") != NULL);
+				int key_peer = (json_obj_find(body, "peer") != NULL);
+
+				if (key_utc || key_lat || key_lon || key_alt) {
+					int64_t utc_ms = 0;
+					double lat = 0.0, lon = 0.0, alt = 0.0;
+					int has_utc = json_get_int64(body, "utc_epoch_ms", &utc_ms);
+					int has_lat = json_get_double(body, "lat", &lat);
+					int has_lon = json_get_double(body, "lon", &lon);
+					int has_alt = json_get_double(body, "alt", &alt);
+
+					if (!has_utc || !agnss_utc_ms_valid(utc_ms)) {
+						const char *err = "{\"ok\":false,\"error\":\"valid utc_epoch_ms (2024..2099) required\"}\n";
+
+						set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+						return;
+					}
+					if ((key_lat || key_lon) &&
+					    (!has_lat || !has_lon ||
+					     lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0)) {
+						const char *err = "{\"ok\":false,\"error\":\"valid lat (-90..90) and lon (-180..180) required\"}\n";
+
+						set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+						return;
+					}
+					if (key_alt && (!has_alt || alt < -1000.0 || alt > 20000.0)) {
+						const char *err = "{\"ok\":false,\"error\":\"alt must be in -1000..20000\"}\n";
+
+						set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+						return;
+					}
+					agnss_http_close(app);
+					app->agnss_manual_req = 0;
+					app->agnss_auto_count = 0;
+					if (!agnss_inject(app, now, 0, "manual", "manual",
+							  utc_ms, now, (has_lat && has_lon), lat, lon, alt)) {
+						const char *err = "{\"ok\":false,\"error\":\"failed to enqueue aiding commands\"}\n";
+
+						set_http_resp(c, 500, "Internal Server Error", "application/json",
+							      err, strlen(err));
+						return;
+					}
+				} else if (key_peer) {
+					char peer_s[96] = "", clean_ip[64] = "";
+					int clean_port = 57019;
+
+					if (!json_get_str(body, "peer", peer_s, sizeof(peer_s)) ||
+					    parse_ipv4_endpoint(peer_s, 57019, app->agnss_allow_loopback,
+								clean_ip, sizeof(clean_ip), &clean_port) != 0) {
+						const char *err = "{\"ok\":false,\"error\":\"invalid aiding peer IPv4[:port]\"}\n";
+
+						set_http_resp(c, 400, "Bad Request", "application/json", err, strlen(err));
+						return;
+					}
+					app->agnss_auto_count = 0;
+					agnss_start_sweep(app, now, 1, clean_ip, clean_port);
+				} else {
+					app->agnss_auto_count = 0;
+					agnss_start_sweep(app, now, 1, NULL, 0);
+				}
+				char out[512];
+				struct sb osb;
+
+				sb_init(&osb, out, sizeof(out));
+				sb_puts(&osb, "{\"ok\":true,\"action\":\"agnss_aid\",\"aiding\":");
+				sb_append_aiding_json(&osb, app, now);
+				sb_puts(&osb, "}\n");
+				set_http_resp(c, 200, "OK", "application/json", osb.buf, osb.len);
 				return;
 			}
 			if (!strcmp(action, "rtk_solve")) {
@@ -3211,6 +4606,7 @@ static void usage(void)
 		"                   [--device /dev/ttyS2] [--baud 921600]\n"
 		"                   [--mode waas|standard|rtk_msm4|rtk_msm7|rtk_base] [--rate-ms 1000]\n"
 		"                   [--mesh-state PATH] [--rtk-base HOST[:PORT]] [--set-clock]\n"
+		"                   [--aiding-peer HOST[:PORT]] [--no-mesh-aiding]\n"
 		"                   [--status PATH] [--port-file PATH]\n");
 }
 
@@ -3254,6 +4650,12 @@ int main(int argc, char **argv)
 	app->uart_fd = -1;
 	app->rtk_base_fd = -1;
 	app->rtk_backoff_ms = 500u;
+	app->agnss_enabled = 1;
+	app->agnss_fd = -1;
+	app->agnss_time_ack = -1;
+	app->agnss_loc_ack = -1;
+	app->agnss_loc_supported = 1;
+	snprintf(app->agnss_state, sizeof(app->agnss_state), "idle");
 	app->http_listen_fd = app->raw_listen_fd = app->nmea_listen_fd = -1;
 	app->raw_unix_listen_fd = app->nmea_unix_listen_fd = -1;
 	snprintf(app->port_state, sizeof(app->port_state), "starting");
@@ -3273,6 +4675,7 @@ int main(int argc, char **argv)
 	app->st.on_wf_sweep = on_wf_sweep;
 	app->st.on_unexpected_jam = on_unexpected_jam;
 	app->st.on_utc_fix = on_utc_fix;
+	app->st.on_pair010 = on_pair010;
 	app->st.cb_ctx = app;
 
 	for (int i = 1; i < argc; i++) {
@@ -3342,6 +4745,20 @@ int main(int argc, char **argv)
 			app->rtk_explicit = 1;
 			if (is_loopback_ipv4_str(app->rtk_manual_ip))
 				app->rtk_allow_loopback = 1;
+		} else if (!strcmp(argv[i], "--aiding-peer") && i + 1 < argc) {
+			const char *spec = argv[++i];
+
+			if (parse_ipv4_endpoint(spec, 57019, 1, app->agnss_cli_ip,
+						sizeof(app->agnss_cli_ip), &app->agnss_cli_port) != 0) {
+				fprintf(stderr, "w1700k-gpsd: invalid --aiding-peer '%s'\n", spec);
+				free(app);
+				return 2;
+			}
+			if (is_loopback_ipv4_str(app->agnss_cli_ip))
+				app->agnss_allow_loopback = 1;
+		} else if (!strcmp(argv[i], "--no-mesh-aiding")) {
+			app->agnss_enabled = 0;
+			snprintf(app->agnss_state, sizeof(app->agnss_state), "disabled");
 		} else {
 			usage();
 			free(app);
@@ -3391,8 +4808,10 @@ int main(int argc, char **argv)
 		write_file_atomic(app->port_file, pbuf);
 	}
 
-	if (is_loopback_ipv4_str(app->listen_ip))
+	if (is_loopback_ipv4_str(app->listen_ip)) {
 		app->rtk_allow_loopback = 1;
+		app->agnss_allow_loopback = 1;
+	}
 
 	/* Sync RTK target before opening UART so startup PAIR021/067/865 queries are never wiped. */
 	rtk_sync_and_tick(app, now_ms());
@@ -3449,9 +4868,10 @@ int main(int argc, char **argv)
 			uart_flush_pending_esc(app, now);
 		pair_queue_tick(app, now);
 		rtk_sync_and_tick(app, now);
+		agnss_tick(app, now);
 
-		struct pollfd pfds[7 + MAX_HTTP_CLIENTS + MAX_RAW_CLIENTS + MAX_NMEA_CLIENTS];
-		int pmap[7 + MAX_HTTP_CLIENTS + MAX_RAW_CLIENTS + MAX_NMEA_CLIENTS];
+		struct pollfd pfds[8 + MAX_HTTP_CLIENTS + MAX_RAW_CLIENTS + MAX_NMEA_CLIENTS];
+		int pmap[8 + MAX_HTTP_CLIENTS + MAX_RAW_CLIENTS + MAX_NMEA_CLIENTS];
 		int nfds = 0;
 
 		if (app->uart_fd >= 0) {
@@ -3485,6 +4905,13 @@ int main(int argc, char **argv)
 		if (app->nmea_unix_listen_fd >= 0) {
 			pfds[nfds] = (struct pollfd){ .fd = app->nmea_unix_listen_fd, .events = POLLIN };
 			pmap[nfds++] = -7;
+		}
+		if (app->agnss_fd >= 0 && app->agnss_http_phase != AGNSS_HTTP_IDLE) {
+			short aev = (app->agnss_http_phase == AGNSS_HTTP_RECVING)
+				    ? (POLLIN | POLLERR | POLLHUP)
+				    : (POLLOUT | POLLERR | POLLHUP);
+			pfds[nfds] = (struct pollfd){ .fd = app->agnss_fd, .events = aev };
+			pmap[nfds++] = -8;
 		}
 		for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
 			if (app->http[i].fd < 0)
@@ -3562,6 +4989,7 @@ int main(int argc, char **argv)
 							app->uart_esc_pending = 0;
 							app->uart_last_rx_ms = 0;
 							app->uart_last_kick_ms = 0;
+							app->agnss_uart_open_ms = 0;
 							snprintf(app->port_state, sizeof(app->port_state), "disconnected");
 						}
 					}
@@ -3594,6 +5022,8 @@ int main(int argc, char **argv)
 				} else if (tag == -7) {
 					accept_stream_client(app, app->nmea_unix_listen_fd, app->nmea_clients,
 							     MAX_NMEA_CLIENTS, NMEA_CLIENT_OBUF, 1, 0, 1, now);
+				} else if (tag == -8) {
+					agnss_handle_http_event(app, pfds[k].revents, now);
 				} else if (tag == -5) {
 					if (app->rtk_link_state == 1) {
 						int err = 0;
@@ -3761,6 +5191,7 @@ int main(int argc, char **argv)
 
 	/* Cleanly turn off RTCM3 raw output and restore WAAS ON on exit! */
 	pair_restore_safe_on_exit(app);
+	agnss_http_close(app);
 
 	if (app->uart_fd >= 0) close(app->uart_fd);
 	if (app->rtk_base_fd >= 0) close(app->rtk_base_fd);
