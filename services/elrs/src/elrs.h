@@ -405,6 +405,10 @@ int elrs_proto_match_locked_ex(struct elrs_proto *p, int channel, int64_t sample
 			       int *out_iq_mode, int *out_any_locked);
 /* Collect currently known FLRC sync words for coherent correlation. */
 int elrs_proto_known_flrc_syncs(struct elrs_proto *p, uint32_t *dst, int max_dst);
+/* Atomic snapshot of known FLRC sync words plus monotonic discovery generation. */
+int elrs_proto_known_flrc_syncs_gen(struct elrs_proto *p, uint32_t *dst, int max_dst, uint32_t *out_gen);
+/* Lock-free acquire read of the monotonic FLRC sync-word discovery generation. */
+uint32_t elrs_proto_flrc_sync_gen(const struct elrs_proto *p);
 /* Emit due targeted hop windows for weak locked LoRa links (SNR < 5 dB, below FFT burst floor). */
 int elrs_proto_due_weak_hops(struct elrs_proto *p, int64_t now_sample, int tlm_only,
 			     struct elrs_tlm_req *out, int max_out);

@@ -1191,6 +1191,307 @@ int main(void)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn('OK', run.stdout)
 
+    def test_out_of_order_and_slot_phase_lock_determinism(self):
+        """ASAN+UBSAN C regression test for order-independent & slot-phase-exact hop tracking:
+        A. FLRC F500 exact Run #93 out-of-order arrival (18ms before 16ms, slot-1 transitions).
+        B. FLRC F500 weak 1-pkt/hop with 0 same-channel pairs & reversed arrival order.
+        C. FLRC F1000 mixed slot-0/slot-1 scrambled arrival.
+        D. LoRa v4 L150 out-of-order mixed slots with SYNC arriving last.
+        E. Monotonic flrc_sync_gen across discovery, duplicate packets, and elrs_proto_clear()."""
+        harness = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "elrs.h"
+
+static int g_locks = 0;
+static char g_last_lock[512];
+
+static void on_ev(void *ctx, const char *json, size_t len)
+{
+	(void)ctx;
+	if (strstr(json, "\"event\":\"lock\"")) {
+		g_locks++;
+		size_t n = len < sizeof(g_last_lock) - 1 ? len : sizeof(g_last_lock) - 1;
+		memcpy(g_last_lock, json, n);
+		g_last_lock[n] = '\0';
+	}
+}
+
+static struct elrs_flrc_pkt make_flrc_rc_v3(uint32_t seed, uint8_t seq_byte)
+{
+	struct elrs_flrc_pkt p = { 0 };
+	p.sync_word = seed;
+	p.decoded = 1;
+	p.crc_ok = 1;
+	p.bytes[0] = 0x00;
+	p.bytes[1] = seq_byte;
+	uint16_t c14 = elrs_crc14_calc(p.bytes, 7, (uint16_t)(seed & 0x3FFFu));
+	p.bytes[0] = (uint8_t)((p.bytes[0] & 0x03u) | ((c14 >> 8) << 2));
+	p.bytes[7] = (uint8_t)(c14 & 0xFFu);
+	return p;
+}
+
+static struct elrs_lora_pkt make_lora_v4(const uint8_t uid[6], int rate_id, uint8_t ptype,
+					uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4,
+					uint8_t b5, uint8_t b6, uint8_t nonce)
+{
+	struct elrs_lora_pkt p = { 0 };
+	p.len = 8;
+	p.rate_id = rate_id;
+	p.sf = elrs_rates[rate_id].sf;
+	p.cr = elrs_rates[rate_id].cr;
+	p.bytes[0] = ptype & 0x03u;
+	p.bytes[1] = b1;
+	p.bytes[2] = b2;
+	p.bytes[3] = b3;
+	p.bytes[4] = b4;
+	p.bytes[5] = b5;
+	p.bytes[6] = b6;
+	uint16_t base_init = (uint16_t)((((uint16_t)uid[4] << 8) | uid[5]) ^ (4u << 8)) & 0x3FFFu;
+	uint16_t init = (ptype == 2) ? base_init : (uint16_t)(base_init ^ nonce);
+	uint16_t c14 = elrs_crc14_calc(p.bytes, 7, init);
+	p.bytes[0] = (uint8_t)((p.bytes[0] & 0x03u) | ((c14 >> 8) << 2));
+	p.bytes[7] = (uint8_t)(c14 & 0xFFu);
+	return p;
+}
+
+int main(void)
+{
+	const double fs = ELRS_DEFAULT_FS;
+	const uint32_t seed_f = 0x030455a9u;
+	uint8_t seq_f[ELRS_FHSS_LEN];
+	elrs_fhss_generate_ver(seed_f, 3, seq_f);
+
+	/* A. Exact Run #93 Attempt 1 out-of-order F500 arrival trace (18ms before 16ms, slot-1 transitions). */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, on_ev, NULL);
+		assert(p != NULL);
+		g_locks = 0;
+		g_last_lock[0] = '\0';
+		/* Packets at t = 4ms + i*2ms, hop = i/2: i in {4, 7, 6, 8, 9, 11, 12, 14}. */
+		const int idxs[8] = { 4, 7, 6, 8, 9, 11, 12, 14 };
+		for (int k = 0; k < 8; k++) {
+			int i = idxs[k];
+			struct elrs_flrc_pkt fp = make_flrc_rc_v3(seed_f, (uint8_t)i);
+			int64_t samp = (int64_t)llround((0.004 + (double)i * 0.002) * fs);
+			struct elrs_rx_meta m = {
+				.sample = samp,
+				.end_sample = samp + 64000,
+				.channel = seq_f[(i / 2) % ELRS_FHSS_LEN],
+				.rate_id = ELRS_RATE_F1000,
+				.snr_db = 10.0f,
+			};
+			elrs_proto_feed_flrc(p, &fp, &m, NULL);
+		}
+		assert(g_locks == 1);
+		assert(strstr(g_last_lock, "\"rate\":\"F500\"") != NULL);
+		elrs_proto_free(p);
+	}
+
+	/* B. Weak 1-pkt/hop F500 with ZERO same-channel pairs, mixed slot-0/slot-1, reversed order. */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, on_ev, NULL);
+		assert(p != NULL);
+		g_locks = 0;
+		g_last_lock[0] = '\0';
+		/* i=14 (hop 7 s0), i=12 (hop 6 s0), i=11 (hop 5 s1), i=4 (hop 2 s0). */
+		const int idxs[4] = { 14, 12, 11, 4 };
+		for (int k = 0; k < 4; k++) {
+			int i = idxs[k];
+			struct elrs_flrc_pkt fp = make_flrc_rc_v3(seed_f, (uint8_t)i);
+			int64_t samp = (int64_t)llround((0.004 + (double)i * 0.002) * fs);
+			struct elrs_rx_meta m = {
+				.sample = samp,
+				.end_sample = samp + 64000,
+				.channel = seq_f[(i / 2) % ELRS_FHSS_LEN],
+				.rate_id = ELRS_RATE_F1000,
+				.snr_db = 8.0f,
+			};
+			elrs_proto_feed_flrc(p, &fp, &m, NULL);
+		}
+		assert(g_locks == 1);
+		assert(strstr(g_last_lock, "\"rate\":\"F500\"") != NULL);
+		elrs_proto_free(p);
+	}
+
+	/* C. FLRC F1000 (1 ms interval, 2 ms/hop) with mixed slot-0/slot-1 & scrambled arrival order. */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, on_ev, NULL);
+		assert(p != NULL);
+		g_locks = 0;
+		g_last_lock[0] = '\0';
+		const int phase = 31;
+		/* slots 1 (hop0 s1), 3 (hop1 s1), 4 (hop2 s0), 7 (hop3 s1) arrived in order 4, 1, 7, 3. */
+		const int slots[4] = { 4, 1, 7, 3 };
+		for (int k = 0; k < 4; k++) {
+			int s = slots[k];
+			struct elrs_flrc_pkt fp = make_flrc_rc_v3(seed_f, (uint8_t)s);
+			int64_t samp = (int64_t)llround((0.010 + (double)s * 0.001) * fs);
+			struct elrs_rx_meta m = {
+				.sample = samp,
+				.end_sample = samp + 64000,
+				.channel = seq_f[(phase + s / 2) % ELRS_FHSS_LEN],
+				.rate_id = ELRS_RATE_F1000,
+				.snr_db = 12.0f,
+			};
+			elrs_proto_feed_flrc(p, &fp, &m, NULL);
+		}
+		assert(g_locks == 1);
+		assert(strstr(g_last_lock, "\"rate\":\"F1000\"") != NULL);
+		elrs_proto_free(p);
+	}
+
+	/* D1. LoRa v4 L150 (hop_interval=4) with scrambled mixed slot-3/slot-1/slot-0 arrivals. */
+	{
+		const uint8_t uid[6] = { 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC };
+		const uint32_t seed_l = ((uint32_t)(uid[2] & 0x7Fu) << 24) | ((uint32_t)uid[3] << 16) |
+					((uint32_t)uid[4] << 8) | (uint32_t)(uid[5] ^ 4u);
+		uint8_t seq_l[ELRS_FHSS_LEN];
+		elrs_fhss_generate_ver(seed_l, 4, seq_l);
+		struct elrs_proto *p = elrs_proto_new(fs, on_ev, NULL);
+		assert(p != NULL);
+		g_locks = 0;
+		g_last_lock[0] = '\0';
+		const double dt = (double)elrs_rates[ELRS_RATE_L150].interval_us * 1e-6;
+		const uint8_t nonce0 = 16;
+		/* SYNC at slot 0 (hop0 s0), then scrambled slot-3/slot-1/slot-0: 19(h4 s3), 7(h1 s3), 13(h3 s1), 8(h2 s0). */
+		const int slots[5] = { 0, 19, 7, 13, 8 };
+		for (int k = 0; k < 5; k++) {
+			int s = slots[k];
+			int hop = s / 4;
+			int is_sync = (s == 0);
+			struct elrs_lora_pkt lp = is_sync
+				? make_lora_v4(uid, ELRS_RATE_L150, 2, 0, nonce0, 11, (4 << 4), uid[4], uid[5], 0)
+				: make_lora_v4(uid, ELRS_RATE_L150, 0, (uint8_t)s, 0, 0, 0, 0, 0,
+					       (uint8_t)((nonce0 + s) & 0xFF));
+			int64_t samp = (int64_t)llround((0.008 + (double)s * dt) * fs);
+			struct elrs_rx_meta m = {
+				.sample = samp,
+				.end_sample = samp + 900000,
+				.channel = seq_l[hop % ELRS_FHSS_LEN],
+				.rate_id = ELRS_RATE_L150,
+				.snr_db = 5.0f,
+			};
+			elrs_proto_feed_lora(p, &lp, &m, NULL);
+		}
+		assert(g_locks == 1);
+		char want_seed[32];
+		snprintf(want_seed, sizeof(want_seed), "\"seed\":\"%08x\"", seed_l);
+		assert(strstr(g_last_lock, want_seed) != NULL);
+		assert(strstr(g_last_lock, "\"phase\":0,") != NULL);
+		elrs_proto_free(p);
+	}
+
+	/* D2. LoRa v3 L500 (hop_interval=4) blind mixed slots with earlier SYNC arriving last. */
+	{
+		const uint8_t uid[6] = { 0x00, 0x00, 0x22, 0x44, 0x66, 0x88 };
+		const uint32_t seed_l = ((uint32_t)(uid[2] & 0x7Fu) << 24) | ((uint32_t)uid[3] << 16) |
+					((uint32_t)uid[4] << 8) | (uint32_t)(uid[5] ^ 3u);
+		const uint16_t init14 = (uint16_t)((((uint16_t)uid[4] << 8) | uid[5]) ^ 3u) & 0x3FFFu;
+		uint8_t seq_l[ELRS_FHSS_LEN];
+		elrs_fhss_generate_ver(seed_l, 3, seq_l);
+		struct elrs_proto *p = elrs_proto_new(fs, on_ev, NULL);
+		assert(p != NULL);
+		g_locks = 0;
+		g_last_lock[0] = '\0';
+		const double dt = (double)elrs_rates[ELRS_RATE_L500].interval_us * 1e-6;
+		/* Feed slots 7(h1 s3), 11(h2 s3), 12(h3 s0), then earlier SYNC at slot 0(h0 s0, ch 41). */
+		const int slots[4] = { 7, 11, 12, 0 };
+		for (int k = 0; k < 4; k++) {
+			int s = slots[k];
+			int hop = s / 4;
+			struct elrs_lora_pkt lp = { .len = 8, .rate_id = ELRS_RATE_L500, .sf = 5, .cr = 6 };
+			if (s == 0) {
+				lp.bytes[0] = 0x02; /* SYNC */
+				lp.bytes[1] = 0;    /* fhss_idx = 0 */
+				lp.bytes[2] = 0;    /* nonce */
+				lp.bytes[3] = (4 << 4) | 4; /* tlm_idx=4, rate_idx=4 (L500) */
+				lp.bytes[4] = uid[3];
+				lp.bytes[5] = uid[4];
+				lp.bytes[6] = uid[5];
+			} else {
+				lp.bytes[0] = 0x00; /* RCDATA */
+				lp.bytes[1] = (uint8_t)s;
+			}
+			uint16_t c14 = elrs_crc14_calc(lp.bytes, 7, init14);
+			lp.bytes[0] = (uint8_t)((lp.bytes[0] & 0x03u) | ((c14 >> 8) << 2));
+			lp.bytes[7] = (uint8_t)(c14 & 0xFFu);
+			int64_t samp = (int64_t)llround((0.010 + (double)s * dt) * fs);
+			struct elrs_rx_meta m = {
+				.sample = samp,
+				.end_sample = samp + 240000,
+				.channel = seq_l[hop % ELRS_FHSS_LEN],
+				.rate_id = ELRS_RATE_L500,
+				.snr_db = 10.0f,
+			};
+			elrs_proto_feed_lora(p, &lp, &m, NULL);
+		}
+		assert(g_locks == 1);
+		char want_seed[32];
+		snprintf(want_seed, sizeof(want_seed), "\"seed\":\"%08x\"", seed_l);
+		assert(strstr(g_last_lock, want_seed) != NULL);
+		assert(strstr(g_last_lock, "\"phase\":0,") != NULL);
+		elrs_proto_free(p);
+	}
+
+	/* E. Monotonic flrc_sync_gen across discovery, duplicates, undecoded detects, and clear(). */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, on_ev, NULL);
+		assert(p != NULL);
+		uint32_t known[8], gen = 99;
+		assert(elrs_proto_flrc_sync_gen(p) == 0);
+		assert(elrs_proto_known_flrc_syncs_gen(p, known, 8, &gen) == 0 && gen == 0);
+
+		struct elrs_flrc_pkt det = { .sync_word = seed_f, .decoded = 0, .crc_ok = 0 };
+		struct elrs_rx_meta m = { .sample = 160000, .end_sample = 224000, .channel = seq_f[0] };
+		elrs_proto_feed_flrc(p, &det, &m, NULL);
+		assert(elrs_proto_flrc_sync_gen(p) == 0);
+
+		struct elrs_flrc_pkt fp = make_flrc_rc_v3(seed_f, 1);
+		elrs_proto_feed_flrc(p, &fp, &m, NULL);
+		assert(elrs_proto_flrc_sync_gen(p) == 1);
+		assert(elrs_proto_known_flrc_syncs_gen(p, known, 8, &gen) == 1 && gen == 1 && known[0] == seed_f);
+
+		/* Duplicate packet on existing link must not bump gen. */
+		m.sample += 320000;
+		elrs_proto_feed_flrc(p, &fp, &m, NULL);
+		assert(elrs_proto_flrc_sync_gen(p) == 1);
+
+		/* Clear must preserve monotonic gen (no ABA) and re-discovery must bump to 2. */
+		elrs_proto_clear(p);
+		assert(elrs_proto_flrc_sync_gen(p) == 1);
+		assert(elrs_proto_known_flrc_syncs_gen(p, known, 8, &gen) == 0 && gen == 1);
+		m.sample += 320000;
+		elrs_proto_feed_flrc(p, &fp, &m, NULL);
+		assert(elrs_proto_flrc_sync_gen(p) == 2);
+		elrs_proto_free(p);
+	}
+
+	puts("OK");
+	return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'ooo_lock_check.c'
+            exe = Path(tmp) / 'ooo_lock_check'
+            src.write_text(harness)
+            cmd = [
+                *CC, '-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
+                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                f'-I{ELRS / "src"}', f'-I{ROOT / "services/common/src"}',
+                str(src), str(ELRS / 'src/proto.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            env = dict(os.environ, ASAN_OPTIONS='detect_leaks=1:halt_on_error=1')
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15, env=env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('OK', run.stdout)
+
 
 # ---- End-to-end wideband --replay tests -------------------------------------------------------
 
@@ -2705,6 +3006,41 @@ class DualRxMrcTest(unittest.TestCase):
                                  capture_output=True, text=True, timeout=15)
         self.assertNotEqual(res_bad.returncode, 0)
         self.assertIn('--ci16', res_bad.stderr)
+
+    def test_dual_rx_flrc_multi_worker_lock_determinism(self):
+        """Multi-worker FLRC cold-start (+7 dB 180-deg dual-RX) locks 100% deterministically across
+        --workers 2, 3, and 4 with zero known_flrc_syncs starvation or out-of-order F500 lock races."""
+        elrsd = build_elrsd()
+        uid_f = [0x01, 0x02, 0x03, 0x04, 0x55, 0xAA]
+        seed_f = elrs_uid_seed(uid_f, 3)
+        crc_seed_f = ((uid_f[4] << 8) | uid_f[5]) ^ 3
+        seq_f = elrs_fhss_generate(seed_f, 3)
+        scene_f = DualWidebandScene(0.06, seed=402)
+        for i in range(16):
+            ch = seq_f[(i // 2) % 240]
+            pkt = make_rc_pkt(uid_f, 3, i)
+            wf = flrc_modulate(pkt, seed_f, crc_seed_f)
+            scene_f.add(wf, FLRC_FS, ch, 0.004 + i * 0.002, snr0_db=7.0, snr1_db=7.0, phase1_deg=180.0)
+        iq_flrc = scene_f.write(self.tmp / 'dual_flrc_7db_mw.iq')
+
+        for workers in (2, 3, 4):
+            for rep in range(4):
+                ev_path = self.tmp / f'dual_flrc_mw_w{workers}_{rep}.jsonl'
+                res = subprocess.run(
+                    [elrsd, '--replay', str(iq_flrc), '--dual-rx', '--mode', 'all',
+                     '--workers', str(workers), '--write', str(ev_path)],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                summary = json.loads(res.stdout)
+                self.assertGreaterEqual(summary['links_locked'], 1,
+                                        f'w={workers} rep={rep} failed to lock: {summary}')
+                self.assertGreaterEqual(summary['packets'], 8,
+                                        f'w={workers} rep={rep} starved packets: {summary}')
+                evs = [json.loads(ln) for ln in ev_path.read_text().splitlines() if ln.strip()]
+                locks = [e for e in evs if e.get('event') == 'lock']
+                self.assertEqual(len(locks), 1, f'w={workers} rep={rep} locks={locks}')
+                self.assertEqual(locks[0].get('rate'), 'F500', locks[0])
+                self.assertEqual(locks[0].get('seed'), f'{seed_f:08x}', locks[0])
 
 
 if __name__ == '__main__':
