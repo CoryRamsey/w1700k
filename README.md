@@ -50,6 +50,7 @@ All project documentation is centralized under [`docs/`](docs/):
 | [**Front LED**](docs/led.md) | Animated status LED legend and paperclip reset-button feedback |
 | [**BLE/Zigbee & GPS**](docs/ble-zigbee-and-gps.md) | Enabling and forwarding the onboard EFR32MG21 radio and AG3352 GNSS receiver |
 | [**Gemtek XR1710G**](docs/boards/xr1710g.md) | Board-specific notes and hardware measurements for the XR1710G variant |
+| [**Agentic Coding Best Practices**](docs/agent-best-practices.md) | Engineering standards, CI & build-process gates, RF/DSP/silicon hard rules, live profiling, and multi-agent workflow (summary in [`AGENTS.md`](AGENTS.md)) |
 | [**Roadmap**](docs/roadmap.md) | Firmware reverse-engineering milestones, open items, and release checklist |
 
 ---
