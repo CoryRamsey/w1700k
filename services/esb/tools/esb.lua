@@ -80,4 +80,6 @@ function esb.dissector(buf, pinfo, tree)
 		({[0]="250k", [1]="1M", [2]="2M"})[buf(7, 1):uint()] or "?", buf(4, 1):uint(), plen)
 end
 
-DissectorTable.get("wtap_encap"):add(wtap_encap.USER0, esb)
+-- Wireshark 4.x exposes wtap.USER0 (45); Wireshark 3.x used wtap_encap.USER0.
+local user0 = (wtap and wtap.USER0) or (wtap_encap and wtap_encap.USER0) or 45
+DissectorTable.get("wtap_encap"):add(user0, esb)

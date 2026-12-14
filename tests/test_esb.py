@@ -1497,8 +1497,9 @@ class WidebandReplayTest(unittest.TestCase):
         (b) keep 0% drops and 100% decode on a productive HID channel whose <600 us bursts carry ESB packets."""
         fs, lo = 80e6, 2435.5e6
 
-        # (a) Productive VTX channel (ch 26) flooded with 56 short (320 us) non-ESB clutter bursts
-        scene_vtx = self.make_scene(dur_s=0.078, fs=fs, noise_amp=0.008, seed=93)
+        # (a) Productive VTX channel (ch 26) flooded with 96 short (320 us) non-ESB clutter bursts
+        # (enough headroom past the 32-burst completion warmup for async 4-worker replay pipelines)
+        scene_vtx = self.make_scene(dur_s=0.118, fs=fs, noise_amp=0.008, seed=93)
         ch_vtx = 26
         addr_vtx = bytes.fromhex('c1d2e3f405')
         pkt_idx = 0
@@ -1511,15 +1512,15 @@ class WidebandReplayTest(unittest.TestCase):
                 mix_into_scene(scene_vtx, gfsk_modulate(bits, fs, 2_000_000), t0 + k * 0.00018, fs, ch_vtx, lo, amp=0.18)
                 pkt_idx += 1
 
-        # Establish productive channel with initial 1.44 ms VTX dwell, then flood 56x 320 us non-ESB bursts
+        # Establish productive channel with initial 1.44 ms VTX dwell, then flood 96x 320 us non-ESB bursts
         inject_vtx_dwell(0.002)
         clut_len = int(round(0.00032 * fs))
         clut_iq = np.ones(clut_len, dtype=np.complex64)
-        for i in range(56):
+        for i in range(96):
             mix_into_scene(scene_vtx, clut_iq, 0.006 + i * 0.0010, fs, ch_vtx, lo, amp=0.18)
         # Follow with two more >=1 ms VTX dwells after short-burst throttle has engaged
-        inject_vtx_dwell(0.065)
-        inject_vtx_dwell(0.071)
+        inject_vtx_dwell(0.105)
+        inject_vtx_dwell(0.111)
 
         iq_vtx = self.tmp / 'ble_vtx.iq'
         iq_vtx.write_bytes(pack_raw14(scene_vtx))
@@ -1527,7 +1528,7 @@ class WidebandReplayTest(unittest.TestCase):
                           '--drop-ms', '500', '--workers', '4', '--no-follow')
         self.assertEqual(res_vtx.returncode, 0, res_vtx.stderr)
         sv = json.loads(res_vtx.stdout)
-        self.assertGreaterEqual(sv['bursts_dropped'], 15, f'expected short-burst BLE throttle drops: {sv}')
+        self.assertGreaterEqual(sv['bursts_dropped'], 30, f'expected short-burst BLE throttle drops: {sv}')
         self.assertEqual(sv['packets'], 24, f'VTX >=1 ms dwells must decode 100% under short-burst throttle: {sv}')
 
         # (b) Productive HID channel (ch 42) with 44 short (<200 us) valid 1-pkt ESB bursts -> 0% drops!
@@ -1978,6 +1979,7 @@ class SourceAndCliTest(unittest.TestCase):
         lua = ROOT / 'services/esb/tools/esb.lua'
         self.assertTrue(lua.is_file())
         text = lua.read_text()
+        self.assertIn('wtap.USER0', text)
         self.assertIn('wtap_encap.USER0', text)
         self.assertIn('esb.rssi_is_dbm', text)
         # Wireshark ships with Lua 5.2 on many platforms, so Lua 5.3+ bitwise operators fail to parse.

@@ -2,6 +2,8 @@
 """The test report (tools/test_report.py) run on a small suite of its own: what it records of a
 pass, a failure, an error and a skip, its exit status, and the page; and the list of modes the
 on-unit sweep (tools/unit_sweep.py) walks for a link, which needs no unit to work out."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -137,15 +139,24 @@ class Report(unittest.TestCase):
             summary_md = Path(td) / 'summary.md'
             old = os.environ.get('GITHUB_STEP_SUMMARY')
             os.environ['GITHUB_STEP_SUMMARY'] = str(summary_md)
+            out_buf = io.StringIO()
             try:
-                rc = ci_report.main(['ci_report.py', '--title', 'Python 3.14 (shard 1/4)',
-                                     str(log), str(self.out / 'report.json')])
+                # Capture stdout so synthetic ::error:: workflow commands and sample tracebacks
+                # never leak into GitHub Actions runner output as fake job annotations.
+                with redirect_stdout(out_buf):
+                    rc = ci_report.main(['ci_report.py', '--title', 'Python 3.14 (shard 1/4)',
+                                         str(log), str(self.out / 'report.json')])
             finally:
                 if old is None:
                     os.environ.pop('GITHUB_STEP_SUMMARY', None)
                 else:
                     os.environ['GITHUB_STEP_SUMMARY'] = old
             self.assertEqual(rc, 0)
+            captured = out_buf.getvalue()
+            self.assertIn('::error title=Python 3.14 (shard 1/4)::4 tests in ', captured)
+            self.assertIn('test_sample.Sample.test_this_one_fails', captured)
+            self.assertIn('test_sample.Sample.test_this_one_breaks', captured)
+            self.assertIn('::group::1 skipped, and why', captured)
             md = summary_md.read_text(encoding='utf-8')
             self.assertIn('### Python 3.14 (shard 1/4) — 4 tests', md)
             self.assertIn('1 skipped (1 distinct reasons)', md)

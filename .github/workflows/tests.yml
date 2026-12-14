@@ -94,8 +94,9 @@ jobs:
         run: |
           # Remove flaky third-party apt repos that can return 403/503 on ubuntu-24.04 runners.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
             build-essential clang lld llvm pkg-config file \
             libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev
 
@@ -195,12 +196,14 @@ jobs:
       - name: Install what the tests build and verify with
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
+          echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo debconf-set-selections
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
             build-essential clang lld llvm pkg-config \
             libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev \
-            gcc-aarch64-linux-gnu qemu-user tshark
-          python3 -m pip install --require-hashes -r .github/requirements.txt
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user tshark
+          python3 -m pip install --timeout 60 --require-hashes -r .github/requirements.txt
 
       - name: Build the firmware, host programs, and host services
         run: |

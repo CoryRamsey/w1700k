@@ -1973,6 +1973,8 @@ static void *detector_main(void *arg)
 	const uint32_t n_slices = p->view.n_slices;
 	const uint64_t slice_samples = (uint64_t)esb_ring_slice_samples(&p->view);
 	const int pf_bytes = p->view.dual_rx ? 2048 : 1024;
+	const int pace_replay = (p->view.final && p->cfg.drop_s < 1e8 && p->cfg.fs > 0.0);
+	struct timespec pace_next = { 0 };
 	uint64_t stride = (uint64_t)esb_detect_stride(p->det);
 	uint64_t seq = p->start_seq;
 	uint64_t last_expire = 0;
@@ -1984,6 +1986,8 @@ static void *detector_main(void *arg)
 
 	exclude_pump_cpu(p->cfg.pump_cpu);
 	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -10);
+	if (pace_replay)
+		clock_gettime(CLOCK_MONOTONIC, &pace_next);
 	for (;;) {
 		if (atomic_load_explicit(&p->quit, memory_order_relaxed))
 			break;
@@ -2002,6 +2006,7 @@ static void *detector_main(void *arg)
 			nanosleep(&nap, NULL);
 			continue;
 		}
+		uint64_t batch_start = seq;
 		uint64_t batch_end = done - seq > 16 * stride ? seq + 16 * stride : done;
 
 		while (seq < batch_end && !atomic_load_explicit(&p->quit, memory_order_relaxed)) {
@@ -2069,6 +2074,29 @@ static void *detector_main(void *arg)
 					esb_track_expire(p->trk, t_ns);
 					last_expire = t_ns;
 				}
+			}
+		}
+		if (pace_replay && seq > batch_start && seq < done &&
+		    !atomic_load_explicit(&p->quit, memory_order_relaxed)) {
+			int64_t dt_ns = (int64_t)llround((double)((seq - batch_start) * slice_samples) * 1e9 / p->cfg.fs);
+			int64_t ns = (int64_t)pace_next.tv_nsec + dt_ns;
+
+			pace_next.tv_sec += (time_t)(ns / 1000000000LL);
+			pace_next.tv_nsec = (long)(ns % 1000000000LL);
+			struct timespec now;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			int64_t rem = (int64_t)(pace_next.tv_sec - now.tv_sec) * 1000000000LL +
+				      (int64_t)(pace_next.tv_nsec - now.tv_nsec);
+			if (rem > 0) {
+				struct timespec sl = {
+					.tv_sec = (time_t)(rem / 1000000000LL),
+					.tv_nsec = (long)(rem % 1000000000LL),
+				};
+
+				nanosleep(&sl, NULL);
+			} else {
+				pace_next = now;
 			}
 		}
 	}
