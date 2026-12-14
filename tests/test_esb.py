@@ -1980,6 +1980,33 @@ class SourceAndCliTest(unittest.TestCase):
         text = lua.read_text()
         self.assertIn('wtap_encap.USER0', text)
         self.assertIn('esb.rssi_is_dbm', text)
+        # Wireshark ships with Lua 5.2 on many platforms, so Lua 5.3+ bitwise operators fail to parse.
+        code_lines = [line.split('--', 1)[0] for line in text.splitlines()]
+        code_no_strings = re.sub(r'"[^"]*"|\'[^\']*\'', '""', '\n'.join(code_lines))
+        self.assertNotRegex(code_no_strings, r'(?:&|\||<<|>>|//)',
+                            'esb.lua must stay Lua 5.2 compatible (no &, |, <<, >>, // operators)')
+        tshark = shutil.which('tshark')
+        if tshark:
+            with tempfile.TemporaryDirectory() as tmp:
+                pcap = Path(tmp) / 'esb_sample.pcap'
+                # Global PCAP header (DLT_USER0=147) + 18-byte ESB pseudo-header + 4-byte payload:
+                # ver(1) ch(1) alen(1) flags(1) pid(1) rssi(1) noise(1) rate(1) crc(2) plen(2) addr(5) pad(1)
+                gh = struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147)
+                esb_hdr = struct.pack('<BBBBBbbBHH5sB',
+                                      1, 36, 5, 0x13, 2, -45, -95, 2,
+                                      0x1234, 4, bytes.fromhex('a1b2c3d4e5'), 0)
+                pkt = esb_hdr + b'\xde\xad\xbe\xef'
+                rec = struct.pack('<IIII', 1700000000, 123456, len(pkt), len(pkt)) + pkt
+                pcap.write_bytes(gh + rec)
+                res = subprocess.run(
+                    [tshark, '-X', f'lua_script:{lua}', '-r', str(pcap), '-V'],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(res.returncode, 0, f'tshark failed:\n{res.stderr}')
+                self.assertNotIn('Lua:', res.stderr)
+                self.assertIn('2436 MHz', res.stdout)
+                self.assertIn('a1b2c3d4e5', res.stdout.lower())
+                self.assertIn('deadbeef', res.stdout.lower())
 
     def test_lpf_first_gain_ladder_10hz_and_fixed_gain_fallback(self):
         """Verify LPF-first gain ladder order, phy.h-matched dB steps, 10 Hz poll constants,

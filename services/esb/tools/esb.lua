@@ -33,6 +33,14 @@ local f_pay   = ProtoField.bytes ("esb.payload",     "Payload")
 esb.fields = { f_ver, f_ch, f_freq, f_alen, f_flags, f_crc16, f_enh, f_xn, f_noack,
                f_dbm, f_ext9, f_pid, f_rssi, f_noise, f_rate, f_crc, f_plen, f_addr, f_pay }
 
+-- Lua 5.1/5.2/5.3/5.4-compatible bit test (Wireshark builds vary between Lua 5.2 and 5.4).
+local function has_bit(val, mask)
+	if bit and bit.band then
+		return bit.band(val, mask) ~= 0
+	end
+	return math.floor(val / mask) % 2 == 1
+end
+
 function esb.dissector(buf, pinfo, tree)
 	if buf:len() < 18 then return end
 	pinfo.cols.protocol = "ESB"
@@ -46,13 +54,13 @@ function esb.dissector(buf, pinfo, tree)
 	t:add(f_alen, buf(2, 1))
 	local flags = buf(3, 1):uint()
 	local ft = t:add(f_flags, buf(3, 1))
-	ft:add(f_crc16, buf(3, 1), (flags & 0x01) ~= 0)
-	ft:add(f_enh,   buf(3, 1), (flags & 0x02) ~= 0)
-	ft:add(f_xn,    buf(3, 1), (flags & 0x04) ~= 0)
-	ft:add(f_noack, buf(3, 1), (flags & 0x08) ~= 0)
-	ft:add(f_dbm,   buf(3, 1), (flags & 0x10) ~= 0)
-	ft:add(f_ext9,  buf(3, 1), (flags & 0x20) ~= 0)
-	local unit = ((flags & 0x10) ~= 0) and "dBm" or "dBFS"
+	ft:add(f_crc16, buf(3, 1), has_bit(flags, 0x01))
+	ft:add(f_enh,   buf(3, 1), has_bit(flags, 0x02))
+	ft:add(f_xn,    buf(3, 1), has_bit(flags, 0x04))
+	ft:add(f_noack, buf(3, 1), has_bit(flags, 0x08))
+	ft:add(f_dbm,   buf(3, 1), has_bit(flags, 0x10))
+	ft:add(f_ext9,  buf(3, 1), has_bit(flags, 0x20))
+	local unit = has_bit(flags, 0x10) and "dBm" or "dBFS"
 	t:add(f_pid,  buf(4, 1))
 	t:add(f_rssi, buf(5, 1)):append_text(" " .. unit)
 	t:add(f_noise, buf(6, 1)):append_text(" " .. unit)
