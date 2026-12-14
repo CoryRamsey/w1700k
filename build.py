@@ -673,7 +673,9 @@ def main(argv=None):
             explicit_without_tx=args.without_tx,
         )
         effective_with_tx = with_tx
-        if selection is not None:
+        explicit_pkg_flags = bool(args.packages or args.exclude_packages or args.profile)
+        non_build_only = all(t in ('check', 'sweep', 'bench', 'clean', 'distclean') for t in targets)
+        if selection is not None and (explicit_pkg_flags or not non_build_only):
             effective_with_tx = 'tx' in selection.resolved
             env['W1700K_TX'] = '1' if effective_with_tx else '0'
             env['W1700K_PACKAGES'] = ','.join(selection.resolved)

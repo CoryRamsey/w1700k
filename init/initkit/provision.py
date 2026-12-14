@@ -38,7 +38,8 @@ UNIT_CONFIGS = (
     NETWORK, SNIFFER, 'hub.conf', 'sdr.conf', 'sigwatch.conf', 'gpsview.conf',
     'elrs.conf', 'esb.conf', 'esb-video.conf', 'droneid.conf', 'spectrum.conf',
     'radar.conf', 'mesh.conf', 'ddc.conf', 'fpv.conf', 'wfb.conf',
-    'auracast.conf', 'tap.conf', 'ism.conf', 'tx.conf',
+    'auracast.conf', 'tap.conf', 'wireguard.conf', 'ism.conf',
+    'soapyremote.conf', 'tx.conf',
 )
 IMAGE = 'rootfs.squashfs'
 # The options Buildroot uses for the generic image (128 KiB blocks, zstd).

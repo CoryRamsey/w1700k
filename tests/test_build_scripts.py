@@ -33,10 +33,23 @@ build = load('top_build', ROOT / 'build.py')
 host_build_script = load('host_build_script', ROOT / 'host/build.py')
 sdr = load('sdr_build_script', ROOT / 'platform/linux/sdr.py')
 
+def _iter_repo_files(filename=None, suffix=None, skip=()):
+    """Walk ROOT pruning skipped directories in place so huge build/ trees are never traversed."""
+    skip_set = set(skip)
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_set)
+        for name in sorted(filenames):
+            if filename is not None and name != filename:
+                continue
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            yield Path(dirpath) / name
+
+
 # Every file a person or another script starts with Python.
 ENTRY_POINTS = sorted(
-    [p for p in ROOT.rglob('*.py') if not ({'build', 'tests', 'third_party', '.git', '.gemini'} & set(p.relative_to(ROOT).parts[:-1]))
-     and re.search(r"^if __name__ == '__main__':", p.read_text(encoding='utf-8'), re.M)]
+    [p for p in _iter_repo_files(suffix='.py', skip=('build', 'tests', 'third_party', '.git', '.gemini', 'node_modules'))
+     if re.search(r"^if __name__ == '__main__':", p.read_text(encoding='utf-8'), re.M)]
     + [p for p in [ROOT / 'host/bin/w1700k', *(ROOT / 'init').iterdir()] if p.is_file() and p.read_bytes().startswith(b'#!/usr/bin/env python3')])
 # The build's own: these are started through uv.
 BUILD_SCRIPTS = {'build.py', 'host/build.py', 'services/sniffer/build.py', 'services/sigwatch/build.py', 'services/gps/build.py', 'services/elrs/build.py', 'services/esb/build.py', 'services/esb-video/build.py', 'services/droneid/build.py', 'services/spectrum/build.py', 'services/radar/build.py', 'services/ddc/build.py', 'services/fpv/build.py', 'services/wfb/build.py', 'services/auracast/build.py', 'services/tap/build.py', 'services/ism/build.py', 'services/soapyremote/build.py', 'services/hub/build.py', 'services/netd/build.py', 'services/mesh/build.py', 'services/tx/build.py', 'firmware/build.py', 'firmware/npu/build.py', 'platform/linux/sdr.py',
@@ -99,8 +112,8 @@ class MetadataTest(unittest.TestCase):
     def test_the_build_scripts_are_there_and_the_makefiles_are_not(self):
         for name in BUILD_SCRIPTS:
             self.assertTrue((ROOT / name).is_file(), name)
-        left = [p.relative_to(ROOT).as_posix() for p in ROOT.rglob('Makefile')
-                if not ({'build', '.git', '.gemini', 'third_party'} & set(p.relative_to(ROOT).parts))]
+        left = [p.relative_to(ROOT).as_posix()
+                for p in _iter_repo_files(filename='Makefile', skip=('build', '.git', '.gemini', 'third_party', 'node_modules'))]
         # what stays is the kernel build system's own input for our module (Kbuild reads it)
         self.assertEqual(left, ['kernel/w1700k_sdr/Makefile'])
         self.assertTrue((ROOT / 'tools/r8152-rtl8159/Kbuild').is_file())
@@ -162,11 +175,14 @@ class TargetsTest(unittest.TestCase):
         self.assertIn('uv run build.py check', self.cli('--help').stdout)
 
     def test_dual_tx_build_paths_in_sdr_and_rootfs(self):
+        from unittest import mock
         self.assertNotIn('tx', sdr.RX_STEPS)
         self.assertIn('tx', sdr.STEPS)
         rootfs_mod = load('rootfs_build_script', ROOT / 'platform/rootfs/build.py')
-        rx_files = rootfs_mod.overlay_files(with_sdr=False, with_tx=False)
-        tx_files = rootfs_mod.overlay_files(with_sdr=False, with_tx=True)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ('W1700K_PACKAGES', 'W1700K_PROFILE', 'W1700K_TX')}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            rx_files = rootfs_mod.overlay_files(with_sdr=False, with_tx=False)
+            tx_files = rootfs_mod.overlay_files(with_sdr=False, with_tx=True)
         for rel in ('usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'):
             self.assertNotIn(rel, rx_files)
             self.assertIn(rel, tx_files)

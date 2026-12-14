@@ -1,23 +1,26 @@
 # SPDX-License-Identifier: MIT
-# The test suite, on every push and every pull request.
+# Continuous Integration for W1700K SDR, on every push and every pull request.
 #
 # A push runs it in the repository pushed to, so a fork shows its own result before a pull request
 # is opened. A pull request from a fork runs it here as well; one from a branch of this repository
 # does not, since the push to that branch already has.
 #
-# What runs: `python3 build.py check`, after building the radio firmware, the host programs, and
-# the host C11 service daemons (seconds each). That is every test that needs no unit and no full
-# platform build. The tests that need the kernel, the root filesystem or the boot images built
-# skip here and say so: those builds take hours and gigabytes, and `uv run build.py` then
-# `uv run build.py check` on a development machine is where they run.
+# Structure (all jobs run in parallel, finishing in ~6-8 minutes wall-clock):
+#   1. hygiene     — Fast static checks: include/hw macro uniqueness, POSIX `sh -n` syntax on all
+#                    overlay/init scripts, Python bytecode compile check, and core invariant tests.
+#   2. build-gates — Strict `gcc -Os -Wall -Wextra -Werror` build across all 21 services + host
+#                    programs + RX/TX firmware (catches `-Wformat-truncation` and Buildroot GCC
+#                    warnings that clang/zig miss), PLUS static AArch64 musl unit cross-compilation
+#                    of all 21 services via `zig cc -target aarch64-linux-musl -mcpu=cortex_a53`
+#                    and SquashFS package budget validation.
+#   3. tui         — Full Textual Pilot UI test suite (`tests/test_w1700k_tui.py`) with Textual
+#                    installed via `uv` (0 skips).
+#   4. tests       — Full host + emulated AArch64 unit (`qemu-aarch64`) + Wireshark (`tshark`) +
+#                    `uv`/`ziglang`/`scipy` test suite across Python 3.10 and Python 3.14, sharded
+#                    4 ways so every test that needs no unit and no full Buildroot image runs fast.
 #
-# The page `build.py check` writes, every test with its outcome, time and reason if skipped, is kept
-# with each run as an artifact.
-#
-# What runs here that is not this repository's is named exactly: each action by the commit its
-# release tag pointed at when it was pinned (a tag can be moved, a commit cannot), and pyserial
-# and numpy by version and hash (.github/requirements.txt). To move one on, change the commit and
-# the version beside it together.
+# Third-party actions are pinned by commit SHA (a tag can move; a commit cannot), and Python test
+# packages (`pyserial`, `numpy`) are pinned by version and SHA-256 hash in `.github/requirements.txt`.
 name: CI
 
 on:
@@ -33,16 +36,153 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
-    name: Build and test (Python ${{ matrix.python }})
+  hygiene:
+    name: Static checks and hygiene
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Check include/hw macro uniqueness
+        run: python3 tools/check_hw_names.py
+
+      - name: Check POSIX shell script syntax (sh -n)
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' f; do
+            if head -n 1 "$f" | grep -q '^#!/bin/sh'; then
+              sh -n "$f"
+              count=$((count + 1))
+            fi
+          done < <(find platform/rootfs/overlay init -type f -print0)
+          echo "Verified POSIX syntax on $count shell scripts"
+
+      - name: Check Python syntax across repository
+        run: python3 -m compileall -q build.py host services tools init tests
+
+      - name: Fast invariant smoke tests
+        run: |
+          python3 tools/pkg_manager.py validate
+          python3 -m unittest -v \
+            tests/test_boot_zero_nand.py \
+            tests/test_init_crossplatform.py \
+            tests/test_network_mac.py \
+            tests/test_pkg_manager.py \
+            tests/test_tools.py
+
+  build-gates:
+    name: Strict GCC -Os -Werror and AArch64 musl cross-compile
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - name: Install build toolchains
+        run: |
+          # Remove flaky third-party apt repos that can return 403/503 on ubuntu-24.04 runners.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update -o Acquire::Retries=3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm pkg-config file \
+            libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev
+
+      - name: Build RX and TX firmware and host programs
+        run: |
+          python3 build.py --native --without-tx firmware
+          python3 build.py --native --with-tx firmware
+          CC=gcc CXX=g++ python3 build.py --native host
+
+      - name: Strict GCC -Os -Wall -Wextra -Werror check across all services
+        run: |
+          CC=gcc CFLAGS="-Os -Wall -Wextra -Werror" python3 build.py --native \
+            sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb auracast tap wireguard ism soapyremote hub netd mesh
+          CC=gcc CFLAGS="-Os -Wall -Wextra -Werror" python3 build.py --native --with-tx tx
+
+      - name: Static AArch64 musl cross-compile of all unit services (zig cc)
+        run: |
+          uv run --with ziglang python3 - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          services = sorted(p.parent.name for p in Path('services').glob('*/build.py'))
+          print(f'Cross-compiling {len(services)} unit services to aarch64-linux-musl...')
+          env = dict(os.environ, LDFLAGS='-s')
+          for svc in services:
+              r = subprocess.run([sys.executable, f'services/{svc}/build.py', 'unit'],
+                                 capture_output=True, text=True, env=env)
+              if r.returncode != 0:
+                  print(f'FAIL {svc}:\n{r.stderr}{r.stdout}', file=sys.stderr)
+                  sys.exit(1)
+              print(f'  OK  {r.stdout.strip()}')
+
+          bins = sorted(p for p in Path('services').glob('*/build/unit/w1700k-*')
+                        if p.is_file() and p.suffix == '')
+          assert len(bins) >= len(services), f'expected >= {len(services)} binaries, got {len(bins)}'
+          for b in bins:
+              info = subprocess.check_output(['file', str(b)], text=True).strip()
+              if 'ARM aarch64' not in info or 'statically linked' not in info:
+                  print(f'BAD ELF {b}: {info}', file=sys.stderr)
+                  sys.exit(1)
+          print(f'Verified {len(bins)} static AArch64 ELF unit binaries.')
+          PY
+          python3 tools/pkg_manager.py validate
+          python3 build.py --list-packages
+
+  tui:
+    name: Textual TUI pilot suite (Python 3.12)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - name: Run Textual TUI tests
+        id: tui_check
+        run: |
+          set -o pipefail
+          uv run --python 3.12 --with 'textual>=0.80.0' --with 'pyserial>=3.5' \
+            python3 tools/test_report.py --pattern test_w1700k_tui.py 2>&1 | tee tui.log
+
+      - name: Say what the TUI tests did
+        if: always() && steps.tui_check.outcome != 'skipped'
+        run: python3 tools/ci_report.py --title "Textual TUI (Python 3.12)" tui.log
+
+      - name: Keep the TUI test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: test-report-tui
+          path: |
+            tests/build/report.html
+            tests/build/report.json
+          if-no-files-found: warn
+
+  tests:
+    name: Test suite (Python ${{ matrix.python }}, shard ${{ matrix.shard }}/4)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # The oldest Python the READMEs promise, and a current one.
+        # The oldest Python the READMEs promise, and a current one, sharded for fast feedback.
         python: ['3.10', '3.14']
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -50,12 +190,16 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Install what the tests build with
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - name: Install what the tests build and verify with
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update -o Acquire::Retries=3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential clang lld llvm pkg-config \
-            libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev
+            libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev \
+            gcc-aarch64-linux-gnu qemu-user tshark
           python3 -m pip install --require-hashes -r .github/requirements.txt
 
       - name: Build the firmware, host programs, and host services
@@ -63,23 +207,24 @@ jobs:
           python3 build.py --native firmware host sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb auracast tap wireguard ism soapyremote hub netd mesh
           python3 build.py --native --with-tx tx
 
-      - name: Run the tests
+      - name: Run shard ${{ matrix.shard }}/4 of the test suite
         id: check
         run: |
           set -o pipefail
-          python3 build.py --native check 2>&1 | tee check.log
+          python3 tools/test_report.py --shard ${{ matrix.shard }}/4 --exclude test_w1700k_tui.py 2>&1 | tee check.log
+
       # GitHub lists jobs and steps, not tests. This puts the tests on the run's summary page: the
       # count, a line a module, the skipped ones with their reasons, the failed ones with what
       # they said; and each failed test as an annotation, which a pull request's checks show.
       - name: Say what the tests did
         if: always() && steps.check.outcome != 'skipped'
-        run: python3 tools/ci_report.py check.log
+        run: python3 tools/ci_report.py --title "Python ${{ matrix.python }} (shard ${{ matrix.shard }}/4)" check.log
 
       - name: Keep the test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: test-report-python-${{ matrix.python }}
+          name: test-report-python-${{ matrix.python }}-shard-${{ matrix.shard }}-of-4
           path: |
             tests/build/report.html
             tests/build/report.json

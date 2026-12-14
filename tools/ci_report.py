@@ -24,6 +24,7 @@ annotated and the tenth says how many more there are. The summary has every one.
 no record (the run stopped before the tests, or in the middle of one), the end of the log stands
 in for it.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -68,18 +69,20 @@ def counted(report):
     return f'{report.get("total", 0)} tests in {report.get("seconds", 0):.0f} s: ' + (', '.join(parts) or 'none ran')
 
 
-def annotations(report, log):
+def annotations(report, log, title=None):
     """The lines that make the annotations."""
+    prefix = f'{title}: ' if title else ''
     if report is None:
         tail = '\n'.join(log.splitlines()[-LOG_LINES:]) or 'the run printed nothing'
-        return [f'::error title={value("build.py check left no record of its tests")}::{data(tail)}']
+        return [f'::error title={value(prefix + "build.py check left no record of its tests")}::{data(tail)}']
     tests = named(report, BAD)
-    lines = [f'::{"error" if tests else "notice"} title={value(report.get("host", "tests"))}::{data(counted(report))}']
-    lines += [f'::error title={value(name)}::{data(name + chr(10) + (detail[-DETAIL_MOST:] or "failed"))}'
+    heading = title or report.get('host', 'tests')
+    lines = [f'::{"error" if tests else "notice"} title={value(heading)}::{data(counted(report))}']
+    lines += [f'::error title={value(prefix + name)}::{data(name + chr(10) + (detail[-DETAIL_MOST:] or "failed"))}'
               for name, detail in tests[:SHOWN - 1]]
     if len(tests) > SHOWN - 1:
         rest = ', '.join(name for name, _ in tests[SHOWN - 1:])
-        lines.append(f'::error title={value(f"and {len(tests) - SHOWN + 1} more")}::{data(rest[:DETAIL_MOST])}')
+        lines.append(f'::error title={value(f"{prefix}and {len(tests) - SHOWN + 1} more")}::{data(rest[:DETAIL_MOST])}')
     return lines
 
 
@@ -108,12 +111,15 @@ def plain(report, log):
     return lines + ['']
 
 
-def summary(report, log):
+def summary(report, log, title=None):
     """The run's summary page, in Markdown."""
     if report is None:
         tail = '\n'.join(log.splitlines()[-LOG_LINES:])
-        return f'### build.py check left no record of its tests\n\n```\n{tail}\n```\n'
-    parts = [f'### {counted(report)}\n', f'{report.get("host", "")}\n']
+        heading = f'{title}: build.py check left no record of its tests' if title else 'build.py check left no record of its tests'
+        return f'### {heading}\n\n```\n{tail}\n```\n'
+    heading = f'{title} — {counted(report)}' if title else counted(report)
+    shard_meta = f' · shard {report["shard"]}' if report.get('shard') else ''
+    parts = [f'### {heading}\n', f'{report.get("host", "")}{shard_meta}\n']
     for name, detail in named(report, BAD):
         parts.append(f'<details open><summary>failed: <code>{name}</code></summary>\n\n'
                      f'```\n{detail[-DETAIL_MOST:]}\n```\n\n</details>\n')
@@ -126,29 +132,49 @@ def summary(report, log):
                      f'{counts.get("skipped", 0) or ""} | {module.get("seconds", 0):.1f} | {cell(module.get("about", ""))} |')
     skipped = named(report, ('skipped',))
     if skipped:
-        parts.append(f'\n<details><summary>{len(skipped)} skipped, and why</summary>\n\n| test | reason |\n|---|---|')
+        by_reason = {}
+        for name, detail in skipped:
+            by_reason.setdefault(cell(detail), []).append(name)
+        parts.append(f'\n<details><summary>{len(skipped)} skipped ({len(by_reason)} distinct reasons)</summary>\n\n'
+                     '| count | reason |\n|--:|---|')
+        for reason, names in sorted(by_reason.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            parts.append(f'| {len(names)} | {reason} |')
+        parts.append('\n| test | reason |\n|---|---|')
         parts += [f'| `{name}` | {cell(detail)} |' for name, detail in skipped]
+        parts.append('\n</details>')
+    slow_mods = sorted(report.get('modules', []), key=lambda m: -m.get('seconds', 0))[:8]
+    if slow_mods and slow_mods[0].get('seconds', 0) >= 1.0:
+        parts.append('\n<details><summary>Slowest modules</summary>\n\n| module | tests | seconds |\n|---|--:|--:|')
+        for m in slow_mods:
+            parts.append(f'| `{m["name"]}` | {len(m.get("tests", []))} | {m.get("seconds", 0):.1f} |')
         parts.append('\n</details>')
     return '\n'.join(parts) + '\n'
 
 
 def main(argv):
-    if len(argv) not in (2, 3):
-        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
-        return 2
-    log = Path(argv[1])
-    path = Path(argv[2]) if len(argv) == 3 else ROOT / 'tests/build/report.json'
+    parser = argparse.ArgumentParser(prog=Path(argv[0]).name if argv else 'ci_report.py',
+                                     description='Summarize test_report.py output for GitHub Actions.')
+    parser.add_argument('log', help='test run log file')
+    parser.add_argument('report', nargs='?', default=str(ROOT / 'tests/build/report.json'),
+                        help='report.json path (default: tests/build/report.json)')
+    parser.add_argument('--title', default=None, help='optional job/shard heading prefix')
+    try:
+        args = parser.parse_args(argv[1:])
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+    log = Path(args.log)
+    path = Path(args.report)
     text = log.read_text(encoding='utf-8', errors='replace') if log.is_file() else ''
     try:
         report = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         report = None
-    for line in plain(report, text) + annotations(report, text):
+    for line in plain(report, text) + annotations(report, text, title=args.title):
         print(line)
     where = os.environ.get('GITHUB_STEP_SUMMARY')
     if where:
         with open(where, 'a', encoding='utf-8', newline='\n') as page:
-            page.write(summary(report, text))
+            page.write(summary(report, text, title=args.title))
     return 0
 
 

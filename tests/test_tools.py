@@ -3,6 +3,7 @@
 pass, a failure, an error and a skip, its exit status, and the page; and the list of modes the
 on-unit sweep (tools/unit_sweep.py) walks for a link, which needs no unit to work out."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -94,6 +95,61 @@ class Report(unittest.TestCase):
         self.assertNotIn('W1700K0000000001', page)
         self.assertIn('71.0 Msps arrived, not 80', page)
         self.assertIn('rainbow, breathing', page)
+
+    def test_sharding_and_exclude_partition_all_modules(self):
+        with tempfile.TemporaryDirectory() as td:
+            tests = Path(td) / 'tests'
+            tests.mkdir()
+            for name in ('test_a.py', 'test_b.py', 'test_c.py', 'test_d.py', 'test_skip_me.py'):
+                (tests / name).write_text(
+                    'import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n',
+                    encoding='utf-8',
+                )
+            seen = []
+            for k in (1, 2, 3):
+                out = Path(td) / f'out-{k}'
+                r = subprocess.run(
+                    [sys.executable, str(ROOT / 'tools' / 'test_report.py'),
+                     '--tests', str(tests), '--out', str(out),
+                     '--exclude', 'test_skip_*.py', '--shard', f'{k}/3'],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                rep = json.loads((out / 'report.json').read_text(encoding='utf-8'))
+                self.assertEqual(rep['shard'], f'{k}/3')
+                seen.extend(m['name'] for m in rep['modules'])
+            self.assertEqual(sorted(seen), ['test_a', 'test_b', 'test_c', 'test_d'])
+            self.assertEqual(len(seen), len(set(seen)))
+
+            # Invalid shard rejected with exit code 2
+            bad = subprocess.run(
+                [sys.executable, str(ROOT / 'tools' / 'test_report.py'),
+                 '--tests', str(tests), '--shard', '4/3'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(bad.returncode, 2)
+
+    def test_ci_report_title_skip_summary_and_annotations(self):
+        import ci_report
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'check.log'
+            log.write_text('sample log\n', encoding='utf-8')
+            summary_md = Path(td) / 'summary.md'
+            old = os.environ.get('GITHUB_STEP_SUMMARY')
+            os.environ['GITHUB_STEP_SUMMARY'] = str(summary_md)
+            try:
+                rc = ci_report.main(['ci_report.py', '--title', 'Python 3.14 (shard 1/4)',
+                                     str(log), str(self.out / 'report.json')])
+            finally:
+                if old is None:
+                    os.environ.pop('GITHUB_STEP_SUMMARY', None)
+                else:
+                    os.environ['GITHUB_STEP_SUMMARY'] = old
+            self.assertEqual(rc, 0)
+            md = summary_md.read_text(encoding='utf-8')
+            self.assertIn('### Python 3.14 (shard 1/4) — 4 tests', md)
+            self.assertIn('1 skipped (1 distinct reasons)', md)
+            self.assertIn('no unit on this bench', md)
 
 
 class SweepModes(unittest.TestCase):

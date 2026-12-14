@@ -26,6 +26,7 @@ RCS = OVERLAY / 'etc/init.d/rcS'
 INITTAB = OVERLAY / 'etc/inittab'
 MESH_SCRIPT = SBIN / 'w1700k-mesh'
 KEYSLOT_SCRIPT = SBIN / 'w1700k-keyslot'
+WIREGUARD_SCRIPT = SBIN / 'w1700k-wireguard'
 
 FORBIDDEN_BOOT_TOKENS = re.compile(
     r'(?:^|[^A-Za-z0-9_-])'
@@ -35,7 +36,7 @@ FORBIDDEN_BOOT_TOKENS = re.compile(
 
 # Scripts invoked at boot that legitimately support explicit post-boot operator
 # subcommands touching /durable (audited per boot-path function/case branch).
-SCRIPTS_WITH_EXPLICIT_DURABLE_OPS = {'w1700k-mesh', 'w1700k-keyslot'}
+SCRIPTS_WITH_EXPLICIT_DURABLE_OPS = {'w1700k-mesh', 'w1700k-keyslot', 'w1700k-wireguard'}
 
 
 def _strip_sh_comments(text: str) -> list[tuple[int, str]]:
@@ -162,6 +163,26 @@ class StaticBootZeroNandAuditTest(unittest.TestCase):
                 self.assertNotIn('in_durable', code)
                 self.assertNotIn('DURABLE_RUN', code)
                 self.assertNotIn('/durable', code)
+
+    def test_w1700k_wireguard_boot_path_never_touches_durable(self):
+        text = WIREGUARD_SCRIPT.read_text(encoding='utf-8')
+        for fn in ('read_enabled', 'cmd_run'):
+            body = _extract_sh_function(text, fn)
+            for lineno, code in _strip_sh_comments(body):
+                self.assertIsNone(
+                    FORBIDDEN_BOOT_TOKENS.search(code),
+                    f'w1700k-wireguard {fn}() line {lineno} calls forbidden NAND command: {code.strip()}',
+                )
+                self.assertNotIn('DURABLE_RUN', code, f'w1700k-wireguard {fn}() must not call DURABLE_RUN')
+                self.assertNotIn('DURABLE_CONF', code, f'w1700k-wireguard {fn}() must not read DURABLE_CONF')
+                self.assertNotIn('/durable', code, f'w1700k-wireguard {fn}() must not access /durable')
+                self.assertNotRegex(
+                    code, r'\b(?:persist_durable|load_durable)\b',
+                    f'w1700k-wireguard {fn}() must not invoke durable ops',
+                )
+        # Explicit operator subcommands remain wired.
+        self.assertRegex(text, r'(?m)^\s*save\)\s+cmd_save\s*;;$')
+        self.assertRegex(text, r'(?m)^\s*load-durable\)\s+load_durable\s*;;$')
 
     def test_boot_enabled_c_daemons_never_invoke_durable_or_system_update(self):
         boot_daemon_dirs = [
@@ -370,6 +391,47 @@ class DynamicBootZeroNandCanaryTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(canary_log.exists(), 'w1700k-keyslot boot must never call durable-run')
+
+    def test_w1700k_wireguard_run_zero_durable_invocations(self):
+        fake_bin = self.tmp / 'wg-bin'
+        fake_bin.mkdir()
+        # Stub sleep so `exec sleep 15` in cmd_run exits immediately without waiting.
+        fake_sleep = fake_bin / 'sleep'
+        fake_sleep.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        fake_sleep.chmod(0o755)
+        fake_wgd = fake_bin / 'w1700k-wgd'
+        fake_wgd.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        fake_wgd.chmod(0o755)
+
+        for enabled in ('0', '1'):
+            with self.subTest(WIREGUARD_ENABLE=enabled):
+                case_dir = self.tmp / f'wg-{enabled}'
+                case_dir.mkdir()
+                conf = case_dir / 'wireguard.conf'
+                conf.write_text(f'WIREGUARD_ENABLE={enabled}\n', encoding='utf-8')
+                canary_log = case_dir / 'durable-canary.log'
+                canary_shim = self._make_failing_durable_shim(canary_log)
+                env = dict(
+                    os.environ,
+                    PATH=f'{fake_bin}:{os.environ.get("PATH", "")}',
+                    W1700K_WG_CONF=str(conf),
+                    W1700K_WG_RUN=str(case_dir / 'run'),
+                    W1700K_WGD=str(fake_wgd),
+                    W1700K_WG_DURABLE_RUN=str(canary_shim),
+                    W1700K_WG_DURABLE_CONF=str(case_dir / 'durable' / 'wireguard.conf'),
+                )
+                r = subprocess.run(
+                    ['sh', str(WIREGUARD_SCRIPT), 'run'],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=10,
+                )
+                self.assertEqual(r.returncode, 0, f'stderr={r.stderr}\nstdout={r.stdout}')
+                self.assertFalse(
+                    canary_log.exists(),
+                    f'w1700k-wireguard run (WIREGUARD_ENABLE={enabled}) must never call durable-run',
+                )
 
 
 if __name__ == '__main__':

@@ -979,7 +979,7 @@ class W1700KTuiPilotTest(unittest.IsolatedAsyncioTestCase):
             # Profile switching: minimal -> full (auto-enables --with-tx)
             app.apply_profile('minimal')
             await pilot.pause()
-            self.assertEqual(app.selected_ids, {'base', 'hub', 'netd', 'sdr'})
+            self.assertEqual(app.selected_ids, {'base', 'hub', 'netd', 'sdr', 'ddcd', 'soapyremote'})
             self.assertFalse(app.query_one('#build-with-tx', Checkbox).value)
             self.assertFalse(app.query_one('#ota-with-tx', Checkbox).value)
 

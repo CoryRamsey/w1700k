@@ -23,6 +23,7 @@ one is there, the page shows it too, with when it was run.
 import argparse
 import ast
 import datetime
+import fnmatch
 import html
 import json
 import os
@@ -121,12 +122,12 @@ def git(*arguments):
         return ''
 
 
-def gather(tests, records, seconds):
+def gather(tests, records, seconds, shard=None):
     modules = {}
     for record in records:
         modules.setdefault(record['module'], []).append(record)
     counts = {key: sum(r['outcome'] == key for r in records) for key in OUTCOMES}
-    return {
+    report = {
         'when': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
         'seconds': round(seconds, 1),
         'commit': git('rev-parse', '--short', 'HEAD'), 'branch': git('rev-parse', '--abbrev-ref', 'HEAD'),
@@ -138,6 +139,9 @@ def gather(tests, records, seconds):
                      'counts': {key: sum(r['outcome'] == key for r in rows) for key in OUTCOMES}}
                     for name, rows in sorted(modules.items())],
     }
+    if shard:
+        report['shard'] = shard
+    return report
 
 
 # --- the page ---
@@ -246,6 +250,7 @@ def page(report, sweep=None):
     slow = sorted((t for m in report['modules'] for t in m['tests']), key=lambda t: -t['seconds'])[:8]
     verdict = 'All tests passed' if not bad else f'{bad} test{"s" if bad != 1 else ""} failed'
     commit = report['commit'] + (' with uncommitted changes' if report['modified'] else '')
+    shard_note = f' · shard {html.escape(report["shard"])}' if report.get('shard') else ''
     slow_rows = ''.join(f'<tr><td>{html.escape(words(t["name"]))}<span class="group">{html.escape(t["module"])}'
                         f'</span></td><td class="t">{t["seconds"]:.2f} s</td></tr>' for t in slow)
     return f'''<!doctype html>
@@ -253,7 +258,7 @@ def page(report, sweep=None):
 <title>W1700K SDR test report</title><style>{CSS}</style></head><body><main>
 <h1>{verdict}</h1>
 <div class="sub">W1700K SDR test suite · {html.escape(report['when'])} · {html.escape(report['branch'])} at {html.escape(commit)}
- · {html.escape(report['host'])}</div>
+ · {html.escape(report['host'])}{shard_note}</div>
 <div class="verdict">
 <div class="tile ok"><b>{counts['passed']}</b><span>passed</span></div>
 <div class="tile{' bad' if bad else ''}"><b>{bad}</b><span>failed</span></div>
@@ -274,17 +279,56 @@ include what its class builds once before its first test.</span></summary><div c
 '''
 
 
+def parse_shard(spec):
+    """Parse 'K/N' (1-indexed shard K of N) into (k, n), or raise ValueError."""
+    if not spec or '/' not in spec:
+        raise ValueError(f'invalid shard {spec!r}: expected K/N (e.g. 1/4)')
+    left, right = spec.split('/', 1)
+    k, n = int(left), int(right)
+    if n < 1 or k < 1 or k > n:
+        raise ValueError(f'invalid shard {spec!r}: require 1 <= K <= N')
+    return k, n
+
+
+def discover_suite(tests_dir, pattern='test*.py', excludes=(), shard=None):
+    """Discover tests under tests_dir, optionally excluding globs and selecting shard K/N."""
+    if not excludes and not shard:
+        return unittest.defaultTestLoader.discover(tests_dir, pattern=pattern)
+    root = Path(tests_dir)
+    names = sorted(
+        p.name for p in root.iterdir()
+        if p.is_file() and fnmatch.fnmatch(p.name, pattern)
+        and not any(fnmatch.fnmatch(p.name, pat) for pat in excludes)
+    )
+    if shard:
+        k, n = parse_shard(shard)
+        names = [name for idx, name in enumerate(names) if idx % n == k - 1]
+    suite = unittest.TestSuite()
+    for name in names:
+        suite.addTests(unittest.defaultTestLoader.discover(tests_dir, pattern=name))
+    return suite
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--tests', default=str(ROOT / 'tests'), help='where the tests are (default: tests/)')
     parser.add_argument('--out', help='where the report goes (default: TESTS/build/)')
     parser.add_argument('--pattern', default='test*.py', help='which files hold tests (default: %(default)s)')
+    parser.add_argument('--exclude', action='append', default=[], metavar='GLOB',
+                        help='exclude test files matching GLOB (repeatable)')
+    parser.add_argument('--shard', default=None, metavar='K/N',
+                        help='run deterministic round-robin shard K of N (1-indexed, e.g. 1/4)')
     args = parser.parse_args()
+    if args.shard:
+        try:
+            parse_shard(args.shard)
+        except ValueError as exc:
+            parser.error(str(exc))
     out = Path(args.out) if args.out else Path(args.tests) / 'build'
     began = time.perf_counter()
-    suite = unittest.defaultTestLoader.discover(args.tests, pattern=args.pattern)
+    suite = discover_suite(args.tests, pattern=args.pattern, excludes=args.exclude, shard=args.shard)
     result = unittest.TextTestRunner(resultclass=Recorder).run(suite)
-    report = gather(args.tests, result.records, time.perf_counter() - began)
+    report = gather(args.tests, result.records, time.perf_counter() - began, shard=args.shard)
     out.mkdir(parents=True, exist_ok=True)
     sweep = None
     if (out / 'unit-sweep.json').is_file():

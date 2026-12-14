@@ -51,7 +51,7 @@ def build(kind):
     out = HERE / 'build' / kind
     if kind == 'unit':
         compiler, extra = cbuild.cross_compiler(CROSS_DEFAULT, UNIT_CFLAGS)
-        ldflags = ['-static']
+        ldflags = ['-static', *cbuild.gc_sections_ldflags(kind), '-s']
     else:
         compiler, extra, ldflags = cbuild.tool('CC', 'cc'), [], []
     includes = [f'-I{ROOT / path}' for path in INCLUDES]

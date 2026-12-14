@@ -322,6 +322,15 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             self.assertEqual(ev_args[ev_args.index('-source') + 1], '127.0.0.1:57014')
 
             # w1700k-sdr resolves live IPv4 from /run/w1700k-net/<iface>.env
+            # Stub `ip` on PATH so host routing tables (e.g. non-eth0 CI runners) cannot
+            # override EXPORT_IF=eth1 via resolve_egress_iface() or leak a runner IP.
+            fake_bin = td / 'bin'
+            fake_bin.mkdir()
+            fake_ip = fake_bin / 'ip'
+            fake_ip.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+            fake_ip.chmod(0o755)
+            sdr_env = dict(base_env, PATH=f'{fake_bin}:{os.environ.get("PATH", "")}')
+
             net_run = td / 'net-run'
             net_run.mkdir()
             (net_run / 'eth1.env').write_text('IFACE=eth1\nROLE=export\nCONFIG_MODE=auto\nSTATE=dhcp\nIP=192.168.50.42\n', encoding='utf-8')
@@ -330,10 +339,11 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             r_sdr = subprocess.run(
                 ['sh', str(OVERLAY / 'usr/sbin/w1700k-sdr'), 'args'],
                 capture_output=True, text=True,
-                env=dict(base_env, W1700K_SDR_CONF=str(sdr_conf), W1700K_NET_RUN=str(net_run),
+                env=dict(sdr_env, W1700K_SDR_CONF=str(sdr_conf), W1700K_NET_RUN=str(net_run),
                          W1700K_SDR_RUN=str(td / 'sdr-run')),
             )
             sdr_args = r_sdr.stdout.splitlines()
+            self.assertEqual(sdr_args[sdr_args.index('--iface') + 1], 'eth1')
             self.assertEqual(sdr_args[sdr_args.index('--src-ip') + 1], '192.168.50.42')
 
             # w1700k-sdr with SDR_IFACE=eth2 uses eth2.env or EXPORT2_ADDRESS fallback
@@ -343,12 +353,33 @@ class OverlayScriptsAndWildcardBindsTest(unittest.TestCase):
             r_sdr2 = subprocess.run(
                 ['sh', str(OVERLAY / 'usr/sbin/w1700k-sdr'), 'args'],
                 capture_output=True, text=True,
-                env=dict(base_env, W1700K_SDR_CONF=str(sdr_conf), W1700K_NET_RUN=str(net_run),
+                env=dict(sdr_env, W1700K_SDR_CONF=str(sdr_conf), W1700K_NET_RUN=str(net_run),
                          W1700K_SDR_RUN=str(td / 'sdr-run')),
             )
             sdr2_args = r_sdr2.stdout.splitlines()
             self.assertEqual(sdr2_args[sdr2_args.index('--iface') + 1], 'eth2')
             self.assertEqual(sdr2_args[sdr2_args.index('--src-ip') + 1], '10.77.1.1')
+
+            # w1700k-sdr without SDR_IFACE follows `ip -4 route get` when a non-eth0 egress exists
+            fake_ip.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = "-4" ] && [ "$2" = "route" ] && [ "$3" = "get" ]; then\n'
+                '  echo "10.77.1.10 dev eth2 src 10.77.1.1 uid 0"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 1\n',
+                encoding='utf-8',
+            )
+            sdr_conf.write_text('SDR_PORT=7700\nSDR_DST_IP=10.77.1.10\n', encoding='utf-8')
+            r_sdr3 = subprocess.run(
+                ['sh', str(OVERLAY / 'usr/sbin/w1700k-sdr'), 'args'],
+                capture_output=True, text=True,
+                env=dict(sdr_env, W1700K_SDR_CONF=str(sdr_conf), W1700K_NET_RUN=str(net_run),
+                         W1700K_SDR_RUN=str(td / 'sdr-run')),
+            )
+            sdr3_args = r_sdr3.stdout.splitlines()
+            self.assertEqual(sdr3_args[sdr3_args.index('--iface') + 1], 'eth2')
+            self.assertEqual(sdr3_args[sdr3_args.index('--src-ip') + 1], '10.77.1.1')
 
 
 class WiringAndProvisioningSafetyTest(unittest.TestCase):
