@@ -255,12 +255,19 @@ TARGET_TO_STEP = {'esb-video': 'esb_video', 'ddcd': 'ddc', 'fpvd': 'fpv'}
 def _selected_default_steps(with_tx=False):
     pkg_env = os.environ.get('W1700K_PACKAGES', '').strip()
     if not pkg_env:
-        return list(STEPS) if with_tx else list(RX_STEPS)
-    import pkg_manager
-    selection = pkg_manager.resolve_selection(
-        selected_ids=pkg_env.split(','),
-        with_tx=(None if with_tx else False),
-    )
+        if not (ROOT / 'services/manifest.json').is_file() or not (ROOT / 'tools/pkg_manager.py').is_file():
+            return list(STEPS) if with_tx else list(RX_STEPS)
+        import pkg_manager
+        selection = pkg_manager.resolve_selection(
+            profile='default',
+            with_tx=(True if with_tx else False),
+        )
+    else:
+        import pkg_manager
+        selection = pkg_manager.resolve_selection(
+            selected_ids=pkg_env.split(','),
+            with_tx=(None if with_tx else False),
+        )
     if not selection.ok:
         raise cbuild.BuildFailed('package selection conflicts: ' + '; '.join(selection.conflicts))
     steps = ['module', 'clients']

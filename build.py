@@ -181,11 +181,19 @@ def _load_pkg_manager():
 
 def _resolve_package_selection(packages=None, exclude_packages=None, profile=None, with_tx=False,
                                explicit_with_tx=False, explicit_without_tx=False):
-    """Resolve optional --packages / --exclude-packages / --profile flags."""
-    if not packages and not exclude_packages and not profile:
-        return None, None, None
+    """Resolve package selection flags, defaulting to the manifest's `default` profile when available."""
+    explicit_pkg_flags = bool(packages or exclude_packages or profile)
+    if not explicit_pkg_flags:
+        if os.environ.get('W1700K_PACKAGES', '').strip():
+            return None, None, None
+        if not (ROOT / 'services/manifest.json').is_file() or not (ROOT / 'tools/pkg_manager.py').is_file():
+            return None, None, None
+        profile = 'default'
     pm = _load_pkg_manager()
-    tx_arg = True if explicit_with_tx else (False if explicit_without_tx else None)
+    if explicit_pkg_flags:
+        tx_arg = True if explicit_with_tx else (False if explicit_without_tx else None)
+    else:
+        tx_arg = True if with_tx else False
     try:
         selection = pm.resolve_selection(
             selected_ids=packages,

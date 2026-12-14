@@ -67,14 +67,13 @@ WIREGUARD = ROOT / 'services/wireguard/build/unit/w1700k-wgd'
 ISM = ROOT / 'services/ism/build/unit/w1700k-ismd'
 SOAPYREMOTE = ROOT / 'services/soapyremote/build/unit/w1700k-soapyremoted'
 TX = ROOT / 'services/tx/build/unit/w1700k-txd'
-# Overlay files and inittab lines omitted from the default image unless explicitly selected.
+# Overlay files and inittab lines omitted from the hardcoded fallback image when no manifest is available.
 OPTIONAL_DEFAULT_OFF_OVERLAY = {
     'usr/sbin/w1700k-wfb', 'etc/w1700k/wfb.conf',
     'usr/sbin/w1700k-auracast', 'etc/w1700k/auracast.conf',
     'usr/sbin/w1700k-tap', 'etc/w1700k/tap.conf',
     'usr/sbin/w1700k-wireguard', 'etc/w1700k/wireguard.conf',
     'usr/sbin/w1700k-ism', 'etc/w1700k/ism.conf',
-    'usr/sbin/w1700k-soapyremote', 'etc/w1700k/soapyremote.conf',
 }
 OPTIONAL_DEFAULT_OFF_INITTAB = {
     '::respawn:/usr/sbin/w1700k-wfb run',
@@ -82,7 +81,6 @@ OPTIONAL_DEFAULT_OFF_INITTAB = {
     '::respawn:/usr/sbin/w1700k-tap run',
     '::respawn:/usr/sbin/w1700k-wireguard run',
     '::respawn:/usr/sbin/w1700k-ism run',
-    '::respawn:/usr/sbin/w1700k-soapyremote run',
 }
 # Overlay files and inittab line included only when building the --with-tx path.
 TX_OVERLAY_FILES = {'usr/sbin/w1700k-tx', 'etc/w1700k/tx.conf'}
@@ -240,23 +238,36 @@ def firmware_files(directory=FIRMWARE):
 
 
 def _pkg_filter(with_tx=False, selected_packages=None):
-    """Return `(pkg_manager, manifest, selection)` when package selection is active, else None."""
+    """Return `(pkg_manager, manifest, selection)` from explicit selection or the manifest's
+    `default` profile when available; return `None` only when no manifest is present so callers
+    can fall back to the hardcoded default lists."""
     pkg_list = selected_packages
+    use_default_profile = False
     if pkg_list is None:
         env_val = os.environ.get('W1700K_PACKAGES', '').strip()
-        if not env_val:
-            return None
-        pkg_list = env_val.split(',')
+        if env_val:
+            pkg_list = env_val.split(',')
+        else:
+            if not (ROOT / 'services/manifest.json').is_file() or not (ROOT / 'tools/pkg_manager.py').is_file():
+                return None
+            use_default_profile = True
     tools_dir = str(ROOT / 'tools')
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     import pkg_manager
     mf = pkg_manager.load_manifest()
-    selection = pkg_manager.resolve_selection(
-        selected_ids=pkg_list,
-        with_tx=(None if with_tx else False),
-        manifest=mf,
-    )
+    if use_default_profile:
+        selection = pkg_manager.resolve_selection(
+            profile='default',
+            with_tx=(True if with_tx else False),
+            manifest=mf,
+        )
+    else:
+        selection = pkg_manager.resolve_selection(
+            selected_ids=pkg_list,
+            with_tx=(None if with_tx else False),
+            manifest=mf,
+        )
     require(selection.ok, 'package selection conflicts: ' + '; '.join(selection.conflicts))
     return pkg_manager, mf, selection
 
@@ -322,7 +333,7 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
         budget = pm.estimate_squashfs_budget(selection.resolved, built_dir=ROOT, manifest=mf)
         stamp = {
             'schema': 1,
-            'profile': os.environ.get('W1700K_PROFILE') or None,
+            'profile': os.environ.get('W1700K_PROFILE') or selection.profile,
             'packages': list(selection.resolved),
             'pruned_packages': [
                 pkg.id for pkg in mf.packages.values()
@@ -353,6 +364,7 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
             ('netd', NETD),
             ('mesh', MESH),
             ('ddcd', DDC),
+            ('soapyremote', SOAPYREMOTE),
             ('fpvd', FPV),
         ]
         if installed_set is not None and 'wfb' in installed_set:
@@ -365,8 +377,6 @@ def overlay_files(with_sdr, with_tx=False, selected_packages=None):
             service_bins.append(('wireguard', WIREGUARD))
         if installed_set is not None and 'ism' in installed_set:
             service_bins.append(('ism', ISM))
-        if installed_set is not None and 'soapyremote' in installed_set:
-            service_bins.append(('soapyremote', SOAPYREMOTE))
         if with_tx:
             service_bins.append(('tx', TX))
         if installed_set is not None:

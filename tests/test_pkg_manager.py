@@ -695,6 +695,66 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertIn('w1700k-sdr', inittab)
         self.assertNotIn('w1700k-elrs', inittab)
 
+    def test_default_profile_used_when_no_flags_and_hardcoded_fallback_includes_soapyremote(self):
+        # 1. With manifest present and no --profile/--packages, build.py uses default profile (+ tx iff --with-tx)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ('W1700K_PACKAGES', 'W1700K_PROFILE', 'W1700K_TX')}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            sel_rx, _, targets_rx = build_mod._resolve_package_selection(with_tx=False)
+            self.assertIsNotNone(sel_rx)
+            self.assertEqual(sel_rx.profile, 'default')
+            self.assertIn('soapyremote', sel_rx.resolved)
+            self.assertIn('ddcd', sel_rx.resolved)
+            self.assertIn('sdr', sel_rx.resolved)
+            self.assertNotIn('tx', sel_rx.resolved)
+            self.assertIn('soapyremote', targets_rx)
+
+            sel_tx, _, targets_tx = build_mod._resolve_package_selection(with_tx=True, explicit_with_tx=True)
+            self.assertIsNotNone(sel_tx)
+            self.assertEqual(sel_tx.profile, 'default')
+            self.assertIn('soapyremote', sel_tx.resolved)
+            self.assertIn('tx', sel_tx.resolved)
+            self.assertIn('soapyremote', targets_tx)
+            self.assertIn('tx', targets_tx)
+
+            # sdr.py default steps also resolve default profile when manifest is available
+            sdr_rx = sdr_mod._selected_default_steps(with_tx=False)
+            sdr_tx = sdr_mod._selected_default_steps(with_tx=True)
+            self.assertIn('soapyremote', sdr_rx)
+            self.assertIn('ddc', sdr_rx)
+            self.assertNotIn('tx', sdr_rx)
+            self.assertIn('soapyremote', sdr_tx)
+            self.assertIn('tx', sdr_tx)
+
+            # rootfs overlay_files uses default profile when manifest is available
+            rf_tx = rootfs_mod.overlay_files(with_sdr=False, with_tx=True)
+            self.assertIn('usr/sbin/w1700k-soapyremote', rf_tx)
+            self.assertIn('etc/w1700k/soapyremote.conf', rf_tx)
+            self.assertIn('usr/sbin/w1700k-tx', rf_tx)
+            self.assertIn('::respawn:/usr/sbin/w1700k-soapyremote run', rf_tx['etc/inittab'][0].decode('utf-8'))
+            stamp = json.loads(rf_tx['etc/w1700k/packages.json'][0].decode('utf-8'))
+            self.assertEqual(stamp['profile'], 'default')
+            self.assertIn('soapyremote', stamp['packages'])
+            self.assertIn('tx', stamp['packages'])
+
+            # 2. When no manifest is available, build.py/sdr.py/rootfs fall back to hardcoded lists including soapyremote
+            with tempfile.TemporaryDirectory() as td:
+                empty_root = Path(td)
+                with mock.patch.object(build_mod, 'ROOT', empty_root):
+                    self.assertEqual(build_mod._resolve_package_selection(with_tx=True), (None, None, None))
+                with mock.patch.object(sdr_mod, 'ROOT', empty_root):
+                    fb_steps = sdr_mod._selected_default_steps(with_tx=False)
+                    self.assertEqual(fb_steps, list(sdr_mod.RX_STEPS))
+                    self.assertIn('soapyremote', fb_steps)
+                with mock.patch.object(rootfs_mod, 'ROOT', empty_root):
+                    self.assertIsNone(rootfs_mod._pkg_filter(with_tx=True))
+                    fb_files = rootfs_mod.overlay_files(with_sdr=False, with_tx=True)
+                    self.assertIn('usr/sbin/w1700k-soapyremote', fb_files)
+                    self.assertIn('etc/w1700k/soapyremote.conf', fb_files)
+                    self.assertIn('::respawn:/usr/sbin/w1700k-soapyremote run', fb_files['etc/inittab'][0].decode('utf-8'))
+                    self.assertNotIn('etc/w1700k/packages.json', fb_files)
+                    self.assertNotIn('usr/sbin/w1700k-soapyremote', rootfs_mod.OPTIONAL_DEFAULT_OFF_OVERLAY)
+                    self.assertNotIn('::respawn:/usr/sbin/w1700k-soapyremote run', rootfs_mod.OPTIONAL_DEFAULT_OFF_INITTAB)
+
     def test_sandbox_deploy_packages_subcommands_and_build_selection(self):
         r_list = subprocess.run(
             [sys.executable, str(ROOT / 'tools/sandbox_deploy.py'), 'packages', 'list', '--json'],
