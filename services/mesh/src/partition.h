@@ -52,6 +52,7 @@ struct mesh_band_partition {
 	int freq_start_mhz;
 	int freq_end_mhz;
 	int lo_mhz;
+	int lo_khz;		/* exact LO in kHz (ESB uses .5 MHz half-channel offsets to avoid DC spurs) */
 	int filter_mhz;		/* 20/40/80/160/320, 0 if N/A */
 	int chan_start;		/* channel range start, -1 if N/A */
 	int chan_end;		/* channel range end, -1 if N/A */

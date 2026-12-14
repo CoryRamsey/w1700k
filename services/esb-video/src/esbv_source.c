@@ -27,12 +27,15 @@
 #include "esbv.h"
 
 #define READ_BUF_SIZE 65536
+#define MESH_STATE_MAX_BYTES 65536u
+#define REMOTE_TCP_COOLDOWN_MS 5000LL
 
 struct esbv_source {
 	char source_addr[256];
 	char dial_addr[256];
 	char mesh_sock[256];
 	char local_sock[256];
+	char mesh_state_path[256];
 	char pcap_file[256];
 	int is_unix;
 	int auto_mesh_unix;
@@ -58,6 +61,21 @@ struct buf_reader {
 	size_t len;
 };
 
+struct promote_probe {
+	const char *mesh_sock;
+	const char *mesh_state_path;
+	int check_remote;
+	int64_t remote_retry_after_ms;
+};
+
+static int64_t mono_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
 static int unix_sock_ready(const char *path)
 {
 	struct stat st;
@@ -65,8 +83,177 @@ static int unix_sock_ready(const char *path)
 	return path && path[0] && stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
 }
 
+/* Depth-aware, string-aware top-level JSON key lookup (depth == 1 inside root '{ ... }').
+ * Never matches keys nested inside peers[] or child objects. */
+static const char *json_find_top_val(const char *json, const char *want_key)
+{
+	if (!json || !want_key || !want_key[0])
+		return NULL;
+	size_t klen = strlen(want_key);
+	int depth = 0, in_str = 0, esc = 0;
+	const char *kstart = NULL;
+
+	for (const char *p = json; *p; p++) {
+		char c = *p;
+
+		if (in_str) {
+			if (esc) {
+				esc = 0;
+			} else if (c == '\\') {
+				esc = 1;
+			} else if (c == '"') {
+				in_str = 0;
+				if (depth == 1 && kstart) {
+					size_t len = (size_t)(p - kstart);
+					const char *q = p + 1;
+
+					while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')
+						q++;
+					if (*q == ':' && len == klen && memcmp(kstart, want_key, klen) == 0) {
+						q++;
+						while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')
+							q++;
+						return *q ? q : NULL;
+					}
+				}
+				kstart = NULL;
+			}
+			continue;
+		}
+		if (c == '"') {
+			in_str = 1;
+			if (depth == 1)
+				kstart = p + 1;
+		} else if (c == '{' || c == '[') {
+			depth++;
+		} else if (c == '}' || c == ']') {
+			depth--;
+			if (depth <= 0)
+				break;
+		}
+	}
+	return NULL;
+}
+
+static int validate_lan_ipv4_endpoint(const char *ep, char out_ip[20], uint16_t *out_port)
+{
+	if (!ep || !ep[0] || !out_ip || !out_port)
+		return 0;
+	const char *colon = strchr(ep, ':');
+
+	if (!colon || strchr(colon + 1, ':') != NULL)
+		return 0;
+	size_t hlen = (size_t)(colon - ep);
+
+	if (hlen < 7u || hlen >= 16u)
+		return 0;
+	char host[20];
+
+	memcpy(host, ep, hlen);
+	host[hlen] = '\0';
+
+	const char *pstr = colon + 1;
+
+	if (!pstr[0])
+		return 0;
+	unsigned long pval = 0;
+
+	for (const char *q = pstr; *q; q++) {
+		if (*q < '0' || *q > '9')
+			return 0;
+		pval = pval * 10ul + (unsigned long)(*q - '0');
+		if (pval > 65535ul)
+			return 0;
+	}
+	if (pval < 1024ul || pval > 65535ul)
+		return 0;
+
+	struct in_addr ina;
+
+	if (inet_pton(AF_INET, host, &ina) != 1)
+		return 0;
+	uint32_t ip = ntohl(ina.s_addr);
+	int ok_lan = ((ip & 0xff000000u) == 0x0a000000u) ||	/* 10.0.0.0/8 */
+		     ((ip & 0xfff00000u) == 0xac100000u) ||	/* 172.16.0.0/12 */
+		     ((ip & 0xffff0000u) == 0xc0a80000u) ||	/* 192.168.0.0/16 */
+		     ((ip & 0xffff0000u) == 0xa9fe0000u) ||	/* 169.254.0.0/16 */
+		     ((ip & 0xff000000u) == 0x7f000000u);	/* 127.0.0.0/8 */
+
+	if (!ok_lan)
+		return 0;
+	snprintf(out_ip, 20, "%s", host);
+	*out_port = (uint16_t)pval;
+	return 1;
+}
+
+static int read_mesh_merged_tcp(const char *state_path, char out_ip[20], uint16_t *out_port)
+{
+	if (!state_path || !state_path[0] || !out_ip || !out_port)
+		return 0;
+	FILE *f = fopen(state_path, "rb");
+
+	if (!f)
+		return 0;
+	char *buf = malloc(MESH_STATE_MAX_BYTES + 1u);
+
+	if (!buf) {
+		fclose(f);
+		return 0;
+	}
+	size_t n = fread(buf, 1, MESH_STATE_MAX_BYTES, f);
+
+	fclose(f);
+	if (n == 0) {
+		free(buf);
+		return 0;
+	}
+	buf[n] = '\0';
+
+	/* Only followers promote to leader's TCP merged relay (leaders use local /tmp/esb-mesh.sock). */
+	const char *lv = json_find_top_val(buf, "is_leader");
+
+	if (!lv || strncmp(lv, "false", 5) != 0) {
+		free(buf);
+		return 0;
+	}
+	const char *ev = json_find_top_val(buf, "merged_tcp_endpoint");
+
+	if (!ev || *ev != '"') {
+		free(buf);
+		return 0;
+	}
+	ev++;
+	char raw_ep[64];
+	size_t o = 0;
+
+	while (*ev && *ev != '"' && *ev != '\\' && o + 1 < sizeof(raw_ep))
+		raw_ep[o++] = *ev++;
+	raw_ep[o] = '\0';
+	int valid = (*ev == '"') && validate_lan_ipv4_endpoint(raw_ep, out_ip, out_port);
+
+	free(buf);
+	return valid ? 1 : 0;
+}
+
+static int promote_probe_ready(const struct promote_probe *pp)
+{
+	if (!pp)
+		return 0;
+	if (pp->mesh_sock && unix_sock_ready(pp->mesh_sock))
+		return 1;
+	if (pp->check_remote && pp->mesh_state_path && pp->mesh_state_path[0] &&
+	    mono_now_ms() >= pp->remote_retry_after_ms) {
+		char ip[20];
+		uint16_t port = 0;
+
+		if (read_mesh_merged_tcp(pp->mesh_state_path, ip, &port))
+			return 1;
+	}
+	return 0;
+}
+
 static int br_read_full(struct buf_reader *r, atomic_int *stopping, uint8_t *dst, size_t need,
-			int *out_eof, const char *promote_sock, int *out_promote,
+			int *out_eof, const struct promote_probe *probe, int *out_promote,
 			char *err_buf, size_t err_cap)
 {
 	size_t got = 0;
@@ -88,12 +275,12 @@ static int br_read_full(struct buf_reader *r, atomic_int *stopping, uint8_t *dst
 			*out_eof = 1;
 			return -1;
 		}
-		if (promote_sock) {
+		if (probe) {
 			struct pollfd pfd = { .fd = r->fd, .events = POLLIN };
 			int pr = poll(&pfd, 1, 250);
 
 			if (pr == 0) {
-				if (unix_sock_ready(promote_sock)) {
+				if (promote_probe_ready(probe)) {
 					if (out_promote)
 						*out_promote = 1;
 					return -1;
@@ -311,8 +498,43 @@ static int dial_tcp(const char *addr, atomic_int *stopping, char *err_buf, size_
 	return fd;
 }
 
+/* Direct IPv4-only TCP dialer (no DNS resolution) with short timeout for leader merged relay. */
+static int dial_tcp_ipv4(const char *ip_str, uint16_t port, atomic_int *stopping,
+			 int timeout_ms, char *err_buf, size_t err_cap)
+{
+	struct sockaddr_in sin;
+
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	sin.sin_port = htons(port);
+	if (inet_pton(AF_INET, ip_str, &sin.sin_addr) != 1) {
+		snprintf(err_buf, err_cap, "invalid ipv4");
+		return -1;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+	if (fd < 0) {
+		snprintf(err_buf, err_cap, "socket: %s", strerror(errno));
+		return -1;
+	}
+	int one = 1;
+
+	setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+	int idle = 15;
+
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+	if (connect_nonblock(fd, (struct sockaddr *)&sin, sizeof(sin),
+			     stopping, timeout_ms, err_buf, err_cap) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
-			   const char *promote_sock, int *out_promote,
+			   const struct promote_probe *probe, int *out_promote,
 			   int *out_eof, char *err_buf, size_t err_cap)
 {
 	struct buf_reader *br = calloc(1, sizeof(*br));
@@ -331,7 +553,7 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 	uint8_t gh_buf[24];
 
 	if (br_read_full(br, &s->stopping, gh_buf, sizeof(gh_buf), out_eof,
-			 promote_sock, out_promote, err_buf, err_cap) != 0) {
+			 probe, out_promote, err_buf, err_cap) != 0) {
 		free(br);
 		free(raw);
 		return -1;
@@ -362,11 +584,11 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 	uint32_t now_tick = 0;
 	struct timespec last_probe = { 0, 0 };
 
-	if (promote_sock)
+	if (probe)
 		clock_gettime(CLOCK_MONOTONIC, &last_probe);
 
 	while (!atomic_load(&s->stopping)) {
-		if (promote_sock && (now_tick & 15u) == 0) {
+		if (probe && (now_tick & 15u) == 0) {
 			struct timespec cur;
 
 			clock_gettime(CLOCK_MONOTONIC, &cur);
@@ -375,7 +597,7 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 
 			if (dms >= 500) {
 				last_probe = cur;
-				if (unix_sock_ready(promote_sock)) {
+				if (promote_probe_ready(probe)) {
 					if (out_promote)
 						*out_promote = 1;
 					break;
@@ -385,7 +607,7 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 		uint8_t rh[16];
 
 		if (br_read_full(br, &s->stopping, rh, sizeof(rh), out_eof,
-				 promote_sock, out_promote, err_buf, err_cap) != 0)
+				 probe, out_promote, err_buf, err_cap) != 0)
 			break;
 
 		uint32_t ts_sec = 0, ts_sub = 0, incl_len = 0;
@@ -398,7 +620,7 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 		}
 		if (incl_len > 0 &&
 		    br_read_full(br, &s->stopping, raw, incl_len, out_eof,
-				 promote_sock, out_promote, err_buf, err_cap) != 0)
+				 probe, out_promote, err_buf, err_cap) != 0)
 			break;
 
 		struct esbv_packet pkt;
@@ -484,11 +706,12 @@ static void *source_thread(void *arg)
 
 	int backoff_ms = 500;
 	const int max_backoff_ms = 10000;
+	int64_t remote_retry_after_ms = 0;
 
 	while (!atomic_load(&s->stopping)) {
 		char err_buf[160] = "";
 		int fd = -1;
-		int on_mesh = 0;
+		int on_mesh = 0; /* 0 = local unix, 1 = local mesh unix, 2 = leader merged TCP */
 
 		if (s->is_unix && s->auto_mesh_unix) {
 			if (unix_sock_ready(s->mesh_sock)) {
@@ -496,9 +719,32 @@ static void *source_thread(void *arg)
 				if (fd >= 0) {
 					on_mesh = 1;
 					pthread_mutex_lock(&s->mu);
+					snprintf(s->status.mode, sizeof(s->status.mode), "unix");
 					snprintf(s->status.address, sizeof(s->status.address),
 						 "unix://%.240s", s->mesh_sock);
 					pthread_mutex_unlock(&s->mu);
+				}
+			}
+			if (fd < 0 && !atomic_load(&s->stopping) &&
+			    mono_now_ms() >= remote_retry_after_ms) {
+				char rem_ip[20];
+				uint16_t rem_port = 0;
+
+				if (read_mesh_merged_tcp(s->mesh_state_path, rem_ip, &rem_port)) {
+					char rem_err[160] = "";
+
+					fd = dial_tcp_ipv4(rem_ip, rem_port, &s->stopping, 1500,
+							   rem_err, sizeof(rem_err));
+					if (fd >= 0) {
+						on_mesh = 2;
+						pthread_mutex_lock(&s->mu);
+						snprintf(s->status.mode, sizeof(s->status.mode), "tcp");
+						snprintf(s->status.address, sizeof(s->status.address),
+							 "tcp://%s:%u", rem_ip, (unsigned)rem_port);
+						pthread_mutex_unlock(&s->mu);
+					} else {
+						remote_retry_after_ms = mono_now_ms() + REMOTE_TCP_COOLDOWN_MS;
+					}
 				}
 			}
 			if (fd < 0 && !atomic_load(&s->stopping)) {
@@ -506,6 +752,7 @@ static void *source_thread(void *arg)
 				if (fd >= 0) {
 					on_mesh = 0;
 					pthread_mutex_lock(&s->mu);
+					snprintf(s->status.mode, sizeof(s->status.mode), "unix");
 					snprintf(s->status.address, sizeof(s->status.address),
 						 "unix://%.240s", s->local_sock);
 					pthread_mutex_unlock(&s->mu);
@@ -535,9 +782,16 @@ static void *source_thread(void *arg)
 
 		int eof = 0;
 		int promote = 0;
-		const char *psock = (s->auto_mesh_unix && !on_mesh) ? s->mesh_sock : NULL;
+		struct promote_probe probe_cfg = {
+			.mesh_sock = s->mesh_sock,
+			.mesh_state_path = s->mesh_state_path,
+			.check_remote = (on_mesh == 0) ? 1 : 0,
+			.remote_retry_after_ms = remote_retry_after_ms,
+		};
+		const struct promote_probe *probe_ptr =
+			(s->auto_mesh_unix && on_mesh != 1) ? &probe_cfg : NULL;
 
-		consume_pcap_fd(s, fd, 0, psock, &promote, &eof, err_buf, sizeof(err_buf));
+		consume_pcap_fd(s, fd, 0, probe_ptr, &promote, &eof, err_buf, sizeof(err_buf));
 
 		pthread_mutex_lock(&s->mu);
 		s->active_fd = -1;
@@ -547,13 +801,15 @@ static void *source_thread(void *arg)
 		if (atomic_load(&s->stopping))
 			return NULL;
 		if (promote) {
-			/* Seamless promotion from local /tmp/esb.sock -> /tmp/esb-mesh.sock */
+			/* Seamless promotion: local /tmp/esb.sock -> /tmp/esb-mesh.sock or leader TCP relay */
 			continue;
 		}
 		const char *msg = (!eof && err_buf[0]) ? err_buf : "upstream closed connection";
 
 		set_disconnected(s, msg, 1);
 		if (on_mesh && s->auto_mesh_unix) {
+			if (on_mesh == 2)
+				remote_retry_after_ms = mono_now_ms() + REMOTE_TCP_COOLDOWN_MS;
 			/* Immediate fallback to local /tmp/esb.sock when mesh relay closes */
 			continue;
 		}
@@ -599,13 +855,16 @@ struct esbv_source *esbv_source_new(const char *source_addr, const char *pcap_fi
 		if (s->is_unix) {
 			const char *env_mesh = getenv("W1700K_ESB_MESH_SOCK");
 			const char *env_loc = getenv("W1700K_ESB_LOCAL_SOCK");
+			const char *env_state = getenv("W1700K_MESH_STATE");
 			const char *ms = (env_mesh && env_mesh[0]) ? env_mesh : "/tmp/esb-mesh.sock";
 			const char *ls = (env_loc && env_loc[0]) ? env_loc : "/tmp/esb.sock";
+			const char *st = (env_state && env_state[0]) ? env_state : "/run/w1700k-mesh/state.json";
 
 			if (strcmp(s->dial_addr, ls) == 0 || strcmp(s->dial_addr, ms) == 0) {
 				s->auto_mesh_unix = 1;
 				snprintf(s->mesh_sock, sizeof(s->mesh_sock), "%s", ms);
 				snprintf(s->local_sock, sizeof(s->local_sock), "%s", ls);
+				snprintf(s->mesh_state_path, sizeof(s->mesh_state_path), "%s", st);
 			}
 		}
 	}

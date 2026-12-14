@@ -88,10 +88,11 @@ arguments() {
 	if [ "${ESB_MESH_PARTITION:-1}" != 0 ] && [ -x "$MESH_SLICE" ]; then
 		ms_out=$("$MESH_SLICE" esb 2>/dev/null) || ms_out=""
 		if [ -n "$ms_out" ]; then
-			ms_lo="" ms_flt="" ms_cs="" ms_ce=""
+			ms_lo="" ms_lo_khz="" ms_flt="" ms_cs="" ms_ce=""
 			while IFS='=' read -r k v; do
 				case "$k" in
 				MESH_SLICE_LO_MHZ) ms_lo=$v ;;
+				MESH_SLICE_LO_KHZ) ms_lo_khz=$v ;;
 				MESH_SLICE_FILTER_MHZ) ms_flt=$v ;;
 				MESH_SLICE_CHAN_START) ms_cs=$v ;;
 				MESH_SLICE_CHAN_END) ms_ce=$v ;;
@@ -99,13 +100,25 @@ arguments() {
 			done <<EOF
 $ms_out
 EOF
-			case "$ms_lo" in
-			''|*[!0-9]*) ;;
-			*) [ "$esb_lo" = "2462.5e6" ] && [ "$ms_lo" -gt 0 ] && esb_lo="${ms_lo}e6" ;;
+			case "$ms_lo_khz" in
+			''|*[!0-9]*)
+				case "$ms_lo" in
+				''|*[!0-9]*) ;;
+				*) [ "$esb_lo" = "2462.5e6" ] && [ "$ms_lo" -gt 0 ] && esb_lo="${ms_lo}e6" ;;
+				esac
+				;;
+			*)
+				if [ "$esb_lo" = "2462.5e6" ] && [ "$ms_lo_khz" -gt 0 ]; then
+					esb_lo="${ms_lo_khz}e3"
+				fi
+				;;
 			esac
 			case "$ms_flt" in
 			20|40|80|160|320)
 				[ "$esb_filter" = "320" ] && esb_filter="$ms_flt"
+				if [ "${ESB_MESH_AUTO_RATE:-1}" != 0 ] && [ "$esb_rate" = "160" ] && [ "$ms_flt" -le 80 ]; then
+					esb_rate="80"
+				fi
 				;;
 			esac
 			case "${ms_cs}:${ms_ce}" in

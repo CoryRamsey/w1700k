@@ -1964,24 +1964,26 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertIn('--single-rx', lines)
         self.assertIn('--no-follow', lines)
 
-    def test_esb_mesh_slice_160msps_with_analog_filter(self):
-        """Mesh slices keep --rate 160 (fast Q15 NEON CIC-2 + dual-channel batched DDC) while
-        applying the narrow analog RF filter (--filter 80), LO, and channel subset; explicit
-        ESB_RATE overrides are still respected."""
+    def test_esb_mesh_slice_80msps_half_mhz_and_analog_filter(self):
+        """Mesh slices with filter <= 80 auto-select --rate 80 (fast Q15 NEON CIC-2 /4 + 5:2 FIR),
+        prefer half-MHz MESH_SLICE_LO_KHZ (with MESH_SLICE_LO_MHZ fallback), and respect overrides."""
         net = self.tmp / 'network.conf'
         net.write_text('EXPORT_ADDRESS=10.77.0.1/24\n')
         conf_default = self.tmp / 'esb_default.conf'
         conf_default.write_text('ESB_RATE=160\nESB_LO=2462.5e6\nESB_FILTER=320\nESB_CHANNELS=all\nESB_GPS=0\n')
 
-        def run_with_slice(slice_text, conf_path=conf_default, exit_code=0):
+        def run_with_slice(slice_text, conf_path=conf_default, exit_code=0, extra_env=None):
             ms = self.tmp / 'mock-mesh-slice'
             ms.write_text(f'#!/bin/sh\ncat <<\'EOF\'\n{slice_text}EOF\nexit {exit_code}\n')
             ms.chmod(0o755)
-            res = self._run_sh(ESB_SCRIPT, 'args', env_extra={
+            env = {
                 'W1700K_ESB_CONF': str(conf_path),
                 'W1700K_NETWORK_CONF': str(net),
                 'W1700K_MESH_SLICE': str(ms),
-            })
+            }
+            if extra_env:
+                env.update(extra_env)
+            res = self._run_sh(ESB_SCRIPT, 'args', env_extra=env)
             self.assertEqual(res.returncode, 0, res.stderr)
             lines = res.stdout.splitlines()
             kv = {}
@@ -1990,24 +1992,24 @@ class UnitCoexistenceTest(unittest.TestCase):
                     kv[lines[i]] = lines[i + 1]
             return kv
 
-        # 1. 2-node slot 0: 2400-2470 MHz, LO=2435, filter=80 -> keeps fast rate=160 + analog filter=80
+        # 1. 2-node slot 0: 2400-2470 MHz, LO=2435.5 MHz, filter=80 -> auto rate=80 + half-MHz LO
         kv0 = run_with_slice(
-            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=80\n'
+            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_LO_KHZ=2435500\nMESH_SLICE_FILTER_MHZ=80\n'
             'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
             'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n'
         )
-        self.assertEqual(kv0['--rate'], '160')
-        self.assertEqual(kv0['--lo'], '2435e6')
+        self.assertEqual(kv0['--rate'], '80')
+        self.assertEqual(kv0['--lo'], '2435500e3')
         self.assertEqual(kv0['--filter'], '80')
         self.assertEqual(kv0['--channels'], '0-70')
 
-        # 2. 2-node slot 1: 2462-2525 MHz, LO=2494, filter=80 -> keeps fast rate=160 + analog filter=80
+        # 2. Legacy slice without MESH_SLICE_LO_KHZ -> falls back to MESH_SLICE_LO_MHZ + auto rate=80
         kv1 = run_with_slice(
             'MESH_SLICE_LO_MHZ=2494\nMESH_SLICE_FILTER_MHZ=80\n'
             'MESH_SLICE_FREQ_START=2462\nMESH_SLICE_FREQ_END=2525\n'
             'MESH_SLICE_CHAN_START=62\nMESH_SLICE_CHAN_END=125\n'
         )
-        self.assertEqual(kv1['--rate'], '160')
+        self.assertEqual(kv1['--rate'], '80')
         self.assertEqual(kv1['--lo'], '2494e6')
         self.assertEqual(kv1['--filter'], '80')
         self.assertEqual(kv1['--channels'], '62-125')
@@ -2019,16 +2021,22 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertEqual(kv_sa['--filter'], '320')
         self.assertEqual(kv_sa['--channels'], 'all')
 
-        # 4. Explicit user override ESB_RATE=80 / 40 is respected
-        conf_80 = self.tmp / 'esb_80.conf'
-        conf_80.write_text('ESB_RATE=80\nESB_LO=2462.5e6\nESB_FILTER=320\nESB_CHANNELS=all\nESB_GPS=0\n')
-        kv_80 = run_with_slice(
-            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_FILTER_MHZ=80\n'
+        # 4. Explicit user override ESB_RATE=40 or ESB_MESH_AUTO_RATE=0 is respected
+        conf_40 = self.tmp / 'esb_40.conf'
+        conf_40.write_text('ESB_RATE=40\nESB_LO=2462.5e6\nESB_FILTER=320\nESB_CHANNELS=all\nESB_GPS=0\n')
+        kv_40 = run_with_slice(
+            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_LO_KHZ=2435500\nMESH_SLICE_FILTER_MHZ=80\n'
             'MESH_SLICE_FREQ_START=2400\nMESH_SLICE_FREQ_END=2470\n'
             'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n',
-            conf_path=conf_80,
+            conf_path=conf_40,
         )
-        self.assertEqual(kv_80['--rate'], '80')
+        self.assertEqual(kv_40['--rate'], '40')
+        kv_no_auto = run_with_slice(
+            'MESH_SLICE_LO_MHZ=2435\nMESH_SLICE_LO_KHZ=2435500\nMESH_SLICE_FILTER_MHZ=80\n'
+            'MESH_SLICE_CHAN_START=0\nMESH_SLICE_CHAN_END=70\n',
+            extra_env={'ESB_MESH_AUTO_RATE': '0'},
+        )
+        self.assertEqual(kv_no_auto['--rate'], '160')
 
     def test_three_way_mutual_exclusion(self):
         """Starting any of w1700k-esb, w1700k-elrs, or w1700k-sniffer stops the other two."""

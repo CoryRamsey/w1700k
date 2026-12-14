@@ -151,6 +151,7 @@ struct app_ctx {
 	char focus_addr[12];
 	uint64_t focus_extra_lo, focus_extra_hi;
 	int focus_saved_filter_mhz;
+	int pending_status_flush;
 	struct aoa_cal aoa_cal;
 };
 
@@ -1761,6 +1762,7 @@ static int on_http_control(void *ctx, const char *method, const char *body, char
 			}
 			app->focus_saved_filter_mhz = 0;
 		}
+		app->pending_status_flush = 1;
 	}
 	if (clear_devices && app->pipe)
 		esb_pipe_clear_devices(app->pipe);
@@ -2644,10 +2646,12 @@ static int session(struct app_ctx *app)
 			int cur_gm = app->o->gain_mode;
 			int gm = app->req_gain_mode, rlna = app->req_lna, rlpf = app->req_lpf;
 			int do_filter = app->pending_filter, rf_mhz = app->req_filter_mhz;
+			int do_status = app->pending_status_flush;
 			int focus_on = app->focus_active;
 			int focus_base_flt = app->focus_saved_filter_mhz > 0 ? app->focus_saved_filter_mhz : active_filter_mhz;
 			app->pending_gain_change = 0;
 			app->pending_filter = 0;
+			app->pending_status_flush = 0;
 			pthread_mutex_unlock(&app->lock);
 
 			/* Dynamic RF analog filter narrowing while target focus is active: automatically
@@ -2744,7 +2748,7 @@ static int session(struct app_ctx *app)
 			pthread_mutex_lock(&app->lock);
 			app->rung = rung;
 			pthread_mutex_unlock(&app->lock);
-			if (++status_tick >= STATUS_TICKS || do_filter || do_gain || gain_stepped) {
+			if (++status_tick >= STATUS_TICKS || do_filter || do_gain || gain_stepped || do_status) {
 				status_tick = 0;
 				write_status(app);
 			}

@@ -234,15 +234,17 @@ class MeshCoordE2ETest(unittest.TestCase):
         self.assertEqual(parts['aa01']['band_mode'], 'ism')
         self.assertEqual(parts['aa01']['freq_start_mhz'], 2400)
         self.assertEqual(parts['aa01']['freq_end_mhz'], 2470)
-        self.assertEqual(parts['aa01']['lo_mhz'], 2440)
-        self.assertLessEqual(max(parts['aa01']['lo_mhz'] - parts['aa01']['freq_start_mhz'],
-                                 parts['aa01']['freq_end_mhz'] - parts['aa01']['lo_mhz']), 40)
+        self.assertEqual(parts['aa01']['lo_mhz'], 2435)
+        self.assertEqual(parts['aa01']['lo_khz'], 2435500)
+        self.assertLessEqual(max(parts['aa01']['lo_khz'] / 1000.0 - parts['aa01']['freq_start_mhz'],
+                                 parts['aa01']['freq_end_mhz'] - parts['aa01']['lo_khz'] / 1000.0), 36.0)
         self.assertEqual(parts['aa02']['band_mode'], 'oob')
         self.assertEqual(parts['aa02']['freq_start_mhz'], 2462)
         self.assertEqual(parts['aa02']['freq_end_mhz'], 2525)
-        self.assertEqual(parts['aa02']['lo_mhz'], 2494)
-        self.assertLessEqual(max(parts['aa02']['lo_mhz'] - parts['aa02']['freq_start_mhz'],
-                                 parts['aa02']['freq_end_mhz'] - parts['aa02']['lo_mhz']), 40)
+        self.assertEqual(parts['aa02']['lo_mhz'], 2493)
+        self.assertEqual(parts['aa02']['lo_khz'], 2493500)
+        self.assertLessEqual(max(parts['aa02']['lo_khz'] / 1000.0 - parts['aa02']['freq_start_mhz'],
+                                 parts['aa02']['freq_end_mhz'] - parts['aa02']['lo_khz'] / 1000.0), 36.0)
 
         # Toggle auto-partition off -> reverts both to legacy wide; then back on
         st, _, raw = _http_req(hub_port, 'POST', '/api/mesh/partition', {'enabled': False})

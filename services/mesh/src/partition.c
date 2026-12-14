@@ -129,6 +129,17 @@ int mesh_esb_diversity_valid(const struct mesh_esb_diversity_cfg *cfg)
 	return 0;
 }
 
+static int esb_half_mhz_lo_khz(int s_mhz, int e_mhz)
+{
+	int lo_khz = ((s_mhz + e_mhz) / 2) * 1000 + 500;
+
+	if (lo_khz > 2524500)
+		lo_khz = 2524500;
+	if (lo_khz < 2400500)
+		lo_khz = 2400500;
+	return lo_khz;
+}
+
 static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 			  const struct mesh_esb_diversity_cfg *div)
 {
@@ -136,10 +147,11 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 	p->band_id = 0;
 
 	if (count <= 1) {
-		/* 100% legacy single-node default */
+		/* 100% legacy single-node default (2462.5 MHz half-channel LO) */
 		p->freq_start_mhz = 2400;
 		p->freq_end_mhz = 2525;
 		p->lo_mhz = 2460;
+		p->lo_khz = 2462500;
 		p->filter_mhz = 320;
 		p->chan_start = 0;
 		p->chan_end = 125;
@@ -153,6 +165,7 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 		p->freq_start_mhz = 2400 + div->chan_start;
 		p->freq_end_mhz = 2400 + div->chan_end;
 		p->lo_mhz = div->lo_mhz;
+		p->lo_khz = (div->lo_mhz >= 2525) ? 2524500 : (div->lo_mhz * 1000 + 500);
 		p->filter_mhz = div->filter_mhz;
 		p->chan_start = div->chan_start;
 		p->chan_end = div->chan_end;
@@ -168,7 +181,8 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 		if (slot == 0) {
 			p->freq_start_mhz = 2400;
 			p->freq_end_mhz = 2470;
-			p->lo_mhz = 2440;
+			p->lo_khz = 2435500;
+			p->lo_mhz = 2435;
 			p->filter_mhz = 80;
 			p->chan_start = 0;
 			p->chan_end = 70;
@@ -177,7 +191,8 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 		} else {
 			p->freq_start_mhz = 2462;
 			p->freq_end_mhz = 2525;
-			p->lo_mhz = 2494;
+			p->lo_khz = 2493500;
+			p->lo_mhz = 2493;
 			p->filter_mhz = 80;
 			p->chan_start = 62;
 			p->chan_end = 125;
@@ -187,7 +202,34 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 		return;
 	}
 
-	/* 3+ nodes: equal non-blind sub-bands across 2400..2525 MHz with 6 MHz overlap guards */
+	if (count == 3) {
+		/* 3-node smart ESB split: 2 spatial-diversity partners on noisy ISM (2400-2470)
+		 * + 1 dedicated node on clean OOB (2462-2525), all .5 MHz LOs & 80 MHz LPF/80 Msps. */
+		p->overlap_mhz = 9;
+		p->filter_mhz = 80;
+		if (slot < 2) {
+			p->freq_start_mhz = 2400;
+			p->freq_end_mhz = 2470;
+			p->lo_khz = 2435500;
+			p->lo_mhz = 2435;
+			p->chan_start = 0;
+			p->chan_end = 70;
+			snprintf(p->band_mode, sizeof(p->band_mode), "ism-div");
+			snprintf(p->label, sizeof(p->label), "ism-div 2400-2470 MHz");
+		} else {
+			p->freq_start_mhz = 2462;
+			p->freq_end_mhz = 2525;
+			p->lo_khz = 2493500;
+			p->lo_mhz = 2493;
+			p->chan_start = 62;
+			p->chan_end = 125;
+			snprintf(p->band_mode, sizeof(p->band_mode), "oob");
+			snprintf(p->label, sizeof(p->label), "oob 2462-2525 MHz");
+		}
+		return;
+	}
+
+	/* 4+ nodes: equal non-blind sub-bands across 2400..2525 MHz with 6 MHz overlap guards */
 	int total_span = 125;
 	int base_lo = 2400 + (total_span * slot) / count;
 	int base_hi = 2400 + (total_span * (slot + 1)) / count;
@@ -202,7 +244,8 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 
 	p->freq_start_mhz = s;
 	p->freq_end_mhz = e;
-	p->lo_mhz = (s + e + 1) / 2;
+	p->lo_khz = esb_half_mhz_lo_khz(s, e);
+	p->lo_mhz = p->lo_khz / 1000;
 	if (span <= 40)
 		p->filter_mhz = 40;
 	else if (span <= 80)
@@ -804,6 +847,9 @@ int mesh_partition_compute_full(const struct mesh_cluster *c, int enabled,
 				fill_auracast_ism_slot(bp, eff_slot, eff_count, 0);
 			else if (strcmp(grp, "radar") == 0)
 				fill_radar_slot(bp, eff_slot, eff_count, radar_cfg);
+
+			if (bp->lo_khz == 0 && bp->lo_mhz > 0)
+				bp->lo_khz = bp->lo_mhz * 1000;
 		}
 	}
 
@@ -894,10 +940,10 @@ int mesh_partition_format_array_json(const struct mesh_partition_plan *plan,
 			   "{\"node_id\":\"%s\",\"role\":\"%s\",\"slot\":%u,\"slots\":%u,"
 			   "\"band_mode\":\"%s\",\"label\":\"%s\",\"band_mask\":%d,"
 			   "\"band_id\":%d,\"freq_start_mhz\":%d,\"freq_end_mhz\":%d,"
-			   "\"lo_mhz\":%d,\"filter_mhz\":%d,\"overlap_mhz\":%d",
+			   "\"lo_mhz\":%d,\"lo_khz\":%d,\"filter_mhz\":%d,\"overlap_mhz\":%d",
 			   p->node_id, p->role, (unsigned)p->slot_index, (unsigned)p->slot_count,
 			   p->band_mode, p->label, p->band_mask, p->band_id,
-			   p->freq_start_mhz, p->freq_end_mhz, p->lo_mhz,
+			   p->freq_start_mhz, p->freq_end_mhz, p->lo_mhz, p->lo_khz,
 			   p->filter_mhz, p->overlap_mhz);
 		if (p->chan_start >= 0 && p->chan_end >= 0)
 			psb_printf(&s, ",\"chan_start\":%d,\"chan_end\":%d",

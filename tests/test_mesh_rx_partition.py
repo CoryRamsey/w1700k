@@ -123,23 +123,23 @@ int main(void)
 	uint8_t mac1[6] = { 0x02, 0, 0, 0, 0, 1 };
 	struct mesh_partition_plan plan;
 
-	/* 1. ESB 2-node split: ism (0..70, lo=2440, flt=80) vs oob (62..125, lo=2494, flt=80), both within +-40 MHz */
+	/* 1. ESB 2-node split: ism (0..70, lo=2435.5, flt=80) vs oob (62..125, lo=2493.5, flt=80), within +-36 MHz */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
 	snprintf(c.active_svc, sizeof(c.active_svc), "esb");
 	add_peer(&c, 0, "n02", 2, "esb");
 	assert(mesh_partition_compute(&c, 1, "esb", &plan) == 2);
 	assert(strcmp(plan.items[0].band_mode, "ism") == 0);
-	assert(plan.items[0].lo_mhz == 2440 && plan.items[0].filter_mhz == 80);
+	assert(plan.items[0].lo_mhz == 2435 && plan.items[0].lo_khz == 2435500 && plan.items[0].filter_mhz == 80);
 	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 70);
 	assert(plan.items[0].overlap_mhz == 9);
-	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 40);
-	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 40);
+	assert(plan.items[0].lo_mhz - plan.items[0].freq_start_mhz <= 36);
+	assert(plan.items[0].freq_end_mhz - plan.items[0].lo_mhz <= 36);
 	assert(strcmp(plan.items[1].band_mode, "oob") == 0);
-	assert(plan.items[1].lo_mhz == 2494 && plan.items[1].filter_mhz == 80);
+	assert(plan.items[1].lo_mhz == 2493 && plan.items[1].lo_khz == 2493500 && plan.items[1].filter_mhz == 80);
 	assert(plan.items[1].chan_start == 62 && plan.items[1].chan_end == 125);
 	assert(plan.items[1].overlap_mhz == 9);
-	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 40);
-	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 40);
+	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 36);
+	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 36);
 
 	/* 2. DroneID 2-node split: band 0 vs band 1 */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
@@ -949,11 +949,13 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(p2_self['slots'], 2)
         self.assertEqual(p2_self['band_mode'], 'oob')
 
-        # w1700k-esb args computed from that state.json MUST produce exact ism / oob flags!
-        self.assertIn('--lo 2440e6', args1)
+        # w1700k-esb args computed from that state.json MUST produce exact ism / oob half-MHz LOs & 80 Msps!
+        self.assertIn('--rate 80', args1)
+        self.assertIn('--lo 2435500e3', args1)
         self.assertIn('--filter 80', args1)
         self.assertIn('--channels 0-70', args1)
-        self.assertIn('--lo 2494e6', args2)
+        self.assertIn('--rate 80', args2)
+        self.assertIn('--lo 2493500e3', args2)
         self.assertIn('--filter 80', args2)
         self.assertIn('--channels 62-125', args2)
 

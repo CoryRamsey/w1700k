@@ -137,6 +137,7 @@ struct mesh_peer {
 	struct mesh_replay_win radar_replay;
 	struct mesh_replay_win rmode_replay;
 	struct mesh_replay_win esb_div_replay;
+	struct mesh_replay_win esb_focus_replay;
 };
 
 struct mesh_local_subnet {

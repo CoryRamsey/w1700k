@@ -191,6 +191,7 @@ END {
 					fs = json_int(obj, "freq_start_mhz")
 					fe = json_int(obj, "freq_end_mhz")
 					lo = json_int(obj, "lo_mhz")
+					lo_khz = json_int(obj, "lo_khz")
 					flt = json_int(obj, "filter_mhz")
 					cs0 = json_int(obj, "chan_start")
 					ce0 = json_int(obj, "chan_end")
@@ -206,6 +207,7 @@ END {
 					if (is_uint(fs)) printf "MESH_SLICE_FREQ_START=%s\n", fs
 					if (is_uint(fe)) printf "MESH_SLICE_FREQ_END=%s\n", fe
 					if (is_uint(lo) && (lo + 0) > 0) printf "MESH_SLICE_LO_MHZ=%s\n", lo
+					if (is_uint(lo_khz) && (lo_khz + 0) > 0) printf "MESH_SLICE_LO_KHZ=%s\n", lo_khz
 					if (is_uint(flt)) printf "MESH_SLICE_FILTER_MHZ=%s\n", flt
 					if (is_uint(cs0)) printf "MESH_SLICE_CHAN_START=%s\n", cs0
 					if (is_uint(ce0)) printf "MESH_SLICE_CHAN_END=%s\n", ce0

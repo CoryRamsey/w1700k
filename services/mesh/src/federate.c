@@ -437,21 +437,27 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 				int64_t exact_off = 0;
 
 				if (peer_idx >= 0 && peer_idx < f->esb_node_counter_n &&
-				    signed_diff_u64_checked(loc_rf, peer_rf, &exact_off) == 0 &&
-				    (exact_off > 5000000ll || exact_off < -5000000ll)) {
+				    signed_diff_u64_checked(loc_rf, peer_rf, &exact_off) == 0) {
 					struct mesh_esb_node_counter *pnc = &f->esb_node_counters[peer_idx];
 					int64_t delta_off = 0;
 
-					if (!pnc->rf_off_locked ||
-					    __builtin_sub_overflow(exact_off, pnc->rf_off_us, &delta_off)) {
-						pnc->rf_off_us = exact_off;
-						pnc->rf_off_valid = 1;
-						pnc->rf_off_locked = 1;
-					} else {
-						pnc->rf_off_us += delta_off / 8;
+					if (exact_off > 1000ll || exact_off < -1000ll || pnc->rf_off_locked) {
+						if (!pnc->rf_off_locked ||
+						    __builtin_sub_overflow(exact_off, pnc->rf_off_us, &delta_off) ||
+						    delta_off > 5000000ll || delta_off < -5000000ll) {
+							pnc->rf_off_us = exact_off;
+							pnc->rf_off_valid = 1;
+							pnc->rf_off_locked = 1;
+						} else {
+							int64_t step = (delta_off >= 0)
+									? (delta_off + 4ll) / 8ll
+									: (delta_off - 4ll) / 8ll;
+
+							pnc->rf_off_us += step;
+						}
+						if (!is_local)
+							eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
 					}
-					if (!is_local)
-						eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
 				}
 			}
 
