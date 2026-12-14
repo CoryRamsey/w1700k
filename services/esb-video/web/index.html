@@ -487,6 +487,7 @@ html, body {
     es: null,
     reconTimer: null,
     tiles: new Map(),
+    audioPlayers: new Map(),
     meshClusterSize: 1,
     meshPeers: [],
     meshDiversity: { enabled: false, target_addr: '', lo_mhz: 0, filter_mhz: 0, chan_start: 0, chan_end: 0 },
@@ -665,6 +666,78 @@ html, body {
     });
     return `api/video/frame.jpg?${q.toString()}`;
   }
+  function audioUrl(id) {
+    const q = new URLSearchParams({ device_id: id });
+    return `api/audio/pcm?${q.toString()}`;
+  }
+  function stopTileAudio(id) {
+    const ap = state.audioPlayers.get(id);
+    if (!ap) return;
+    state.audioPlayers.delete(id);
+    try { ap.ctrl.abort(); } catch (_) {}
+    try { if (ap.ctx && ap.ctx.state !== 'closed') ap.ctx.close(); } catch (_) {}
+  }
+  async function startTileAudio(id) {
+    stopTileAudio(id);
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctrl = new AbortController();
+    const ctx = new AC();
+    const ap = { ctrl, ctx, nextTime: 0 };
+    state.audioPlayers.set(id, ap);
+    renderVideoWall();
+    try {
+      if (ctx.state === 'suspended') await ctx.resume();
+      const resp = await fetch(audioUrl(id), { cache: 'no-store', signal: ctrl.signal });
+      if (!resp.ok || !resp.body) { stopTileAudio(id); renderVideoWall(); return; }
+      const reader = resp.body.getReader();
+      let carry = null;
+      while (state.audioPlayers.get(id) === ap) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || !value.length) continue;
+        let bytes = value;
+        if (carry !== null) {
+          const merged = new Uint8Array(value.length + 1);
+          merged[0] = carry;
+          merged.set(value, 1);
+          bytes = merged;
+          carry = null;
+        }
+        const nSamp = bytes.length >> 1;
+        if (bytes.length & 1) carry = bytes[bytes.length - 1];
+        if (nSamp === 0) continue;
+        const buf = ctx.createBuffer(1, nSamp, 8000);
+        const ch = buf.getChannelData(0);
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, nSamp * 2);
+        for (let i = 0; i < nSamp; i++) ch[i] = dv.getInt16(i * 2, true) / 32768.0;
+        const now = ctx.currentTime;
+        if (ap.nextTime < now || ap.nextTime - now > 0.35) ap.nextTime = now + 0.04;
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(ap.nextTime);
+        ap.nextTime += buf.duration;
+      }
+    } catch (_) {
+    } finally {
+      if (state.audioPlayers.get(id) === ap) {
+        stopTileAudio(id);
+        renderVideoWall();
+      }
+    }
+  }
+  function toggleTileAudio(id) {
+    if (state.audioPlayers.has(id)) {
+      stopTileAudio(id);
+      renderVideoWall();
+    } else {
+      startTileAudio(id);
+    }
+  }
+  window.addEventListener('beforeunload', () => {
+    for (const id of Array.from(state.audioPlayers.keys())) stopTileAudio(id);
+  });
 
   function renderHeader() {
     const src = state.snapshot && state.snapshot.source;
@@ -723,6 +796,7 @@ html, body {
           `<label class="vt-label"><span>DQT Q</span><select class="input input-xs mono vt-qual">${qOpts}</select></label>` +
         `</div>` +
         `<div class="vt-actions">` +
+          `<button class="btn btn-sm vt-audio" style="display:none" title="Toggle live 8 kHz G.711 A-law audio stream (muted by default)">&#128263; Audio</button>` +
           `<button class="btn btn-sm vt-focus" title="Lock ESB onto all pipes of this 4-byte TX prefix">Focus TX</button>` +
           `<button class="btn btn-sm vt-div" style="display:none" title="Tune all mesh units (4 antennas) onto this TX hop span">4-Ant Diversity</button>` +
           `<button class="btn btn-sm vt-recon">\u21bb Reconnect</button>` +
@@ -742,6 +816,9 @@ html, body {
       state.quality[dev.id] = Number(selQ.value);
       state.nonce[dev.id] = (state.nonce[dev.id] || 0) + 1;
       renderVideoWall();
+    });
+    el.querySelector('.vt-audio').addEventListener('click', () => {
+      toggleTileAudio(dev.id);
     });
     el.querySelector('.vt-focus').addEventListener('click', () => {
       const cur = ((state.snapshot && state.snapshot.devices) || []).find((d) => d.id === dev.id) || dev;
@@ -767,7 +844,8 @@ html, body {
     if (devs.length === 0) {
       empty.style.display = '';
       wall.style.display = 'none';
-      for (const t of state.tiles.values()) {
+      for (const [id, t] of state.tiles.entries()) {
+        stopTileAudio(id);
         const img = t.el.querySelector('.video-img');
         if (img) img.removeAttribute('src');
         t.el.remove();
@@ -780,6 +858,7 @@ html, body {
     const keep = new Set(devs.map((d) => d.id));
     for (const [id, t] of state.tiles.entries()) {
       if (!keep.has(id)) {
+        stopTileAudio(id);
         const img = t.el.querySelector('.video-img');
         if (img) img.removeAttribute('src');
         t.el.remove();
@@ -801,6 +880,19 @@ html, body {
       el.querySelector('.vt-mode').textContent = dev.active_mode;
 
       const pfx = txPrefix8(dev);
+      const aBtn = el.querySelector('.vt-audio');
+      if (aBtn) {
+        const hasAudio = !!(vs && Number(vs.audio_packets || 0) > 0);
+        if (hasAudio) {
+          const on = state.audioPlayers.has(dev.id);
+          aBtn.style.display = '';
+          aBtn.textContent = on ? '\ud83d\udd0a Mute' : '\ud83d\udd07 Audio';
+          aBtn.style.borderColor = on ? 'var(--emerald)' : '';
+          aBtn.style.color = on ? 'var(--emerald)' : '';
+        } else {
+          aBtn.style.display = 'none';
+        }
+      }
       const fBtn = el.querySelector('.vt-focus');
       if (fBtn) {
         const focused = !!(state.esbFocusAddr && pfx && pfx.startsWith(state.esbFocusAddr));

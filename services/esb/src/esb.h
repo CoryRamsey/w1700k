@@ -167,10 +167,16 @@ void esb_scan_cfg_default(struct esb_scan_cfg *cfg);
 
 typedef void (*esb_found_fn)(void *ctx, const struct esb_packet *p);
 
+#define ESB_SCAN_PACK_MAX_BITS 16384
+#define ESB_SCAN_SCRATCH_BYTES (8u * (ESB_SCAN_PACK_MAX_BITS / 8u + 1u))
+
 int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb_found_fn cb, void *ctx);
 int esb_scan_soft(const uint8_t *bits, const float *soft, int nbits, const struct esb_scan_cfg *cfg,
 		  const struct esb_known_addr *known, int n_known, int *chase_repaired_out,
 		  esb_found_fn cb, void *ctx);
+int esb_scan_soft_scratch(const uint8_t *bits, const float *soft, int nbits, const struct esb_scan_cfg *cfg,
+			  const struct esb_known_addr *known, int n_known, int *chase_repaired_out,
+			  void *scratch, size_t scratch_bytes, esb_found_fn cb, void *ctx);
 
 /* ---- wideband 126-channel burst detector (esb_detect.c) --------------------------------------- */
 

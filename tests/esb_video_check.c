@@ -968,6 +968,535 @@ static void test_arq_harvesting_and_partial_row(void)
 	g_passed++;
 }
 
+static void test_multistream_hash_eviction_and_noise_expiry(void)
+{
+	struct esbv_tracker *tr = esbv_tracker_new(esbv_classifier_default_cfg());
+
+	CHECK(tr != NULL);
+	int64_t base = 1000000; /* > NOISE_EXPIRE_MS (60000) so expiry path exercises */
+
+	/* 8 concurrent interleaved video TXs */
+	for (int round = 0; round < 30; round++) {
+		for (int tx = 0; tx < 8; tx++) {
+			uint8_t raw[50] = { 0 };
+
+			raw[0] = 0x01;
+			raw[1] = (uint8_t)(10 + ((round + tx) % 6));
+			raw[2] = 5;
+			raw[3] = ESBV_FLAG_CRC16 | ESBV_FLAG_ESB | ESBV_FLAG_HAVE_DBM | ESBV_FLAG_VIDEO257;
+			raw[5] = (uint8_t)(-68 - tx);
+			raw[6] = (uint8_t)(-95);
+			raw[7] = 2;
+			raw[10] = 32;
+			raw[12] = (uint8_t)(0x20 + tx);
+			raw[13] = 0x44;
+			raw[14] = 0x88;
+			raw[15] = 0x11;
+			raw[16] = (uint8_t)(0x40 + (round & 3));
+			raw[18] = (uint8_t)(1 + round);
+			if (round == 0) {
+				raw[19] = 0x5a; raw[20] = 0x5a; raw[21] = 0x5a; raw[22] = 0x5a;
+			}
+			struct esbv_packet p;
+
+			CHECK(esbv_parse_esb_frame(raw, sizeof(raw), &p) == 0);
+			p.received_at_ms = base + round * 5;
+			esbv_tracker_ingest(tr, &p);
+		}
+	}
+
+	/* Flood 2500 distinct single-packet noise addresses -> exercises MAX_DEVICES=2048
+	 * eviction + open-addressed backward-shift deletion without losing any of the 8 VTXs. */
+	for (int i = 0; i < 2500; i++) {
+		uint8_t raw[30] = { 0 };
+
+		raw[0] = 0x01;
+		raw[1] = (uint8_t)(i % 70);
+		raw[2] = 5;
+		raw[3] = ESBV_FLAG_CRC16 | ESBV_FLAG_ESB | ESBV_FLAG_HAVE_DBM;
+		raw[5] = (uint8_t)(-88);
+		raw[6] = (uint8_t)(-95);
+		raw[7] = 2;
+		raw[10] = 10;
+		raw[12] = 0x70;
+		raw[13] = (uint8_t)((i >> 8) & 0xff);
+		raw[14] = (uint8_t)(i & 0xff);
+		raw[15] = 0x55;
+		raw[16] = 0x04;
+		struct esbv_packet p;
+
+		CHECK(esbv_parse_esb_frame(raw, sizeof(raw), &p) == 0);
+		p.received_at_ms = base + 500 + (i / 10);
+		CHECK(!esbv_tracker_ingest(tr, &p));
+	}
+
+	struct esbv_stats_snapshot st_only, st_snap;
+	int cnt = 0;
+
+	esbv_tracker_stats_only(tr, &st_only);
+	struct esbv_device_summary *devs = esbv_tracker_snapshot(tr, 0, &st_snap, &cnt);
+
+	CHECK(cnt == 8);
+	CHECK(st_only.video_tx_devices == 8 && st_snap.video_tx_devices == 8);
+	CHECK(st_only.total_packets == st_snap.total_packets);
+	CHECK(st_only.filtered_noise_devices == st_snap.filtered_noise_devices);
+	free(devs);
+
+	/* Advance 70 seconds and push packets to trigger stale noise expiry */
+	int64_t later = base + 75000;
+
+	for (int i = 0; i < 2060; i++) {
+		uint8_t raw[50] = { 0 };
+
+		raw[0] = 0x01; raw[1] = 12; raw[2] = 5;
+		raw[3] = ESBV_FLAG_CRC16 | ESBV_FLAG_ESB | ESBV_FLAG_HAVE_DBM | ESBV_FLAG_VIDEO257;
+		raw[5] = (uint8_t)(-68); raw[6] = (uint8_t)(-95); raw[7] = 2; raw[10] = 32;
+		raw[12] = 0x20; raw[13] = 0x44; raw[14] = 0x88; raw[15] = 0x11; raw[16] = 0x40;
+		raw[18] = (uint8_t)(1 + (i % 254));
+		struct esbv_packet p;
+
+		CHECK(esbv_parse_esb_frame(raw, sizeof(raw), &p) == 0);
+		p.received_at_ms = later + i;
+		CHECK(esbv_tracker_ingest(tr, &p));
+	}
+
+	esbv_tracker_stats_only(tr, &st_only);
+	CHECK(st_only.video_tx_devices == 8);
+	CHECK(st_only.filtered_noise_devices == 0);
+
+	esbv_tracker_free(tr);
+	g_passed++;
+}
+
+static void test_mesh_skew_late_pkt_dup_sof_windowed_loss_and_q_osc(void)
+{
+	uint8_t scan[4096];
+	size_t scan_len = build_neutral_frame_scan(scan, sizeof(scan));
+	int total_pkts = (int)((scan_len + 30) / 31);
+	int64_t base_ms = 500000;
+
+	/* 1. Late negative-dt packet + duplicate SOF + interleaved audio burst + 0.5ms mesh jitter */
+	struct esbv_video_stream *st = esbv_video_stream_new("56:95:a9:a9:cc/38",
+							     esbv_video_default_params(), NULL, NULL);
+	esbv_video_stream_sub_add(st);
+	double ts = 100.0;
+
+	for (int f = 0; f < 4; f++) {
+		/* Alternate quality byte on lossless frames to exercise zero-transcode fast path */
+		scan[9] = (f & 1) ? 0xa5 : 0xc3;
+		for (int i = 0; i < total_pkts; i++) {
+			size_t off = (size_t)i * 31;
+			size_t ncopy = (scan_len - off) < 31 ? (scan_len - off) : 31;
+			uint8_t seq = (uint8_t)(1 + ((f * 80 + i) % 254));
+			double jitter = (i & 1) ? 0.00045 : 0.0; /* 450 us alternating mesh skew */
+			struct esbv_packet p;
+
+			make_video_pkt(seq, scan + off, ncopy, ts + jitter, base_ms + f * 150, &p);
+			esbv_video_stream_ingest(st, &p);
+			/* Duplicate SOF 15 ms later (mid-frame, past slot 30!) -> MUST NOT clobber last_seq or double-decode */
+			if (i == 0) {
+				struct esbv_packet pdup;
+
+				make_video_pkt(seq, scan + off, ncopy, ts + 0.005, base_ms + f * 150 + 5, &pdup);
+				esbv_video_stream_ingest(st, &pdup);
+			}
+			if (i == 35) {
+				struct esbv_packet pdup_mid;
+				uint8_t sof_seq = (uint8_t)(1 + ((f * 80) % 254));
+
+				make_video_pkt(sof_seq, scan, 31, ts + 0.00005, base_ms + f * 150 + 6, &pdup_mid);
+				esbv_video_stream_ingest(st, &pdup_mid);
+			}
+			/* Very late stale packet (>50 ms behind) mid-frame -> MUST NOT corrupt seq/loss */
+			if (i == 30 && f > 0) {
+				struct esbv_packet plate;
+
+				make_video_pkt(200, scan + off, ncopy, ts - 0.060, base_ms + f * 150, &plate);
+				esbv_video_stream_ingest(st, &plate);
+			}
+			ts += 0.000161;
+		}
+		/* Interleaved audio burst (a5a5a5a5 22 dd 00 ff) with jumping seq -> MUST NOT pollute loss */
+		ts += 0.005;
+		uint8_t ahdr[31] = { 0xa5, 0xa5, 0xa5, 0xa5, 34, (uint8_t)~34u, 0x00, 0xff };
+		struct esbv_packet pa;
+
+		make_video_pkt(210, ahdr, 31, ts, base_ms + f * 150 + 30, &pa);
+		esbv_video_stream_ingest(st, &pa);
+		for (int a = 1; a < 34; a++) {
+			uint8_t apl[31];
+
+			memset(apl, 0x55, sizeof(apl));
+			ts += 0.000161;
+			make_video_pkt((uint8_t)(1 + ((210 - 1 + a) % 254)), apl, 31, ts,
+				       base_ms + f * 150 + 30, &pa);
+			esbv_video_stream_ingest(st, &pa);
+		}
+		ts += 0.080;
+	}
+	esbv_video_stream_flush(st);
+	struct esbv_video_stats vs;
+
+	esbv_video_stream_stats(st, &vs);
+	CHECK(vs.frames_decoded == 4);
+	CHECK(vs.last_slices == 17);
+	CHECK(vs.packet_loss_pct == 0.0);
+	CHECK(vs.audio_packets == 4 * 34);
+	esbv_video_stream_free(st);
+
+	/* 2. Sliding 10s windowed packet_loss_pct: genuine 20% loss reported, then recovers to 0% */
+	struct esbv_video_stream *sw = esbv_video_stream_new("56:95:a9:a9:cc/38",
+							     esbv_video_default_params(), NULL, NULL);
+	double wts = 200.0;
+	int64_t wms = 1000000;
+	uint8_t dummy[31] = { 0x11 };
+
+	/* 5 seconds with every 5th packet dropped (~20% loss) */
+	for (int sec = 0; sec < 5; sec++) {
+		for (int k = 0; k < 50; k++) {
+			if (k % 5 == 2) {
+				wts += 0.000161;
+				continue;
+			}
+			struct esbv_packet p;
+
+			make_video_pkt((uint8_t)(1 + ((sec * 50 + k) % 254)), dummy, 31,
+				       wts, wms + (int64_t)sec * 1000, &p);
+			esbv_video_stream_ingest(sw, &p);
+			wts += 0.000161;
+		}
+		wts += 0.050;
+	}
+	esbv_video_stream_flush(sw);
+	esbv_video_stream_stats(sw, &vs);
+	CHECK(vs.packet_loss_pct >= 15.0 && vs.packet_loss_pct <= 25.0);
+
+	/* Next 12 seconds with 0% loss -> old 5s buckets expire out of 10s sliding window */
+	for (int sec = 5; sec < 17; sec++) {
+		for (int k = 0; k < 50; k++) {
+			struct esbv_packet p;
+
+			make_video_pkt((uint8_t)(1 + ((sec * 50 + k) % 254)), dummy, 31,
+				       wts, wms + (int64_t)sec * 1000, &p);
+			esbv_video_stream_ingest(sw, &p);
+			wts += 0.000161;
+		}
+		wts += 0.050;
+	}
+	esbv_video_stream_flush(sw);
+	esbv_video_stream_stats(sw, &vs);
+	CHECK(vs.packet_loss_pct == 0.0);
+	esbv_video_stream_free(sw);
+	g_passed++;
+}
+
+struct audio_cap {
+	int calls;
+	size_t total_samples;
+	int16_t last_pcm[2048];
+	size_t last_n;
+	char last_dev[24];
+};
+
+static void on_test_audio(void *ctx, const char *dev_id, const int16_t *pcm, size_t n)
+{
+	struct audio_cap *c = ctx;
+
+	c->calls++;
+	c->total_samples += n;
+	snprintf(c->last_dev, sizeof(c->last_dev), "%s", dev_id);
+	c->last_n = n < 2048 ? n : 2048;
+	memcpy(c->last_pcm, pcm, c->last_n * sizeof(int16_t));
+}
+
+static void test_alaw_audio_decoder_and_burst_assembly(void)
+{
+	/* 1. ITU-T G.711 A-law LUT exact reference values & sign symmetry */
+	CHECK(esbv_alaw_to_pcm16(0xD5) == 8);
+	CHECK(esbv_alaw_to_pcm16(0x55) == -8);
+	CHECK(esbv_alaw_to_pcm16(0xAA) == 32256);
+	CHECK(esbv_alaw_to_pcm16(0x2A) == -32256);
+	for (int i = 0; i < 128; i++)
+		CHECK(esbv_alaw_to_pcm16((uint8_t)(i | 0x80u)) == -esbv_alaw_to_pcm16((uint8_t)i));
+
+	/* 2. Listener-gated burst assembly: 0 calls when unsubscribed, exact 1046 samples + silence fill when subscribed */
+	struct audio_cap cap;
+
+	memset(&cap, 0, sizeof(cap));
+	struct esbv_video_stream *st = esbv_video_stream_new("56:95:a9:a9:cc/38",
+							     esbv_video_default_params(), NULL, NULL);
+	esbv_video_stream_set_audio_cb(st, on_test_audio, &cap);
+	int64_t now = 2000000;
+	double ts = 50.0;
+
+	/* Burst 1 with audio_sub_count == 0 -> MUST NOT invoke audio callback (zero idle CPU) */
+	uint8_t ahdr[31];
+
+	ahdr[0] = 0xa5; ahdr[1] = 0xa5; ahdr[2] = 0xa5; ahdr[3] = 0xa5;
+	ahdr[4] = 34; ahdr[5] = (uint8_t)~34u; ahdr[6] = 0x00; ahdr[7] = 0xff;
+	memset(ahdr + 8, 0xD5, 23);
+	struct esbv_packet pa;
+
+	make_video_pkt(10, ahdr, 31, ts, now, &pa);
+	esbv_video_stream_ingest(st, &pa);
+	for (int a = 1; a < 34; a++) {
+		uint8_t apl[31];
+
+		memset(apl, 0xD5, 31);
+		ts += 0.000161;
+		make_video_pkt((uint8_t)(10 + a), apl, 31, ts, now, &pa);
+		esbv_video_stream_ingest(st, &pa);
+	}
+	esbv_video_stream_flush(st);
+	CHECK(cap.calls == 0);
+
+	/* Burst 2 with audio_sub_add + slot #5 dropped -> 1046 samples with 31-sample zero silence hole */
+	esbv_video_stream_audio_sub_add(st);
+	ts += 0.130;
+	memset(ahdr + 8, 0xD5, 23); /* +8 */
+	make_video_pkt(60, ahdr, 31, ts, now + 130, &pa);
+	esbv_video_stream_ingest(st, &pa);
+	for (int a = 1; a < 34; a++) {
+		ts += 0.000161;
+		if (a == 5)
+			continue; /* missing slot 5 -> must fill samples [23 + 4*31 .. 23 + 5*31) with 0 */
+		uint8_t apl[31];
+
+		memset(apl, (a == 6) ? 0xAA : 0xD5, 31); /* slot 6 = +32256 */
+		make_video_pkt((uint8_t)(60 + a), apl, 31, ts, now + 130, &pa);
+		esbv_video_stream_ingest(st, &pa);
+	}
+	esbv_video_stream_flush(st);
+	CHECK(cap.calls == 1 && cap.last_n == 1046);
+	CHECK(strcmp(cap.last_dev, "56:95:a9:a9:cc/38") == 0);
+	CHECK(cap.last_pcm[0] == 8 && cap.last_pcm[22] == 8);
+	for (int k = 0; k < 31; k++)
+		CHECK(cap.last_pcm[23 + 4 * 31 + k] == 0);
+	CHECK(cap.last_pcm[23 + 5 * 31] == 32256);
+
+	/* Burst 3: channel-hop guard (live Burst [7] regression) + duplicate audio header immunity:
+	 * Truncated burst on ch 22 (slots 0..24) followed 6 ms later by video packets on ch 58
+	 * (missing SOF) whose seq lands in [start_seq+25 .. +33] with 0xAA bytes must NOT bleed
+	 * full-scale ±32k pops into the audio burst; missing tail slots must be zero-filled. */
+	ts += 0.130;
+	memset(ahdr + 8, 0xD5, 23); /* +8 quiet */
+	make_video_pkt(100, ahdr, 31, ts, now + 260, &pa);
+	pa.channel = 22;
+	esbv_video_stream_ingest(st, &pa);
+	/* Duplicate audio header 0.5 ms later on same channel/seq must NOT double-flush */
+	make_video_pkt(100, ahdr, 31, ts + 0.0005, now + 260, &pa);
+	pa.channel = 22;
+	esbv_video_stream_ingest(st, &pa);
+	for (int a = 1; a < 25; a++) {
+		uint8_t apl[31];
+
+		memset(apl, 0xD5, 31);
+		ts += 0.000161;
+		make_video_pkt((uint8_t)(100 + a), apl, 31, ts, now + 260, &pa);
+		pa.channel = 22;
+		esbv_video_stream_ingest(st, &pa);
+	}
+	/* TX hops to channel 58 within 6 ms (< 20 ms AUDIO_BURST_TIMEOUT_S) with dropped video SOF */
+	ts += 0.006;
+	for (int a = 25; a < 34; a++) {
+		uint8_t jpl[31];
+
+		memset(jpl, 0xAA, 31); /* Would decode to +32256 if leaked into audio_burst_raw */
+		ts += 0.000161;
+		make_video_pkt((uint8_t)(100 + a), jpl, 31, ts, now + 266, &pa);
+		pa.channel = 58;
+		esbv_video_stream_ingest(st, &pa);
+	}
+	esbv_video_stream_flush(st);
+	CHECK(cap.calls == 2 && cap.last_n == 1046);
+	for (size_t k = 0; k < 23u + 24u * 31u; k++)
+		CHECK(cap.last_pcm[k] == 8);
+	for (size_t k = 23u + 24u * 31u; k < 1046u; k++)
+		CHECK(cap.last_pcm[k] == 0);
+
+	/* Burst 4: same-channel missed-SOF JPEG overlap after an incomplete audio burst.
+	 * Audio burst on ch 22 declares 34 pkts (~5.5 ms) but stops at slot 20. 9 ms after start
+	 * (> exp_dur with > 2 ms silence gap), a new video frame with dropped SOF starts on the SAME
+	 * channel 22 with seq values landing in [start_seq+21 .. +33] and 0xAA bytes. The audio
+	 * guard must close the burst cleanly with zero-filled trailing slots (0 pops). */
+	ts += 0.130;
+	memset(ahdr + 8, 0xD5, 23);
+	make_video_pkt(150, ahdr, 31, ts, now + 400, &pa);
+	pa.channel = 22;
+	esbv_video_stream_ingest(st, &pa);
+	for (int a = 1; a < 21; a++) {
+		uint8_t apl[31];
+
+		memset(apl, 0xD5, 31);
+		ts += 0.000161;
+		make_video_pkt((uint8_t)(150 + a), apl, 31, ts, now + 400, &pa);
+		pa.channel = 22;
+		esbv_video_stream_ingest(st, &pa);
+	}
+	/* 6 ms quiet gap -> adt = 9.2 ms > exp_dur (~8.6 ms), same channel 22, missed SOF */
+	ts += 0.006;
+	for (int a = 21; a < 34; a++) {
+		uint8_t jpl[31];
+
+		memset(jpl, 0xAA, 31);
+		ts += 0.000161;
+		make_video_pkt((uint8_t)(150 + a), jpl, 31, ts, now + 409, &pa);
+		pa.channel = 22;
+		esbv_video_stream_ingest(st, &pa);
+	}
+	esbv_video_stream_flush(st);
+	CHECK(cap.calls == 3 && cap.last_n == 1046);
+	for (size_t k = 0; k < 23u + 20u * 31u; k++)
+		CHECK(cap.last_pcm[k] == 8);
+	for (size_t k = 23u + 20u * 31u; k < 1046u; k++)
+		CHECK(cap.last_pcm[k] == 0);
+
+	/* Burst 5: sub-8 ms same-channel missed-SOF guard (audio_exp_pkts=16, exp_dur=5.38ms;
+	 * stops at slot 10 (~1.6 ms), 4.5 ms gap -> adt=6.1 ms < 8 ms, dt_prev=4.5 ms): must
+	 * immediately exit in_audio without falling into the >8ms else-return branch. */
+	ts += 0.130;
+	ahdr[4] = 16; ahdr[5] = (uint8_t)~16u;
+	memset(ahdr + 8, 0xD5, 23);
+	make_video_pkt(200, ahdr, 31, ts, now + 540, &pa);
+	pa.channel = 22;
+	esbv_video_stream_ingest(st, &pa);
+	for (int a = 1; a < 11; a++) {
+		uint8_t apl[31];
+
+		memset(apl, 0xD5, 31);
+		ts += 0.000161;
+		make_video_pkt((uint8_t)(200 + a), apl, 31, ts, now + 540, &pa);
+		pa.channel = 22;
+		esbv_video_stream_ingest(st, &pa);
+	}
+	/* 4.5 ms quiet gap -> adt = 6.11 ms (< 8 ms, > exp_dur=5.38 ms) */
+	ts += 0.0045;
+	for (int a = 11; a < 16; a++) {
+		uint8_t jpl[31];
+
+		memset(jpl, 0xAA, 31);
+		ts += 0.000161;
+		make_video_pkt((uint8_t)(200 + a), jpl, 31, ts, now + 546, &pa);
+		pa.channel = 22;
+		esbv_video_stream_ingest(st, &pa);
+	}
+	esbv_video_stream_flush(st);
+	CHECK(cap.calls == 4 && cap.last_n == 23u + 15u * 31u);
+	for (size_t k = 0; k < 23u + 10u * 31u; k++)
+		CHECK(cap.last_pcm[k] == 8);
+	for (size_t k = 23u + 10u * 31u; k < cap.last_n; k++)
+		CHECK(cap.last_pcm[k] == 0);
+
+	/* Burst 6: back-to-back (dt = 161 us, ZERO gap) missed-SOF JPEG Huffman entropy on same
+	 * channel 22 inside active audio burst, PLUS loud 2 kHz tone (+32k, 0, -32k, 0) non-FP check. */
+	ts += 0.130;
+	ahdr[4] = 16; ahdr[5] = (uint8_t)~16u;
+	memset(ahdr + 8, 0xD5, 23);
+	make_video_pkt(10, ahdr, 31, ts, now + 680, &pa);
+	pa.channel = 22;
+	esbv_video_stream_ingest(st, &pa);
+	/* Slot 1: loud 2 kHz pure tone (0xAA=+32256, 0xD5=+8, 0x2A=-32256, 0x55=-8) -> MUST NOT trigger! */
+	{
+		uint8_t tone[31];
+		const uint8_t pat[4] = { 0xAA, 0xD5, 0x2A, 0x55 };
+
+		for (int i = 0; i < 31; i++)
+			tone[i] = pat[i & 3];
+		ts += 0.000161;
+		make_video_pkt(11, tone, 31, ts, now + 680, &pa);
+		pa.channel = 22;
+		esbv_video_stream_ingest(st, &pa);
+	}
+	/* Slots 2..10: back-to-back (dt = 161 us) random JPEG entropy -> pkt #1 must trip audio_done=1! */
+	{
+		uint32_t rng = 0x13579bdfu;
+
+		for (int a = 2; a < 11; a++) {
+			uint8_t jpl[31];
+
+			for (int i = 0; i < 31; i++) {
+				rng = rng * 1664525u + 1013904223u;
+				jpl[i] = (uint8_t)(rng >> 24);
+			}
+			ts += 0.000161;
+			make_video_pkt((uint8_t)(10 + a), jpl, 31, ts, now + 680, &pa);
+			pa.channel = 22;
+			esbv_video_stream_ingest(st, &pa);
+		}
+	}
+	esbv_video_stream_flush(st);
+	CHECK(cap.calls == 5 && cap.last_n == 23u + 15u * 31u);
+	/* Slot 1 (2 kHz tone) preserved; slots 2..15 zero-filled (0 leaked JPEG pops!) */
+	CHECK(cap.last_pcm[23] == 32256 && cap.last_pcm[25] == -32256);
+	for (size_t k = 23u + 31u; k < cap.last_n; k++)
+		CHECK(cap.last_pcm[k] == 0);
+
+	esbv_video_stream_audio_sub_del(st);
+	esbv_video_stream_free(st);
+	g_passed++;
+}
+
+static void test_selective_arq_vs_real_loss_accounting(void)
+{
+	/* Verify esbv_video.c:1586 rejects selective ARQ jumps (delta > dt_pkts + 3) as phantom loss
+	 * while still accurately counting genuine RF packet drops (delta ~= dt / 0.000161). */
+	struct esbv_video_stream *st = esbv_video_stream_new("56:95:a9:a9:cc/38",
+							     esbv_video_default_params(), NULL, NULL);
+	double ts = 5000.0;
+	int64_t now = 5000000;
+	uint8_t pl[31];
+
+	memset(pl, 0x11, sizeof(pl));
+	/* 1. Start frame + 10 contiguous packets (0% real loss) */
+	uint8_t sof[31] = { 0x5a, 0x5a, 0x5a, 0x5a, 80, (uint8_t)~80, 0, 0xff, 0xf0, 0x5a };
+	struct esbv_packet p;
+
+	make_video_pkt(1, sof, 31, ts, now, &p);
+	p.channel = 22;
+	esbv_video_stream_ingest(st, &p);
+	for (int s = 2; s <= 11; s++) {
+		ts += 0.000161;
+		make_video_pkt((uint8_t)s, pl, 31, ts, now, &p);
+		p.channel = 22;
+		esbv_video_stream_ingest(st, &p);
+	}
+	/* Selective ARQ jump: seq 11 -> seq 21 in 1 pkt-time (dt=161us, dt_pkts=1, delta=10 > 4)
+	 * followed by seq 21 -> seq 31 in 1 pkt-time: must NOT add 18 phantom lost packets! */
+	ts += 0.000161;
+	make_video_pkt(21, pl, 31, ts, now, &p);
+	p.channel = 22;
+	esbv_video_stream_ingest(st, &p);
+	ts += 0.000161;
+	make_video_pkt(31, pl, 31, ts, now, &p);
+	p.channel = 22;
+	esbv_video_stream_ingest(st, &p);
+	/* Keep going contiguously seq 32..40, then flush reorder buffer to inspect loss */
+	for (int s = 32; s <= 40; s++) {
+		ts += 0.000161;
+		make_video_pkt((uint8_t)s, pl, 31, ts, now, &p);
+		p.channel = 22;
+		esbv_video_stream_ingest(st, &p);
+	}
+	esbv_video_stream_flush(st);
+	struct esbv_video_stats vs;
+
+	esbv_video_stream_stats(st, &vs);
+	CHECK(vs.packet_loss_pct < 0.1);
+
+	/* 2. Real 5-packet RF drop: seq 40 -> seq 46 after 6 * 161 us (dt_pkts=6, delta=6 <= 9)
+	 *    must be counted as real loss (5 lost / 25 expected = 20%). */
+	ts += 6.0 * 0.000161;
+	make_video_pkt(46, pl, 31, ts, now + 2, &p);
+	p.channel = 22;
+	esbv_video_stream_ingest(st, &p);
+	esbv_video_stream_flush(st);
+	esbv_video_stream_stats(st, &vs);
+	CHECK(vs.packet_loss_pct > 15.0 && vs.packet_loss_pct < 25.0);
+
+	esbv_video_stream_free(st);
+	g_passed++;
+}
+
 int main(void)
 {
 	test_pcap_headers_and_real_frames();
@@ -978,6 +1507,10 @@ int main(void)
 	test_json_escaping_and_formatting();
 	test_weak_camera_classifier_floor();
 	test_arq_harvesting_and_partial_row();
+	test_multistream_hash_eviction_and_noise_expiry();
+	test_mesh_skew_late_pkt_dup_sof_windowed_loss_and_q_osc();
+	test_alaw_audio_decoder_and_burst_assembly();
+	test_selective_arq_vs_real_loss_accounting();
 	printf("esb_video_check: %d/%d test groups passed\n", g_passed, g_passed);
 	return 0;
 }

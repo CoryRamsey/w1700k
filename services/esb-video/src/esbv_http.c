@@ -38,6 +38,7 @@ extern const size_t esbv_web_index_html_len;
 #define HTTP_MAX_CLIENTS        32
 #define HTTP_REQ_MAX            4096
 #define HTTP_SSE_BUF_CAP        (256 * 1024)
+#define HTTP_AUDIO_BUF_CAP      32768
 #define HTTP_PING_MS            15000
 #define HTTP_IDLE_TIMEOUT_MS    10000
 #define HTTP_STALL_TIMEOUT_MS   15000
@@ -50,6 +51,7 @@ enum client_kind {
 	CLI_HTTP = 0,
 	CLI_SSE = 1,
 	CLI_MJPEG = 2,
+	CLI_AUDIO = 3,
 };
 
 struct pkt_ring {
@@ -123,6 +125,13 @@ struct esbv_server {
 	struct esbv_packet scratch_vid_batch[MAX_PKT_BATCH_PER_TICK];
 	struct esbv_packet scratch_all_batch[MAX_PKT_BATCH_PER_TICK];
 
+	/* Non-blocking per-client PCM audio rings (protected by audio_mu; always whole int16_t samples) */
+	pthread_mutex_t audio_mu;
+	int audio_active[HTTP_MAX_CLIENTS];
+	char audio_dev_id[HTTP_MAX_CLIENTS][24];
+	uint8_t *audio_buf[HTTP_MAX_CLIENTS];
+	size_t audio_len[HTTP_MAX_CLIENTS];
+
 	struct http_client cli[HTTP_MAX_CLIENTS];
 	uint64_t last_pkt_flush_ms;
 	uint64_t last_snap_push_ms;
@@ -143,6 +152,67 @@ static void on_video_frame_notify(void *ctx, const char *device_id, uint64_t seq
 	struct esbv_server *s = ctx;
 
 	esbv_server_wake(s);
+}
+
+static void on_video_audio_pcm(void *ctx, const char *device_id,
+			       const int16_t *pcm, size_t n_samples)
+{
+	struct esbv_server *s = ctx;
+
+	if (!s || !device_id || !pcm || n_samples == 0)
+		return;
+	const uint8_t *src = (const uint8_t *)pcm;
+	size_t bytes = n_samples * sizeof(int16_t);
+
+	if (bytes > HTTP_AUDIO_BUF_CAP) {
+		size_t skip = (bytes - HTTP_AUDIO_BUF_CAP) & ~(size_t)1u;
+
+		src += skip;
+		bytes -= skip;
+	}
+	int woke = 0;
+
+	pthread_mutex_lock(&s->audio_mu);
+	for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
+		if (!s->audio_active[i] || !s->audio_buf[i])
+			continue;
+		if (strcmp(s->audio_dev_id[i], device_id) != 0)
+			continue;
+		size_t cur = s->audio_len[i];
+
+		if (cur + bytes > HTTP_AUDIO_BUF_CAP) {
+			/* audio_buf always holds whole int16_t samples: drop oldest even byte count */
+			size_t need_drop = (cur + bytes) - HTTP_AUDIO_BUF_CAP;
+
+			if (need_drop & 1u)
+				need_drop++;
+			if (need_drop > cur)
+				need_drop = cur & ~(size_t)1u;
+			if (need_drop > 0) {
+				memmove(s->audio_buf[i], s->audio_buf[i] + need_drop, cur - need_drop);
+				cur -= need_drop;
+			}
+			if (cur + bytes > HTTP_AUDIO_BUF_CAP) {
+				size_t room = (HTTP_AUDIO_BUF_CAP - cur) & ~(size_t)1u;
+				size_t sskip = bytes - room;
+
+				if (room > 0) {
+					memcpy(s->audio_buf[i] + cur, src + sskip, room);
+					cur += room;
+				}
+				s->audio_len[i] = cur;
+				woke = 1;
+				continue;
+			}
+		}
+		memcpy(s->audio_buf[i] + cur, src, bytes);
+		s->audio_len[i] = cur + bytes;
+		woke = 1;
+	}
+	pthread_mutex_unlock(&s->audio_mu);
+
+	if (woke)
+		esbv_server_wake(s);
 }
 
 void esbv_server_wake(struct esbv_server *s)
@@ -201,6 +271,21 @@ static void close_client(struct esbv_server *s, int idx)
 		pthread_mutex_unlock(&s->mu);
 	} else if (c->kind == CLI_MJPEG && c->mjpg_dev_id[0]) {
 		esbv_video_mgr_sub_del(s->video_mgr, c->mjpg_dev_id);
+	} else if (c->kind == CLI_AUDIO) {
+		char adev[24] = "";
+
+		pthread_mutex_lock(&s->audio_mu);
+		if (s->audio_active[idx]) {
+			snprintf(adev, sizeof(adev), "%s", s->audio_dev_id[idx]);
+			s->audio_active[idx] = 0;
+			s->audio_dev_id[idx][0] = '\0';
+			free(s->audio_buf[idx]);
+			s->audio_buf[idx] = NULL;
+			s->audio_len[idx] = 0;
+		}
+		pthread_mutex_unlock(&s->audio_mu);
+		if (adev[0])
+			esbv_video_mgr_audio_sub_del(s->video_mgr, adev);
 	}
 	free(c->out_buf);
 	free(c->sse_buf);
@@ -225,6 +310,7 @@ struct esbv_server *esbv_server_new(struct esbv_tracker *tracker,
 	if (web_dir && web_dir[0])
 		snprintf(s->web_dir, sizeof(s->web_dir), "%s", web_dir);
 	pthread_mutex_init(&s->mu, NULL);
+	pthread_mutex_init(&s->audio_mu, NULL);
 	for (int i = 0; i < HTTP_MAX_CLIENTS; i++)
 		s->cli[i].fd = -1;
 
@@ -232,6 +318,7 @@ struct esbv_server *esbv_server_new(struct esbv_tracker *tracker,
 					  on_video_frame_notify, s);
 	if (!s->video_mgr)
 		goto fail;
+	esbv_video_mgr_set_audio_cb(s->video_mgr, on_video_audio_pcm, s);
 
 	if (pipe(s->wake_pipe) == 0) {
 		set_nonblock(s->wake_pipe[0]);
@@ -299,6 +386,7 @@ void esbv_server_free(struct esbv_server *s)
 	if (s->wake_pipe[1] >= 0)
 		close(s->wake_pipe[1]);
 	esbv_video_mgr_free(s->video_mgr);
+	pthread_mutex_destroy(&s->audio_mu);
 	pthread_mutex_destroy(&s->mu);
 	free(s);
 }
@@ -340,10 +428,8 @@ void esbv_server_unit_status(struct esbv_server *s, struct esbv_unit_status *out
 
 	esbv_source_status(s->source, &src);
 	struct esbv_stats_snapshot stats;
-	int dev_cnt = 0;
-	struct esbv_device_summary *devs = esbv_tracker_snapshot(s->tracker, 0, &stats, &dev_cnt);
 
-	free(devs);
+	esbv_tracker_stats_only(s->tracker, &stats);
 
 	int vcnt = 0;
 	struct esbv_video_stats *vstats = esbv_video_mgr_stats(s->video_mgr, &vcnt);
@@ -750,16 +836,26 @@ static void flush_packets_sse(struct esbv_server *s, uint64_t now)
 	s->pending_all_count = 0;
 	pthread_mutex_unlock(&s->mu);
 
-	if (vid_n == 0 && all_n == 0)
+	int need_vid = 0, need_all = 0;
+
+	for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
+		if (s->cli[i].fd >= 0 && s->cli[i].kind == CLI_SSE) {
+			if (s->cli[i].include_all)
+				need_all = 1;
+			else
+				need_vid = 1;
+		}
+	}
+	if ((!need_vid || vid_n == 0) && (!need_all || all_n == 0))
 		return;
 
 	struct esbv_sbuf vid_b = { 0 }, all_b = { 0 };
 
-	if (vid_n > 0) {
+	if (need_vid && vid_n > 0) {
 		esbv_sbuf_init(&vid_b, 4096);
 		packets_array_to_json(s->scratch_vid_batch, vid_n, &vid_b);
 	}
-	if (all_n > 0) {
+	if (need_all && all_n > 0) {
 		esbv_sbuf_init(&all_b, 4096);
 		packets_array_to_json(s->scratch_all_batch, all_n, &all_b);
 	}
@@ -1137,6 +1233,67 @@ static void handle_request(struct esbv_server *s, int idx)
 		return;
 	}
 
+	if (strcmp(method, "GET") == 0 && strcmp(path, "/api/audio/pcm") == 0) {
+		char dev_id[64] = "";
+
+		if (!query_get(query, "device_id", dev_id, sizeof(dev_id)) || !dev_id[0]) {
+			reply_or_close(s, idx, 400, "Bad Request", "text/plain",
+				       "missing device_id\n", 18);
+			return;
+		}
+		if (!esbv_video_mgr_has_stream(s->video_mgr, dev_id)) {
+			reply_or_close(s, idx, 404, "Not Found", "text/plain",
+				       "no video stream for device\n", 27);
+			return;
+		}
+		static const char pcm_hdr[] =
+			"HTTP/1.1 200 OK\r\n"
+			"Content-Type: audio/L16; rate=8000; channels=1\r\n"
+			"Cache-Control: no-cache, no-store\r\n"
+			"Access-Control-Allow-Origin: *\r\n"
+			"Connection: close\r\n"
+			"X-Accel-Buffering: no\r\n\r\n";
+		uint8_t *abuf = malloc(HTTP_AUDIO_BUF_CAP);
+		size_t hlen = sizeof(pcm_hdr) - 1;
+		uint8_t *hbuf = malloc(hlen);
+
+		if (!abuf || !hbuf) {
+			free(abuf);
+			free(hbuf);
+			close_client(s, idx);
+			return;
+		}
+		memcpy(hbuf, pcm_hdr, hlen);
+		free(c->out_buf);
+		c->out_buf = hbuf;
+		c->out_len = hlen;
+		c->out_sent = 0;
+		c->kind = CLI_AUDIO;
+		c->last_activity_ms = esbv_mono_ms();
+
+		pthread_mutex_lock(&s->audio_mu);
+		snprintf(s->audio_dev_id[idx], sizeof(s->audio_dev_id[idx]), "%.23s", dev_id);
+		s->audio_buf[idx] = abuf;
+		s->audio_len[idx] = 0;
+		s->audio_active[idx] = 1;
+		pthread_mutex_unlock(&s->audio_mu);
+
+		if (!esbv_video_mgr_audio_sub_add(s->video_mgr, s->audio_dev_id[idx])) {
+			/* Stream disappeared concurrently; clean up without leaking intent */
+			pthread_mutex_lock(&s->audio_mu);
+			s->audio_active[idx] = 0;
+			s->audio_dev_id[idx][0] = '\0';
+			free(s->audio_buf[idx]);
+			s->audio_buf[idx] = NULL;
+			s->audio_len[idx] = 0;
+			pthread_mutex_unlock(&s->audio_mu);
+			c->kind = CLI_HTTP;
+			reply_or_close(s, idx, 404, "Not Found", "text/plain",
+				       "no video stream for device\n", 27);
+		}
+		return;
+	}
+
 	if (strcmp(method, "POST") == 0 && strcmp(path, "/api/reset") == 0) {
 		esbv_tracker_reset(s->tracker);
 		esbv_video_mgr_reset(s->video_mgr);
@@ -1147,10 +1304,8 @@ static void handle_request(struct esbv_server *s, int idx)
 		s->pending_all_count = 0;
 		pthread_mutex_unlock(&s->mu);
 		for (int i = 0; i < HTTP_MAX_CLIENTS; i++) {
-			if (s->cli[i].fd >= 0 && s->cli[i].kind == CLI_MJPEG) {
+			if (s->cli[i].fd >= 0 && s->cli[i].kind == CLI_MJPEG)
 				s->cli[i].mjpg_last_seq = 0;
-				esbv_video_mgr_sub_add(s->video_mgr, s->cli[i].mjpg_dev_id);
-			}
 		}
 		broadcast_snapshots(s, esbv_mono_ms());
 		reply_or_close(s, idx, 200, "OK", "application/json; charset=utf-8",
@@ -1282,12 +1437,23 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 			close_client(s, i);
 			continue;
 		}
-		if (c->kind == CLI_MJPEG &&
-		    ((c->out_sent < c->out_len && now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) ||
-		     (!esbv_video_mgr_has_stream(s->video_mgr, c->mjpg_dev_id) &&
-		      now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS))) {
+		if (c->kind == CLI_MJPEG && now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS &&
+		    (c->out_sent < c->out_len ||
+		     !esbv_video_mgr_has_stream(s->video_mgr, c->mjpg_dev_id))) {
 			close_client(s, i);
 			continue;
+		}
+		if (c->kind == CLI_AUDIO) {
+			size_t alen = 0;
+
+			pthread_mutex_lock(&s->audio_mu);
+			alen = s->audio_len[i];
+			pthread_mutex_unlock(&s->audio_mu);
+			if ((c->out_sent < c->out_len || alen > 0) &&
+			    now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) {
+				close_client(s, i);
+				continue;
+			}
 		}
 		if (c->kind == CLI_SSE && c->sse_len > 0 &&
 		    now - c->last_activity_ms >= HTTP_STALL_TIMEOUT_MS) {
@@ -1298,9 +1464,18 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 			sse_append(c, ": ping\n\n", 8, now);
 		short ev = POLLIN;
 
-		if ((c->kind != CLI_SSE && c->out_sent < c->out_len) ||
-		    (c->kind == CLI_SSE && c->sse_len > 0))
+		if (c->kind == CLI_AUDIO) {
+			size_t alen = 0;
+
+			pthread_mutex_lock(&s->audio_mu);
+			alen = s->audio_len[i];
+			pthread_mutex_unlock(&s->audio_mu);
+			if (c->out_sent < c->out_len || alen > 0)
+				ev |= POLLOUT;
+		} else if ((c->kind != CLI_SSE && c->out_sent < c->out_len) ||
+			   (c->kind == CLI_SSE && c->sse_len > 0)) {
 			ev |= POLLOUT;
+		}
 		pfds[nfds].fd = c->fd;
 		pfds[nfds].events = ev;
 		map_idx[nfds++] = i;
@@ -1408,7 +1583,55 @@ int esbv_server_poll(struct esbv_server *s, int timeout_ms)
 		}
 
 		if (c->fd >= 0 && ((pfds[k].revents & POLLOUT) || c->out_len > 0 || c->sse_len > 0)) {
-			if (c->kind == CLI_SSE && c->sse_len > 0) {
+			if (c->kind == CLI_AUDIO) {
+				/* Pop next even-aligned PCM chunk into poll-thread-owned c->out_buf
+				 * whenever c->out_buf is empty, keeping audio_buf strictly sample-aligned
+				 * even across odd-byte partial send() + concurrent ring overflow. */
+				if (c->out_sent >= c->out_len) {
+					size_t take = 0;
+					uint8_t *nbuf = NULL;
+
+					pthread_mutex_lock(&s->audio_mu);
+					if (s->audio_active[idx] && s->audio_buf[idx] &&
+					    s->audio_len[idx] >= 2) {
+						take = s->audio_len[idx] & ~(size_t)1u;
+						if (take > 4096)
+							take = 4096;
+						nbuf = malloc(take);
+						if (nbuf) {
+							memcpy(nbuf, s->audio_buf[idx], take);
+							if (take < s->audio_len[idx])
+								memmove(s->audio_buf[idx],
+									s->audio_buf[idx] + take,
+									s->audio_len[idx] - take);
+							s->audio_len[idx] -= take;
+						}
+					}
+					pthread_mutex_unlock(&s->audio_mu);
+					if (nbuf) {
+						free(c->out_buf);
+						c->out_buf = nbuf;
+						c->out_len = take;
+						c->out_sent = 0;
+					}
+				}
+				if (c->out_sent < c->out_len) {
+					ssize_t n = send(c->fd, c->out_buf + c->out_sent,
+							 c->out_len - c->out_sent, MSG_NOSIGNAL);
+					if (n > 0) {
+						c->last_activity_ms = ev_now;
+						c->out_sent += (size_t)n;
+						if (c->out_sent >= c->out_len) {
+							free(c->out_buf);
+							c->out_buf = NULL;
+							c->out_len = 0;
+							c->out_sent = 0;
+						}
+					} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+						close_client(s, idx);
+					}
+				}
+			} else if (c->kind == CLI_SSE && c->sse_len > 0) {
 				ssize_t n = send(c->fd, c->sse_buf, c->sse_len, MSG_NOSIGNAL);
 
 				if (n > 0) {

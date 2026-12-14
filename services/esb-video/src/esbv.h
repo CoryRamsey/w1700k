@@ -77,7 +77,26 @@ struct esbv_pcap_global_hdr {
 	int big_endian;
 };
 
+enum esbv_pkt_kind {
+	ESBV_KIND_RAW = 0,
+	ESBV_KIND_ACK = 1,
+	ESBV_KIND_EMPTY = 2,
+	ESBV_KIND_VIDEO_START = 3,
+	ESBV_KIND_AUDIO_BURST = 4,
+	ESBV_KIND_VIDEO_EOI = 5,
+	ESBV_KIND_VIDEO_RST = 6,
+	ESBV_KIND_VIDEO_BURST = 7,
+	ESBV_KIND_FHSS_SYNC = 8,
+	ESBV_KIND_FHSS_PAD = 9,
+	ESBV_KIND_FHSS_DATA = 10,
+	ESBV_KIND_HID_KEEPALIVE = 11,
+	ESBV_KIND_HID_MOUSE = 12,
+	ESBV_KIND_HID_REPORT = 13,
+	ESBV_KIND_HID_OTHER = 14,
+};
+
 struct esbv_decoded_frame {
+	uint8_t kind_id;
 	char kind[24];
 	char summary[96];
 	int sub_idx;
@@ -223,6 +242,8 @@ struct esbv_tracker *esbv_tracker_new(struct esbv_classifier_cfg cfg);
 void esbv_tracker_free(struct esbv_tracker *t);
 int esbv_tracker_ingest(struct esbv_tracker *t, struct esbv_packet *pkt);
 void esbv_tracker_reset(struct esbv_tracker *t);
+/* Lightweight stats-only snapshot with zero heap allocations. */
+void esbv_tracker_stats_only(struct esbv_tracker *t, struct esbv_stats_snapshot *out_stats);
 /* Returns heap-allocated array of device summaries (*out_count entries); caller must free(). */
 struct esbv_device_summary *esbv_tracker_snapshot(struct esbv_tracker *t, int include_all,
 						  struct esbv_stats_snapshot *out_stats,
@@ -302,7 +323,10 @@ struct esbv_video_stream;
 struct esbv_video_mgr;
 
 typedef void (*esbv_frame_notify_cb)(void *ctx, const char *device_id, uint64_t seq);
+typedef void (*esbv_audio_cb)(void *ctx, const char *device_id,
+			      const int16_t *pcm, size_t n_samples);
 
+int16_t esbv_alaw_to_pcm16(uint8_t a);
 struct esbv_video_params esbv_video_default_params(void);
 struct esbv_video_params esbv_video_params_normalize(struct esbv_video_params p);
 int esbv_seq_delta_254(uint8_t prev, uint8_t cur, int *out_wrapped);
@@ -319,6 +343,9 @@ void esbv_video_stream_flush(struct esbv_video_stream *d);
 void esbv_video_stream_stats(struct esbv_video_stream *d, struct esbv_video_stats *out);
 void esbv_video_stream_sub_add(struct esbv_video_stream *d);
 void esbv_video_stream_sub_del(struct esbv_video_stream *d);
+void esbv_video_stream_audio_sub_add(struct esbv_video_stream *d);
+void esbv_video_stream_audio_sub_del(struct esbv_video_stream *d);
+void esbv_video_stream_set_audio_cb(struct esbv_video_stream *d, esbv_audio_cb cb, void *ctx);
 /* Copies latest JPEG into heap buffer (*out_buf, *out_len); returns 1 on success, 0 if none. */
 int esbv_video_stream_latest_frame(struct esbv_video_stream *d,
 				   const struct esbv_video_params *custom_params,
@@ -333,6 +360,9 @@ void esbv_video_mgr_reset(struct esbv_video_mgr *m);
 void esbv_video_mgr_flush_all(struct esbv_video_mgr *m);
 int esbv_video_mgr_sub_add(struct esbv_video_mgr *m, const char *device_id);
 void esbv_video_mgr_sub_del(struct esbv_video_mgr *m, const char *device_id);
+int esbv_video_mgr_audio_sub_add(struct esbv_video_mgr *m, const char *device_id);
+void esbv_video_mgr_audio_sub_del(struct esbv_video_mgr *m, const char *device_id);
+void esbv_video_mgr_set_audio_cb(struct esbv_video_mgr *m, esbv_audio_cb cb, void *ctx);
 int esbv_video_mgr_latest_frame(struct esbv_video_mgr *m, const char *device_id, int create,
 				const struct esbv_video_params *custom_params,
 				uint8_t **out_buf, size_t *out_len, uint64_t *out_seq);

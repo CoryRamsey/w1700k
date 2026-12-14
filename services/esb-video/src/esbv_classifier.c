@@ -21,6 +21,9 @@
 #define MIN_VIDEOTX_PPS      12.0
 #define MIN_VIDEOTX_PPS_WEAK 1.5
 #define MAX_DEVICES          2048
+#define DEV_HASH_SIZE        4096
+#define MAX_VTX_CACHE        256
+#define NOISE_EXPIRE_MS      60000
 
 static inline double esbv_fin(double v)
 {
@@ -36,15 +39,25 @@ static const char *const MODE_NAMES[4] = {
 	"ESB ACK",
 };
 
-static int mode_to_idx(const char *mode)
+static inline int flags_to_mode_idx(uint8_t flags)
 {
-	if (!mode)
-		return 3;
-	for (int i = 0; i < 4; i++) {
-		if (strcmp(mode, MODE_NAMES[i]) == 0)
-			return i;
-	}
+	if (flags & ESBV_FLAG_VIDEO257)
+		return 0;
+	if ((flags & ESBV_FLAG_ESB) == 0)
+		return 1;
+	if (flags & ESBV_FLAG_NO_ACK)
+		return 2;
 	return 3;
+}
+
+static inline uint64_t hash_u64(uint64_t x)
+{
+	x ^= x >> 30;
+	x *= 0xbf58476d1ce4e5b9ull;
+	x ^= x >> 27;
+	x *= 0x94d049bb133111ebull;
+	x ^= x >> 31;
+	return x;
 }
 
 struct rate_bucket {
@@ -213,6 +226,7 @@ struct device_state {
 	int category;
 	int confidence;
 	char ghost_of[24];
+	uint64_t seen_vtx_gen;
 };
 
 struct esbv_tracker {
@@ -222,6 +236,10 @@ struct esbv_tracker {
 	struct device_state **devices;
 	int dev_count;
 	int dev_cap;
+	int32_t hash_slot[DEV_HASH_SIZE];
+	struct device_state *vtx_devs[MAX_VTX_CACHE];
+	int vtx_count;
+	uint64_t vtx_gen;
 
 	uint64_t total_packets;
 	uint64_t matched_packets;
@@ -357,6 +375,134 @@ static void dev_free(struct device_state *d)
 	free(d);
 }
 
+static void hash_reset_locked(struct esbv_tracker *t)
+{
+	for (int i = 0; i < DEV_HASH_SIZE; i++)
+		t->hash_slot[i] = -1;
+}
+
+static int hash_find_locked(const struct esbv_tracker *t, uint64_t key)
+{
+	uint32_t pos = (uint32_t)(hash_u64(key) & (DEV_HASH_SIZE - 1));
+
+	for (int step = 0; step < DEV_HASH_SIZE; step++) {
+		int32_t idx = t->hash_slot[pos];
+
+		if (idx < 0)
+			return -1;
+		if (t->devices[idx]->key == key)
+			return idx;
+		pos = (pos + 1u) & (DEV_HASH_SIZE - 1);
+	}
+	return -1;
+}
+
+static void hash_insert_locked(struct esbv_tracker *t, int dev_idx)
+{
+	uint64_t key = t->devices[dev_idx]->key;
+	uint32_t pos = (uint32_t)(hash_u64(key) & (DEV_HASH_SIZE - 1));
+
+	for (int step = 0; step < DEV_HASH_SIZE; step++) {
+		if (t->hash_slot[pos] < 0) {
+			t->hash_slot[pos] = (int32_t)dev_idx;
+			return;
+		}
+		pos = (pos + 1u) & (DEV_HASH_SIZE - 1);
+	}
+}
+
+/* Open-addressed backward-shift deletion (Knuth Algorithm R): O(1) amortized, zero tombstones. */
+static void hash_delete_locked(struct esbv_tracker *t, int dev_idx)
+{
+	uint64_t key = t->devices[dev_idx]->key;
+	uint32_t pos = (uint32_t)(hash_u64(key) & (DEV_HASH_SIZE - 1));
+
+	for (int step = 0; step < DEV_HASH_SIZE; step++) {
+		int32_t idx = t->hash_slot[pos];
+
+		if (idx < 0)
+			return;
+		if (idx == dev_idx) {
+			uint32_t hole = pos;
+			uint32_t cur = (hole + 1u) & (DEV_HASH_SIZE - 1);
+
+			while (t->hash_slot[cur] >= 0) {
+				int32_t eidx = t->hash_slot[cur];
+				uint32_t home = (uint32_t)(hash_u64(t->devices[eidx]->key) &
+							   (DEV_HASH_SIZE - 1));
+				uint32_t dist_cur = (cur - home) & (DEV_HASH_SIZE - 1);
+				uint32_t dist_hole = (hole - home) & (DEV_HASH_SIZE - 1);
+
+				if (dist_hole < dist_cur) {
+					t->hash_slot[hole] = eidx;
+					hole = cur;
+				}
+				cur = (cur + 1u) & (DEV_HASH_SIZE - 1);
+			}
+			t->hash_slot[hole] = -1;
+			return;
+		}
+		pos = (pos + 1u) & (DEV_HASH_SIZE - 1);
+	}
+}
+
+static void vtx_cache_add_locked(struct esbv_tracker *t, struct device_state *dev)
+{
+	for (int i = 0; i < t->vtx_count; i++) {
+		if (t->vtx_devs[i] == dev)
+			return;
+	}
+	if (t->vtx_count < MAX_VTX_CACHE)
+		t->vtx_devs[t->vtx_count++] = dev;
+	t->vtx_gen++;
+}
+
+static void vtx_cache_remove_locked(struct esbv_tracker *t, struct device_state *dev)
+{
+	for (int i = 0; i < t->vtx_count; i++) {
+		if (t->vtx_devs[i] == dev) {
+			t->vtx_devs[i] = t->vtx_devs[t->vtx_count - 1];
+			t->vtx_count--;
+			t->vtx_gen++;
+			return;
+		}
+	}
+}
+
+static void remove_dev_at_locked(struct esbv_tracker *t, int victim)
+{
+	struct device_state *old = t->devices[victim];
+
+	if (old->category == ESBV_CAT_VIDEO_TX)
+		vtx_cache_remove_locked(t, old);
+	hash_delete_locked(t, victim);
+	dev_free(old);
+	int last = t->dev_count - 1;
+
+	if (victim < last) {
+		struct device_state *moved = t->devices[last];
+		uint64_t moved_key = moved->key;
+
+		t->devices[victim] = moved;
+		t->devices[last] = NULL;
+		/* Update hash entry that still points to 'last' -> 'victim' */
+		uint32_t pos = (uint32_t)(hash_u64(moved_key) & (DEV_HASH_SIZE - 1));
+
+		for (int step = 0; step < DEV_HASH_SIZE; step++) {
+			if (t->hash_slot[pos] == last) {
+				t->hash_slot[pos] = (int32_t)victim;
+				break;
+			}
+			if (t->hash_slot[pos] < 0)
+				break;
+			pos = (pos + 1u) & (DEV_HASH_SIZE - 1);
+		}
+	} else {
+		t->devices[victim] = NULL;
+	}
+	t->dev_count = last;
+}
+
 struct esbv_tracker *esbv_tracker_new(struct esbv_classifier_cfg cfg)
 {
 	struct esbv_tracker *t = calloc(1, sizeof(*t));
@@ -370,6 +516,7 @@ struct esbv_tracker *esbv_tracker_new(struct esbv_classifier_cfg cfg)
 	if (cfg.min_confidence <= 0)
 		cfg.min_confidence = 50;
 	t->cfg = cfg;
+	hash_reset_locked(t);
 	pthread_mutex_init(&t->mu, NULL);
 	return t;
 }
@@ -393,6 +540,9 @@ void esbv_tracker_reset(struct esbv_tracker *t)
 	for (int i = 0; i < t->dev_count; i++)
 		dev_free(t->devices[i]);
 	t->dev_count = 0;
+	hash_reset_locked(t);
+	t->vtx_count = 0;
+	t->vtx_gen++;
 	t->total_packets = 0;
 	t->matched_packets = 0;
 	t->filtered_packets = 0;
@@ -449,10 +599,10 @@ static void roll_history_locked(struct esbv_tracker *t, int64_t sec)
 static const char *find_ghost_parent_locked(const struct esbv_tracker *t,
 					    const struct device_state *dev)
 {
-	if (dev->addr_len < 3 || dev->addr_len > 5)
+	if (dev->addr_len < 3 || dev->addr_len > 5 || t->vtx_count == 0)
 		return NULL;
-	for (int i = 0; i < t->dev_count; i++) {
-		const struct device_state *other = t->devices[i];
+	for (int i = 0; i < t->vtx_count; i++) {
+		const struct device_state *other = t->vtx_devs[i];
 
 		if (other == dev || other->category != ESBV_CAT_VIDEO_TX || other->addr_len != 5)
 			continue;
@@ -464,10 +614,23 @@ static const char *find_ghost_parent_locked(const struct esbv_tracker *t,
 	return NULL;
 }
 
+static void set_dev_category_locked(struct esbv_tracker *t, struct device_state *dev, int new_cat)
+{
+	int old_cat = dev->category;
+
+	if (old_cat == new_cat)
+		return;
+	dev->category = new_cat;
+	if (new_cat == ESBV_CAT_VIDEO_TX)
+		vtx_cache_add_locked(t, dev);
+	else if (old_cat == ESBV_CAT_VIDEO_TX)
+		vtx_cache_remove_locked(t, dev);
+}
+
 static void classify_locked(struct esbv_tracker *t, struct device_state *dev, double pps)
 {
 	if (dev->total_packets < (uint64_t)t->cfg.min_packets) {
-		dev->category = ESBV_CAT_NOISE;
+		set_dev_category_locked(t, dev, ESBV_CAT_NOISE);
 		dev->confidence = 0;
 		dev->ghost_of[0] = '\0';
 		return;
@@ -476,7 +639,7 @@ static void classify_locked(struct esbv_tracker *t, struct device_state *dev, do
 	const char *parent = find_ghost_parent_locked(t, dev);
 
 	if (parent) {
-		dev->category = ESBV_CAT_NOISE;
+		set_dev_category_locked(t, dev, ESBV_CAT_NOISE);
 		dev->confidence = 0;
 		snprintf(dev->ghost_of, sizeof(dev->ghost_of), "%s", parent);
 		return;
@@ -492,7 +655,7 @@ static void classify_locked(struct esbv_tracker *t, struct device_state *dev, do
 
 	if (no_ack_ratio < 0.25 && avg_payload < 16.0 &&
 	    (hid_ratio > 0.3 || dev->empty_ack_pkts > 0)) {
-		dev->category = ESBV_CAT_HID;
+		set_dev_category_locked(t, dev, ESBV_CAT_HID);
 		dev->confidence = 0;
 		return;
 	}
@@ -523,11 +686,11 @@ static void classify_locked(struct esbv_tracker *t, struct device_state *dev, do
 
 	dev->confidence = score;
 	if (score >= t->cfg.min_confidence && eff_pps >= min_pps)
-		dev->category = ESBV_CAT_VIDEO_TX;
+		set_dev_category_locked(t, dev, ESBV_CAT_VIDEO_TX);
 	else if (no_ack_ratio < 0.25 && avg_payload < 16.0)
-		dev->category = ESBV_CAT_HID;
+		set_dev_category_locked(t, dev, ESBV_CAT_HID);
 	else
-		dev->category = ESBV_CAT_OTHER;
+		set_dev_category_locked(t, dev, ESBV_CAT_OTHER);
 }
 
 static void add_dir_type(char arr[16][16], int *cnt, const char *dir)
@@ -562,19 +725,31 @@ static void add_sorted_addr(struct device_state *dev, const char *addr)
 
 static void dev_push_recent(struct device_state *dev, const struct esbv_packet *pkt)
 {
-	if (dev->recent_cap < DEVICE_RING_FULL && dev->total_packets >= 5) {
+	/* Lazy-allocate recent packet ring: 0 B for 1-2 pkt noise, 8 slots for non-video,
+	 * 200 slots only for confirmed VIDEO_TX devices (cuts noise RSS from ~45 MB to <3 MB). */
+	if (dev->category == ESBV_CAT_VIDEO_TX && dev->recent_cap < DEVICE_RING_FULL) {
 		struct esbv_packet *nb = calloc(DEVICE_RING_FULL, sizeof(*nb));
 
 		if (nb) {
-			/* Copy existing entries in chronological order */
-			int start = (dev->recent_head - dev->recent_count + dev->recent_cap) %
-				    dev->recent_cap;
-			for (int i = 0; i < dev->recent_count; i++)
-				nb[i] = dev->recent[(start + i) % dev->recent_cap];
+			if (dev->recent && dev->recent_count > 0 && dev->recent_cap > 0) {
+				int start = (dev->recent_head - dev->recent_count + dev->recent_cap) %
+					    dev->recent_cap;
+				for (int i = 0; i < dev->recent_count; i++)
+					nb[i] = dev->recent[(start + i) % dev->recent_cap];
+			}
 			free(dev->recent);
 			dev->recent = nb;
 			dev->recent_cap = DEVICE_RING_FULL;
 			dev->recent_head = dev->recent_count % DEVICE_RING_FULL;
+		}
+	} else if (!dev->recent && dev->total_packets >= 3) {
+		struct esbv_packet *nb = calloc(DEVICE_RING_SMALL, sizeof(*nb));
+
+		if (nb) {
+			dev->recent = nb;
+			dev->recent_cap = DEVICE_RING_SMALL;
+			dev->recent_head = 0;
+			dev->recent_count = 0;
 		}
 	}
 	if (!dev->recent || dev->recent_cap == 0)
@@ -585,16 +760,34 @@ static void dev_push_recent(struct device_state *dev, const struct esbv_packet *
 		dev->recent_count++;
 }
 
+static void prune_stale_noise_locked(struct esbv_tracker *t, int64_t now_ms)
+{
+	if (now_ms <= NOISE_EXPIRE_MS || t->dev_count <= 128)
+		return;
+	int64_t cutoff = now_ms - NOISE_EXPIRE_MS;
+	int i = 0;
+
+	while (i < t->dev_count) {
+		const struct device_state *d = t->devices[i];
+
+		if (d->category == ESBV_CAT_NOISE && d->total_packets < 3 &&
+		    d->last_seen_ms < cutoff) {
+			remove_dev_at_locked(t, i);
+		} else {
+			i++;
+		}
+	}
+}
+
 static struct device_state *find_or_create_dev_locked(struct esbv_tracker *t,
 						      const struct esbv_packet *pkt,
 						      int64_t now_ms)
 {
 	uint64_t key = pack_device_key(pkt->addr_bytes, pkt->addr_len);
+	int existing = hash_find_locked(t, key);
 
-	for (int i = 0; i < t->dev_count; i++) {
-		if (t->devices[i]->key == key)
-			return t->devices[i];
-	}
+	if (existing >= 0)
+		return t->devices[existing];
 
 	/* Evict oldest low-packet noise device if table hits MAX_DEVICES */
 	if (t->dev_count >= MAX_DEVICES) {
@@ -612,9 +805,7 @@ static struct device_state *find_or_create_dev_locked(struct esbv_tracker *t,
 		}
 		if (victim < 0)
 			return NULL;
-		dev_free(t->devices[victim]);
-		t->devices[victim] = t->devices[t->dev_count - 1];
-		t->dev_count--;
+		remove_dev_at_locked(t, victim);
 	}
 
 	if (t->dev_count >= t->dev_cap) {
@@ -634,12 +825,6 @@ static struct device_state *find_or_create_dev_locked(struct esbv_tracker *t,
 
 	if (!dev)
 		return NULL;
-	dev->recent = calloc(DEVICE_RING_SMALL, sizeof(*dev->recent));
-	if (!dev->recent) {
-		free(dev);
-		return NULL;
-	}
-	dev->recent_cap = DEVICE_RING_SMALL;
 	dev->key = key;
 	esbv_device_group_key(pkt->addr_bytes, pkt->addr_len, dev->id, sizeof(dev->id));
 	dev->addr_len = pkt->addr_len;
@@ -651,7 +836,10 @@ static struct device_state *find_or_create_dev_locked(struct esbv_tracker *t,
 	dev->max_rssi = pkt->rssi;
 	dev->category = ESBV_CAT_NOISE;
 
-	t->devices[t->dev_count++] = dev;
+	int idx = t->dev_count++;
+
+	t->devices[idx] = dev;
+	hash_insert_locked(t, idx);
 	return dev;
 }
 
@@ -674,7 +862,7 @@ int esbv_tracker_ingest(struct esbv_tracker *t, struct esbv_packet *pkt)
 		pthread_mutex_unlock(&t->mu);
 		return 0;
 	}
-	snprintf(pkt->device_id, sizeof(pkt->device_id), "%s", dev->id);
+	memcpy(pkt->device_id, dev->id, sizeof(pkt->device_id));
 
 	int new_trait = 0;
 
@@ -704,24 +892,36 @@ int esbv_tracker_ingest(struct esbv_tracker *t, struct esbv_packet *pkt)
 	if (pkt->is_esb && !pkt->no_ack && pkt->payload_len == 0)
 		dev->empty_ack_pkts++;
 
-	const char *k = pkt->decoded.kind;
-
-	if (!strcmp(k, "fhss_sync") || !strcmp(k, "fhss_pad") || !strcmp(k, "fhss_data"))
+	switch (pkt->decoded.kind_id) {
+	case ESBV_KIND_FHSS_SYNC:
+	case ESBV_KIND_FHSS_PAD:
+	case ESBV_KIND_FHSS_DATA:
 		dev->fhss_frame_pkt++;
-	else if (!strcmp(k, "video_burst") || !strcmp(k, "video_start") ||
-		 !strcmp(k, "video_rst") || !strcmp(k, "video_eoi")) {
+		break;
+	case ESBV_KIND_VIDEO_START:
 		dev->sb_video_pkt++;
-		if (!strcmp(k, "video_start")) {
-			if (dev->video_start_pkts == 0)
-				new_trait = 1;
-			dev->video_start_pkts++;
-		} else if (!strcmp(k, "video_rst")) {
-			if (dev->video_rst_pkts < 2)
-				new_trait = 1;
-			dev->video_rst_pkts++;
-		}
-	} else if (!strcmp(k, "hid_keepalive") || !strcmp(k, "hid_mouse") || !strcmp(k, "hid_report"))
+		if (dev->video_start_pkts == 0)
+			new_trait = 1;
+		dev->video_start_pkts++;
+		break;
+	case ESBV_KIND_VIDEO_RST:
+		dev->sb_video_pkt++;
+		if (dev->video_rst_pkts < 2)
+			new_trait = 1;
+		dev->video_rst_pkts++;
+		break;
+	case ESBV_KIND_VIDEO_BURST:
+	case ESBV_KIND_VIDEO_EOI:
+		dev->sb_video_pkt++;
+		break;
+	case ESBV_KIND_HID_KEEPALIVE:
+	case ESBV_KIND_HID_MOUSE:
+	case ESBV_KIND_HID_REPORT:
 		dev->hid_pkts++;
+		break;
+	default:
+		break;
+	}
 
 	dev->rssi_sum += pkt->rssi;
 	dev->noise_sum += pkt->noise;
@@ -747,7 +947,7 @@ int esbv_tracker_ingest(struct esbv_tracker *t, struct esbv_packet *pkt)
 	dev->channel_counts[pkt->channel]++;
 	dev->current_channel = pkt->channel;
 
-	int midx = mode_to_idx(pkt->mode);
+	int midx = flags_to_mode_idx(pkt->flags);
 
 	dev->mode_counts[midx]++;
 	dev->last_mode_idx = midx;
@@ -756,19 +956,29 @@ int esbv_tracker_ingest(struct esbv_tracker *t, struct esbv_packet *pkt)
 	double pps = 0.0, bps = 0.0;
 
 	rw_rates(&dev->window, now_ms, dev->first_seen_ms, &pps, &bps);
-	if (dev->total_packets >= (uint64_t)t->cfg.min_packets && pps > dev->peak_pps)
+	if (dev->total_packets >= (uint64_t)t->cfg.min_packets && pps > dev->peak_pps) {
+		double prev_peak = dev->peak_pps;
+
 		dev->peak_pps = pps;
+		if (dev->category != ESBV_CAT_VIDEO_TX &&
+		    ((prev_peak < MIN_VIDEOTX_PPS && pps >= MIN_VIDEOTX_PPS) ||
+		     (prev_peak < MIN_VIDEOTX_PPS_WEAK && pps >= MIN_VIDEOTX_PPS_WEAK)))
+			new_trait = 1;
+	}
 
-	dev_push_recent(dev, pkt);
-
-	if (new_trait || dev->category != ESBV_CAT_VIDEO_TX ||
+	if (new_trait || dev->seen_vtx_gen != t->vtx_gen ||
 	    dev->total_packets <= (uint64_t)(t->cfg.min_packets + 2) ||
 	    (dev->total_packets & 31u) == 0) {
 		classify_locked(t, dev, pps);
+		dev->seen_vtx_gen = t->vtx_gen;
 	}
+
+	dev_push_recent(dev, pkt);
 
 	t->total_packets++;
 	roll_history_locked(t, now_ms / 1000);
+	if ((t->total_packets & 2047u) == 0)
+		prune_stale_noise_locked(t, now_ms);
 
 	int is_video = (dev->category == ESBV_CAT_VIDEO_TX);
 
@@ -1027,6 +1237,51 @@ static int cmp_summary(const void *pa, const void *pb)
 	return strcmp(a->id, b->id);
 }
 
+static void fill_stats_locked(const struct esbv_tracker *t, struct esbv_stats_snapshot *out_stats)
+{
+	memset(out_stats, 0, sizeof(*out_stats));
+	out_stats->total_packets = t->total_packets;
+	out_stats->matched_packets = t->matched_packets;
+	out_stats->filtered_packets = t->filtered_packets;
+	out_stats->matched_bytes = t->matched_bytes;
+	memcpy(out_stats->channel_activity, t->channel_activity,
+	       sizeof(out_stats->channel_activity));
+	out_stats->history_count = t->history_count;
+	if (t->history_count > 0) {
+		memcpy(out_stats->history, t->history,
+		       (size_t)t->history_count * sizeof(out_stats->history[0]));
+	}
+	for (int i = 0; i < t->dev_count; i++) {
+		switch (t->devices[i]->category) {
+		case ESBV_CAT_VIDEO_TX:
+			out_stats->video_tx_devices++;
+			break;
+		case ESBV_CAT_HID:
+			out_stats->filtered_hid_devices++;
+			break;
+		case ESBV_CAT_OTHER:
+			out_stats->filtered_other_devices++;
+			break;
+		default:
+			out_stats->filtered_noise_devices++;
+			break;
+		}
+	}
+}
+
+void esbv_tracker_stats_only(struct esbv_tracker *t, struct esbv_stats_snapshot *out_stats)
+{
+	if (!out_stats)
+		return;
+	if (!t) {
+		memset(out_stats, 0, sizeof(*out_stats));
+		return;
+	}
+	pthread_mutex_lock(&t->mu);
+	fill_stats_locked(t, out_stats);
+	pthread_mutex_unlock(&t->mu);
+}
+
 struct esbv_device_summary *esbv_tracker_snapshot(struct esbv_tracker *t, int include_all,
 						  struct esbv_stats_snapshot *out_stats,
 						  int *out_count)
@@ -1039,54 +1294,47 @@ struct esbv_device_summary *esbv_tracker_snapshot(struct esbv_tracker *t, int in
 	pthread_mutex_lock(&t->mu);
 	int64_t now_ms = esbv_now_utc_ms();
 
-	if (out_stats) {
-		memset(out_stats, 0, sizeof(*out_stats));
-		out_stats->total_packets = t->total_packets;
-		out_stats->matched_packets = t->matched_packets;
-		out_stats->filtered_packets = t->filtered_packets;
-		out_stats->matched_bytes = t->matched_bytes;
-		memcpy(out_stats->channel_activity, t->channel_activity,
-		       sizeof(out_stats->channel_activity));
-		out_stats->history_count = t->history_count;
-		if (t->history_count > 0) {
-			memcpy(out_stats->history, t->history,
-			       (size_t)t->history_count * sizeof(out_stats->history[0]));
+	if (out_stats)
+		fill_stats_locked(t, out_stats);
+
+	/* Pass 1: count matching devices so we only allocate exact want_cnt entries
+	 * instead of calloc(2048, ~4.7 KB) = ~9.6 MB per call. */
+	int want_cnt = 0;
+
+	if (!include_all && t->vtx_count < MAX_VTX_CACHE) {
+		want_cnt = t->vtx_count;
+	} else {
+		for (int i = 0; i < t->dev_count; i++) {
+			const struct device_state *dev = t->devices[i];
+
+			if (!include_all && dev->category != ESBV_CAT_VIDEO_TX)
+				continue;
+			if (include_all && dev->category == ESBV_CAT_NOISE && dev->total_packets < 3)
+				continue;
+			want_cnt++;
 		}
 	}
 
-	struct esbv_device_summary *out = NULL;
-
-	if (t->dev_count > 0)
-		out = calloc((size_t)t->dev_count, sizeof(*out));
+	struct esbv_device_summary *out = want_cnt > 0 ? calloc((size_t)want_cnt, sizeof(*out)) : NULL;
 	int cnt = 0;
 
-	for (int i = 0; i < t->dev_count; i++) {
-		const struct device_state *dev = t->devices[i];
-
-		if (out_stats) {
-			switch (dev->category) {
-			case ESBV_CAT_VIDEO_TX:
-				out_stats->video_tx_devices++;
-				break;
-			case ESBV_CAT_HID:
-				out_stats->filtered_hid_devices++;
-				break;
-			case ESBV_CAT_OTHER:
-				out_stats->filtered_other_devices++;
-				break;
-			default:
-				out_stats->filtered_noise_devices++;
-				break;
+	if (out) {
+		if (!include_all && t->vtx_count < MAX_VTX_CACHE) {
+			for (int i = 0; i < t->vtx_count && cnt < want_cnt; i++) {
+				build_summary(t->vtx_devs[i], t->cfg, now_ms, &out[cnt]);
+				cnt++;
 			}
-		}
+		} else {
+			for (int i = 0; i < t->dev_count && cnt < want_cnt; i++) {
+				const struct device_state *dev = t->devices[i];
 
-		if (!include_all && dev->category != ESBV_CAT_VIDEO_TX)
-			continue;
-		if (include_all && dev->category == ESBV_CAT_NOISE && dev->total_packets < 3)
-			continue;
-		if (out) {
-			build_summary(dev, t->cfg, now_ms, &out[cnt]);
-			cnt++;
+				if (!include_all && dev->category != ESBV_CAT_VIDEO_TX)
+					continue;
+				if (include_all && dev->category == ESBV_CAT_NOISE && dev->total_packets < 3)
+					continue;
+				build_summary(dev, t->cfg, now_ms, &out[cnt]);
+				cnt++;
+			}
 		}
 	}
 	pthread_mutex_unlock(&t->mu);

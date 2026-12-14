@@ -677,7 +677,7 @@ int main(void)
             esb_detect_set_focus(det, (1ull << 21) | (1ull << 24), 0);
         else
             esb_detect_set_focus(det, 0, 0);
-        for (int s = 0; s < 24; s++, seq++) {
+        for (int s = 0; s < 36; s++, seq++) {
             for (int i = 0; i < 1024; i += 2) {
                 for (int k = 0; k < 2; k++) {
                     double t = (double)(seq * 1024ull + (uint64_t)(i + k));
@@ -707,7 +707,7 @@ int main(void)
     memset(&dh, 0, sizeof(dh));
     esb_detect_set_focus(det, (1ull << 40), 0);
     double f40 = (2440e6 - dcfg.lo_hz) / dcfg.fs;
-    for (int s = 0; s < 24; s++, seq++) {
+    for (int s = 0; s < 36; s++, seq++) {
         for (int i = 0; i < 1024; i += 2) {
             for (int k = 0; k < 2; k++) {
                 double t = (double)(seq * 1024ull + (uint64_t)(i + k));
@@ -733,7 +733,7 @@ int main(void)
         memset(&dh, 0, sizeof(dh));
         esb_detect_set_focus(det, (1ull << 42), 0);
         esb_detect_set_target_lock(det, lock);
-        for (int s = 0; s < 24; s++, seq++) {
+        for (int s = 0; s < 36; s++, seq++) {
             for (int i = 0; i < 1024; i += 2) {
                 for (int k = 0; k < 2; k++) {
                     double t = (double)(seq * 1024ull + (uint64_t)(i + k));
@@ -762,7 +762,7 @@ int main(void)
         memset(&dh, 0, sizeof(dh));
         esb_detect_set_focus(det, (1ull << 42) | (1ull << 43), 0);
         esb_detect_set_target_lock(det, lock);
-        for (int s = 0; s < 24; s++, seq++) {
+        for (int s = 0; s < 36; s++, seq++) {
             for (int i = 0; i < 1024; i += 2) {
                 for (int k = 0; k < 2; k++) {
                     double t = (double)(seq * 1024ull + (uint64_t)(i + k));
@@ -785,6 +785,44 @@ int main(void)
             assert(dh.ch_cnt[42] >= 1);
     }
     esb_detect_set_target_lock(det, 0);
+
+    /* 2d2. Focused continuous > 7 ms signal (~9.5x above 20 MHz flat Wi-Fi, < 12x new-open threshold)
+     * straddling max_looks splits: verifies esb_open.continued=1 preserves WIDE_OPEN_RATIO=4.0f. */
+    {
+        memset(&dh, 0, sizeof(dh));
+        esb_detect_set_focus(det, (1ull << 42), 0);
+        esb_detect_set_target_lock(det, 0);
+        /* 7.5 ms @ 80 Msps dual-RX (1024 samp/slice = 12.8 us) = 590 slices (> 4x max_us=1.6 ms).
+         * ch 42 opens cleanly at s=10..24 before 15-tone flat Wi-Fi starts at s=25; inside Wi-Fi
+         * ch 42 sits at ~9.5x Wi-Fi median (strictly < 12x WIDE_SPIKE_RATIO_FOCUSED, > 4x WIDE_OPEN_RATIO). */
+        for (int s = 0; s < 640; s++, seq++) {
+            int in_wifi = (s >= 25 && s < 610);
+            int in_sig = (s >= 10 && s < 600);
+            for (int i = 0; i < 1024; i += 2) {
+                for (int k = 0; k < 2; k++) {
+                    double t = (double)(seq * 1024ull + (uint64_t)(i + k));
+                    float re = rand_gauss() * 12.0f, im = rand_gauss() * 12.0f;
+                    if (in_wifi) {
+                        for (int wch = 35; wch <= 49; wch++) {
+                            double fw = ((2400e6 + (double)wch * 1e6) - dcfg.lo_hz) / dcfg.fs;
+                            double ph = 6.283185307179586 * fw * t + (double)wch * 0.7;
+                            re += 40.0f * (float)cos(ph);
+                            im += 40.0f * (float)sin(ph);
+                        }
+                    }
+                    if (in_sig) {
+                        double ph = 6.283185307179586 * f42 * t;
+                        re += 220.0f * (float)cos(ph);
+                        im += 220.0f * (float)sin(ph);
+                    }
+                    slice[2 * i + k]     = pack14(re, im);
+                    slice[2 * i + 2 + k] = pack14(re, im);
+                }
+            }
+            esb_detect_slice(det, seq, slice);
+        }
+        assert(dh.ch_cnt[42] >= 4);
+    }
 
     /* 2e. Tracker 4-byte prefix multi-pipe focus mask union vs exact 5-byte match. */
     struct esb_tracker *ftrk = esb_track_new(&tcfg);
@@ -1405,6 +1443,111 @@ class WidebandReplayTest(unittest.TestCase):
                 ss = json.loads(res_s0.stdout)
                 self.assertEqual(ss['packets'], 0, f'single-RX should be jammed by +15 dB interferer: {ss}')
 
+    def test_focused_continuous_max_looks_split_over_moderate_wifi(self):
+        """A continuous 9 ms 2 Mbps video dwell (straddling 2x max_looks=3.2 ms splits)
+        overlapping a 20 MHz Wi-Fi OFDM frame at ~+9 dB SIR must NEVER be assassinated on
+        max_looks re-open (verifies esb_open.continued=1 preserves WIDE_OPEN_RATIO=4.0f)."""
+        fs, lo = 80e6, 2435.5e6
+        dur_s = 0.024
+        scene = self.make_scene(dur_s=dur_s, fs=fs, noise_amp=0.006, seed=91)
+        ch = 24  # Inside Wi-Fi ch 1/6 overlap (2424 MHz)
+        addr = bytes.fromhex('a1b2c3d4e5')
+
+        # 1. Start continuous 9 ms stream (50 back-to-back 31B 2 Mbps packets) at t = 4 ms
+        #    (1 ms before Wi-Fi starts at t = 5 ms so burst opens cleanly and hits max_looks
+        #    at t = 7.2 ms and t = 10.4 ms right inside the active 20 MHz Wi-Fi frame!).
+        rng = np.random.default_rng(92)
+        w0 = int(round(0.005 * fs))
+        w1 = int(round(0.018 * fs))
+        wn = w1 - w0
+        raw_w = (rng.standard_normal(wn) + 1j * rng.standard_normal(wn)).astype(np.complex64)
+        spec = np.fft.fft(raw_w)
+        freqs = np.fft.fftfreq(wn, d=1.0 / fs)
+        f_center = (2400e6 + ch * 1e6) - lo
+        spec[np.abs(freqs - f_center) > 10e6] = 0
+        # Normalize flat 20 MHz Wi-Fi to 0.088 per-1.875MHz RMS, then apply a realistic -14 dB
+        # multipath fade on ch 24 (+-1.5 MHz) so in-channel 2M GFSK SIR is +21 dB while the FFT
+        # detector sees ratio[ch]/med ~ 5.2x (strictly between WIDE_OPEN_RATIO=4.0x and
+        # WIDE_SPIKE_RATIO_FOCUSED=6.3x — a fresh burst cannot open, so survival across max_looks
+        # splits strictly requires esb_open.continued=1!).
+        wifi_flat = np.fft.ifft(spec).astype(np.complex64)
+        scale = (0.088 * np.sqrt(20.0 / 1.875)) / np.sqrt(np.mean(np.abs(wifi_flat) ** 2))
+        spec[np.abs(freqs - f_center) <= 1.5e6] *= 0.20
+        wifi_rf = (np.fft.ifft(spec) * scale).astype(np.complex64)
+        scene[w0:w1] += wifi_rf
+
+        n_stream = 50
+        for k in range(n_stream):
+            pay = bytes([k & 0xff]) + f'strm{k:03d}'.encode().ljust(30, b'V')
+            bits = esb_frame_bits(addr, pay, pid=k & 3, crc_len=2, enhanced=True)
+            mix_into_scene(scene, gfsk_modulate(bits, fs, 2_000_000), 0.004 + k * 0.00018, fs, ch, lo, amp=0.20)
+
+        iq_path = self.tmp / 'max_looks_wifi.iq'
+        iq_path.write_bytes(pack_raw14(scene))
+        res = run_esb('--replay', str(iq_path), '--rate', '80', '--lo', str(int(lo)), '--workers', '1')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        s = json.loads(res.stdout)
+        self.assertGreaterEqual(s['bursts'], 3, f'expected >=3 max_looks-split bursts: {s}')
+        self.assertGreaterEqual(s['packets'], 48, f'max_looks split over Wi-Fi lost packets: {s}')
+
+    def test_short_burst_zero_yield_ble_throttle_preserves_vtx_and_hid(self):
+        """Per-channel <600 us short-burst yield tracker must:
+        (a) throttle zero-yield <600 us BLE/clutter bursts on a productive VTX channel even when q_hi < 6,
+            while decoding 100% of >=1 ms VTX bursts on that exact same channel; and
+        (b) keep 0% drops and 100% decode on a productive HID channel whose <600 us bursts carry ESB packets."""
+        fs, lo = 80e6, 2435.5e6
+
+        # (a) Productive VTX channel (ch 26) flooded with 56 short (320 us) non-ESB clutter bursts
+        scene_vtx = self.make_scene(dur_s=0.078, fs=fs, noise_amp=0.008, seed=93)
+        ch_vtx = 26
+        addr_vtx = bytes.fromhex('c1d2e3f405')
+        pkt_idx = 0
+
+        def inject_vtx_dwell(t0):
+            nonlocal pkt_idx
+            for k in range(8):
+                pay = bytes([pkt_idx & 0xff]) + f'vtx{pkt_idx:03d}'.encode().ljust(30, b'D')
+                bits = esb_frame_bits(addr_vtx, pay, pid=pkt_idx & 3, crc_len=2, enhanced=True)
+                mix_into_scene(scene_vtx, gfsk_modulate(bits, fs, 2_000_000), t0 + k * 0.00018, fs, ch_vtx, lo, amp=0.18)
+                pkt_idx += 1
+
+        # Establish productive channel with initial 1.44 ms VTX dwell, then flood 56x 320 us non-ESB bursts
+        inject_vtx_dwell(0.002)
+        clut_len = int(round(0.00032 * fs))
+        clut_iq = np.ones(clut_len, dtype=np.complex64)
+        for i in range(56):
+            mix_into_scene(scene_vtx, clut_iq, 0.006 + i * 0.0010, fs, ch_vtx, lo, amp=0.18)
+        # Follow with two more >=1 ms VTX dwells after short-burst throttle has engaged
+        inject_vtx_dwell(0.065)
+        inject_vtx_dwell(0.071)
+
+        iq_vtx = self.tmp / 'ble_vtx.iq'
+        iq_vtx.write_bytes(pack_raw14(scene_vtx))
+        res_vtx = run_esb('--replay', str(iq_vtx), '--rate', '80', '--lo', str(int(lo)),
+                          '--drop-ms', '500', '--workers', '4', '--no-follow')
+        self.assertEqual(res_vtx.returncode, 0, res_vtx.stderr)
+        sv = json.loads(res_vtx.stdout)
+        self.assertGreaterEqual(sv['bursts_dropped'], 15, f'expected short-burst BLE throttle drops: {sv}')
+        self.assertEqual(sv['packets'], 24, f'VTX >=1 ms dwells must decode 100% under short-burst throttle: {sv}')
+
+        # (b) Productive HID channel (ch 42) with 44 short (<200 us) valid 1-pkt ESB bursts -> 0% drops!
+        scene_hid = self.make_scene(dur_s=0.115, fs=fs, noise_amp=0.008, seed=94)
+        ch_hid = 42
+        addr_hid = bytes.fromhex('a9b8c7d6e5')
+        for k in range(44):
+            pay = bytes([k & 0xff]) + b'hid-mv!'
+            bits = esb_frame_bits(addr_hid, pay, pid=k & 3, crc_len=2, enhanced=True)
+            mix_into_scene(scene_hid, gfsk_modulate(bits, fs, 2_000_000), 0.002 + k * 0.0024, fs, ch_hid, lo, amp=0.18)
+
+        iq_hid = self.tmp / 'hid_short.iq'
+        iq_hid.write_bytes(pack_raw14(scene_hid))
+        res_hid = run_esb('--replay', str(iq_hid), '--rate', '80', '--lo', str(int(lo)),
+                          '--drop-ms', '500', '--workers', '4', '--no-follow')
+        self.assertEqual(res_hid.returncode, 0, res_hid.stderr)
+        sh = json.loads(res_hid.stdout)
+        self.assertEqual(sh['bursts_dropped'], 0, f'HID short ESB bursts must never be throttled: {sh}')
+        self.assertEqual(sh['packets'], 44, f'expected all 44 HID packets: {sh}')
+
     def test_pure_noise_zero_false_positives(self):
         scene = self.make_scene(dur_s=0.05, fs=160e6, noise_amp=0.01, seed=99)
         iq_path = self.tmp / 'noise.iq'
@@ -1915,13 +2058,13 @@ class SourceAndCliTest(unittest.TestCase):
         pipe_c = (ESB_SRC / 'esb_pipe.c').read_text()
         det_c = (ESB_SRC / 'esb_detect.c').read_text()
         self.assertRegex(pipe_c, r'keep_samp\s*=\s*\(int64_t\)llround\(300\.0\s*\*\s*p->cfg\.fs\)')
-        self.assertRegex(pipe_c, r'scan_period\s*=\s*\(int64_t\)llround\(3\.5\s*\*\s*p->cfg\.fs\)')
-        self.assertRegex(pipe_c, r'scan_dur\s*=\s*\(int64_t\)llround\(0\.25\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'scan_period\s*=\s*\(int64_t\)llround\(4\.0\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'scan_dur\s*=\s*\(int64_t\)llround\(0\.15\s*\*\s*p->cfg\.fs\)')
         self.assertRegex(pipe_c, r'chase_dur\s*=\s*\(int64_t\)llround\(0\.25\s*\*\s*p->cfg\.fs\)')
         self.assertRegex(pipe_c, r'chase_cool\s*=\s*\(int64_t\)llround\(2\.0\s*\*\s*p->cfg\.fs\)')
         self.assertIn('wb >= 32 && wp * 40u < wb', pipe_c)
         self.assertIn('wp >= 12 && (wb < 20 || wp * 10u >= wb)', pipe_c)
-        self.assertIn('int ortho_q_lim = is_target_locked_ch(p, j->b.channel) ? 4 : 2;', pipe_c)
+        self.assertIn('int ortho_q_lim = is_target_locked_ch(p, j->b.channel) ? 4 : 1;', pipe_c)
         self.assertIn('atomic_load_explicit(&p->q_depth, memory_order_relaxed) >= ortho_q_lim', pipe_c)
         self.assertRegex(det_c, r'#define\s+NARROW1_PENALTY\s+2\.2f\b')
         self.assertRegex(det_c, r'#define\s+WIDE_SPIKE_RATIO\s+25\.0f\b')

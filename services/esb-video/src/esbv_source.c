@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -275,25 +276,6 @@ static int br_read_full(struct buf_reader *r, atomic_int *stopping, uint8_t *dst
 			*out_eof = 1;
 			return -1;
 		}
-		if (probe) {
-			struct pollfd pfd = { .fd = r->fd, .events = POLLIN };
-			int pr = poll(&pfd, 1, 250);
-
-			if (pr == 0) {
-				if (promote_probe_ready(probe)) {
-					if (out_promote)
-						*out_promote = 1;
-					return -1;
-				}
-				continue;
-			}
-			if (pr < 0) {
-				if (errno == EINTR)
-					continue;
-				snprintf(err_buf, err_cap, "poll error: %s", strerror(errno));
-				return -1;
-			}
-		}
 		ssize_t n = read(r->fd, r->buf, sizeof(r->buf));
 
 		if (n > 0) {
@@ -305,6 +287,14 @@ static int br_read_full(struct buf_reader *r, atomic_int *stopping, uint8_t *dst
 		} else {
 			if (errno == EINTR)
 				continue;
+			if (probe && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				if (promote_probe_ready(probe)) {
+					if (out_promote)
+						*out_promote = 1;
+					return -1;
+				}
+				continue;
+			}
 			snprintf(err_buf, err_cap, "read error: %s", strerror(errno));
 			return -1;
 		}
@@ -549,6 +539,11 @@ static int consume_pcap_fd(struct esbv_source *s, int fd, int paced,
 		return -1;
 	}
 	br->fd = fd;
+	if (probe) {
+		struct timeval tv = { .tv_sec = 0, .tv_usec = 250000 };
+
+		(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	}
 
 	uint8_t gh_buf[24];
 

@@ -141,6 +141,29 @@ int main(void)
 	assert(plan.items[1].lo_mhz - plan.items[1].freq_start_mhz <= 36);
 	assert(plan.items[1].freq_end_mhz - plan.items[1].lo_mhz <= 36);
 
+	/* 1b. ESB 3-node staggered ism-div (2433.5 ch 0..69 + 2435.5 ch 0..70) + oob (2493.5 ch 62..125) */
+	add_peer(&c, 1, "n03", 3, "esb");
+	assert(mesh_partition_compute(&c, 1, "esb", &plan) == 3);
+	assert(strcmp(plan.items[0].band_mode, "ism-div") == 0 && plan.items[0].lo_khz == 2433500);
+	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 69 && plan.items[0].filter_mhz == 80);
+	assert(strcmp(plan.items[1].band_mode, "ism-div") == 0 && plan.items[1].lo_khz == 2435500);
+	assert(plan.items[1].chan_start == 0 && plan.items[1].chan_end == 70 && plan.items[1].filter_mhz == 80);
+	assert(strcmp(plan.items[2].band_mode, "oob") == 0 && plan.items[2].lo_khz == 2493500);
+	assert(plan.items[2].chan_start == 62 && plan.items[2].chan_end == 125 && plan.items[2].filter_mhz == 80);
+	for (int ch = 0; ch <= 70; ch++) {
+		int cov = 0, clean = 0;
+		for (int i = 0; i < 3; i++) {
+			if (ch >= plan.items[i].chan_start && ch <= plan.items[i].chan_end) {
+				double off = (2400.0 + (double)ch) - (double)plan.items[i].lo_khz / 1000.0;
+				assert(off >= -36.0 && off <= 36.0);
+				cov++;
+				if (off <= -1.5 || off >= 1.5)
+					clean++;
+			}
+		}
+		assert(cov >= 2 && clean >= 1);
+	}
+
 	/* 2. DroneID 2-node split: band 0 vs band 1 */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
 	snprintf(c.active_svc, sizeof(c.active_svc), "droneid");

@@ -342,7 +342,7 @@ static int addr_degenerate(const uint8_t *addr, int len)
 	return trans <= 2 || trans >= len * 8 - 2 || d55 <= max_pat_err || daa <= max_pat_err;
 }
 
-#define PACK_MAX_BITS 16384
+#define PACK_MAX_BITS ESB_SCAN_PACK_MAX_BITS
 
 /* ---- Enhanced ShockBurst (with 9-bit PCF) ----------------------------------------------------- */
 
@@ -1051,21 +1051,27 @@ static int try_chase_known(const uint8_t *bits, const float *soft, int nbits, in
 	return 0;
 }
 
-int esb_scan_soft(const uint8_t *bits, const float *soft, int nbits, const struct esb_scan_cfg *cfg,
-		  const struct esb_known_addr *known, int n_known, int *chase_repaired_out,
-		  esb_found_fn cb, void *ctx)
+int esb_scan_soft_scratch(const uint8_t *bits, const float *soft, int nbits, const struct esb_scan_cfg *cfg,
+			  const struct esb_known_addr *known, int n_known, int *chase_repaired_out,
+			  void *scratch, size_t scratch_bytes, esb_found_fn cb, void *ctx)
 {
 	int found = 0;
 	int repaired_cnt = 0;
 	int amin = (cfg->addr_min >= ESB_ADDR_MIN && cfg->addr_min <= ESB_ADDR_MAX) ? cfg->addr_min : ESB_ADDR_MIN;
 	int amax = (cfg->addr_max >= amin && cfg->addr_max <= ESB_ADDR_MAX) ? cfg->addr_max : ESB_ADDR_MAX;
 	uint8_t (*pbytes_buf)[PACK_MAX_BITS / 8 + 1] = NULL;
+	int pbytes_owned = 0;
 	const uint8_t (*pbytes)[PACK_MAX_BITS / 8 + 1] = NULL;
 
 	if (chase_repaired_out)
 		*chase_repaired_out = 0;
 	if ((cfg->try_legacy || cfg->try_enhanced) && nbits <= PACK_MAX_BITS) {
-		pbytes_buf = malloc(8u * sizeof(*pbytes_buf));
+		if (scratch && scratch_bytes >= 8u * sizeof(*pbytes_buf)) {
+			pbytes_buf = (uint8_t (*)[PACK_MAX_BITS / 8 + 1])scratch;
+		} else {
+			pbytes_buf = malloc(8u * sizeof(*pbytes_buf));
+			pbytes_owned = (pbytes_buf != NULL);
+		}
 		if (pbytes_buf) {
 			crc_init_tabs();
 			uint32_t sr = 0;
@@ -1375,8 +1381,17 @@ int esb_scan_soft(const uint8_t *bits, const float *soft, int nbits, const struc
 	}
 	if (chase_repaired_out)
 		*chase_repaired_out = repaired_cnt;
-	free(pbytes_buf);
+	if (pbytes_owned)
+		free(pbytes_buf);
 	return found;
+}
+
+int esb_scan_soft(const uint8_t *bits, const float *soft, int nbits, const struct esb_scan_cfg *cfg,
+		  const struct esb_known_addr *known, int n_known, int *chase_repaired_out,
+		  esb_found_fn cb, void *ctx)
+{
+	return esb_scan_soft_scratch(bits, soft, nbits, cfg, known, n_known, chase_repaired_out,
+				     NULL, 0, cb, ctx);
 }
 
 int esb_scan(const uint8_t *bits, int nbits, const struct esb_scan_cfg *cfg, esb_found_fn cb, void *ctx)

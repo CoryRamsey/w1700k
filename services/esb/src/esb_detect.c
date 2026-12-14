@@ -38,19 +38,20 @@
 #define PRIME_LOOKS 48			/* ~1.84 ms @ 160 Msps (1.23 ms @ 40/80) noise floor priming */
 #define WIDE_MIN_SPAN 12		/* >= 12 MHz contiguous active span = wideband (20/40 MHz Wi-Fi) */
 #define WIDE_MIN_COUNT 10		/* at least 10 active channels in that span */
-#define WIDE_FLAT_MIN 6			/* >= 6 channels within 10 dB of peak = flat wideband OFDM (weak Wi-Fi) */
+#define WIDE_FLAT_MIN 8			/* >= 8 channels (>= 9 MHz) within 10 dB of peak = flat wideband OFDM (2+ narrowband TXs 3 MHz apart only span 6-7) */
 #define WIDE_SPIKE_RATIO 25.0f		/* unfocused: keep narrowband burst sitting >= +14 dB above Wi-Fi median */
-#define WIDE_SPIKE_RATIO_FOCUSED 12.0f	/* focused tracked hop: keep burst sitting >= +10.8 dB above Wi-Fi */
+#define WIDE_SPIKE_RATIO_FOCUSED 12.0f	/* focused tracked hop: keep new burst >= +10.8 dB above Wi-Fi (continued=1 uses 4.0x) */
 #define WIDE_OPEN_RATIO 4.0f		/* keep already-open narrowband burst alive if >= +6 dB above Wi-Fi */
 #define CLIP_LEVEL 7800.0f		/* near full-scale (8191) threshold for sustained clip counter */
 #define HOT_LEVEL 3800.0f		/* 1 rung (+5.8 dB = 1.95x) maps 3800 -> 7410 < CLIP_LEVEL */
 
 struct esb_open {
-	int open, n_active, strong;
+	int open, n_active, strong, continued;
 	uint64_t first, last;
 	double power, sum_p0, sum_p1;
 	double r10_re, r10_im;
 	float min_p0, min_p1;
+	float min2_p0, min2_p1;
 	double own, mirror;
 	double dot_re, dot_im;
 	double own1, mirror1;
@@ -62,6 +63,7 @@ struct esb_detect {
 	esb_burst_fn cb;
 	void *ctx;
 	int dual_rx;
+	int half_mhz_lo;		/* 1 when LO sits at .5 MHz (no ESB channel at 0 Hz DC bin) */
 	int slice_samples;		/* time samples per slice per path (1024 dual-RX, 2048 single-RX) */
 	int n;				/* FFT size (256 @ 160, 128 @ 80, 64 @ 40) */
 	int log2n;
@@ -690,6 +692,7 @@ struct esb_detect *esb_detect_new(const struct esb_detect_cfg *cfg, esb_burst_fn
 	d->ctx = ctx;
 
 	d->dual_rx = cfg->dual_rx ? 1 : 0;
+	d->half_mhz_lo = fabs(fmod(cfg->lo_hz, 1000000.0) - 500000.0) < 100000.0;
 	d->slice_samples = d->dual_rx ? (ESB_SLICE_SAMPLES / 2) : ESB_SLICE_SAMPLES;
 	d->quarter_fac = d->dual_rx ? QUARTER_DUAL : QUARTER;
 
@@ -706,6 +709,12 @@ struct esb_detect *esb_detect_new(const struct esb_detect_cfg *cfg, esb_burst_fn
 			/* At 160 Msps: 38.4 us (stride 3) single-RX, 51.2 us (stride 8, 19.5k dual-FFTs/s)
 			 * dual-RX -> catches 36 us 2M ACKs and gives 3.1 looks/32B 2M packet on both paths. */
 			d->slice_stride = d->dual_rx ? 8 : 3;
+			d->looks = 1;
+			d->look_samples = d->slice_stride * d->slice_samples;
+		} else if (cfg->fs >= 75000000.0 && d->dual_rx) {
+			/* At 80 Msps dual-RX: 51.2 us (stride 4, 19.5k dual-FFTs/s, 256 us hangover)
+			 * matching 160 Msps dual-RX cadence and cutting FFT CPU in half. */
+			d->slice_stride = 4;
 			d->looks = 1;
 			d->look_samples = d->slice_stride * d->slice_samples;
 		} else if (slices_per_look >= 1.5) {
@@ -975,8 +984,8 @@ static void close_burst(struct esb_detect *d, int ch)
 	b.floor = esb_detect_floor(d, ch);
 	b.p0 = d->dual_rx ? (float)(o->sum_p0 / denom) * d->scale : b.power;
 	b.p1 = d->dual_rx ? (float)(o->sum_p1 / denom) * d->scale : 0.0f;
-	b.min_p0 = d->dual_rx ? o->min_p0 * d->scale : b.power;
-	b.min_p1 = d->dual_rx ? o->min_p1 * d->scale : 0.0f;
+	b.min_p0 = d->dual_rx ? (o->n_active >= 8 ? o->min2_p0 : o->min_p0) * d->scale : b.power;
+	b.min_p1 = d->dual_rx ? (o->n_active >= 8 ? o->min2_p1 : o->min_p1) * d->scale : 0.0f;
 	if (d->dual_rx && o->sum_p0 > 0.0 && o->sum_p1 > 0.0) {
 		b.has_aoa = 1;
 		b.aoa_r10_re = o->r10_re;
@@ -1220,6 +1229,10 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		}
 #endif
 	}
+	/* Suppress LO DC leakage spike at bin n/2 (0 Hz) on .5 MHz LOs (where no ESB channel
+	 * sits at 0 Hz), preventing elevated floor & false bursts on +-0.5 MHz channels (ch 35/36, 93/94). */
+	if (d->half_mhz_lo && half >= 2)
+		p[half] = 0.5f * (p[half - 1] + p[half + 1]);
 	if (d->primed < PRIME_LOOKS) {
 		for (int b = 0; b < n; b++)
 			d->prime[d->primed][b] = p[b];
@@ -1339,11 +1352,19 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		 *   channel so 20/40 MHz Wi-Fi frames overlapping tracked channels are still rejected. */
 		if (d->focused) {
 			static const int probe_off[6] = { -6, -4, -2, 2, 4, 6 };
+			static const int side_off[2][6] = {
+				{ -6, -5, -4, -3, -2, -1 },
+				{  1,  2,  3,  4,  5,  6 },
+			};
+			/* Lower neighbor threshold (+3.4 dB vs +6.5 dB keep) catches moderate fading
+			 * Wi-Fi OFDM/CCK frames before DDC (clean-noise 4-probe FP < 4e-9), while
+			 * flatness guards prevent strong narrowband PA skirts from triggering. */
+			const float wifi_nb_thr = (d->keep < 2.2f) ? d->keep : 2.2f;
 
 			for (int ai = 0; ai < n_active; ai++) {
 				int ch = active_list[ai];
-				float nr[6];
-				int n_hot = 0, n_chk = 0;
+				float hot_nr[6];
+				int n_hot = 0, n_chk = 0, left_hot = 0, right_hot = 0;
 
 				for (int k = 0; k < 6; k++) {
 					int nb = ch + probe_off[k];
@@ -1354,17 +1375,65 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 					float ns = p[nc - 1] + p[nc] + p[nc + 1];
 					float r_nb = ns * d->ch_inv_floor[nb];
 
-					if (r_nb > d->keep)
-						n_hot++;
-					int j = n_chk++;
+					n_chk++;
+					if (r_nb > wifi_nb_thr) {
+						if (probe_off[k] < 0)
+							left_hot++;
+						else
+							right_hot++;
+						int j = n_hot++;
 
-					for (; j > 0 && nr[j - 1] > r_nb; j--)
-						nr[j] = nr[j - 1];
-					nr[j] = r_nb;
+						for (; j > 0 && hot_nr[j - 1] > r_nb; j--)
+							hot_nr[j] = hot_nr[j - 1];
+						hot_nr[j] = r_nb;
+					}
 				}
-				if (n_chk >= 5 && n_hot >= 5) {
-					float med = nr[n_chk / 2];
-					float keep_ratio = (d->at[ch].open && d->at[ch].n_active >= 4)
+				int is_wifi_wide = 0;
+				float med = 0.0f;
+
+				if (((n_chk >= 5 && n_hot >= 5) || (left_hot >= 2 && right_hot >= 2)) &&
+				    hot_nr[n_hot - 1] <= 32.0f * hot_nr[0]) {
+					is_wifi_wide = 1;
+					med = hot_nr[n_hot / 2];
+				} else {
+					/* One-sided contiguous Wi-Fi band-edge check: >=5 of 6 contiguous
+					 * channels ({-6..-1} or {+1..+6}) hot and flat within 14 dB (25x,
+					 * tolerating 1 multipath notch) rejects 20/40 MHz Wi-Fi edges even
+					 * at slice boundaries (ch 0..2, 68..70) without suppressing ESB. */
+					for (int sd = 0; sd < 2 && !is_wifi_wide; sd++) {
+						float sr_side[6];
+						int sh = 0, su = 0;
+
+						for (int k = 0; k < 6; k++) {
+							int nb = ch + side_off[sd][k];
+
+							if (nb < 0 || nb >= ESB_NCHAN || !d->usable[nb])
+								continue;
+							su++;
+							int nc = d->centre[nb];
+							float ns = p[nc - 1] + p[nc] + p[nc + 1];
+							float r_nb = ns * d->ch_inv_floor[nb];
+
+							if (r_nb <= wifi_nb_thr)
+								continue;
+							int j = sh++;
+
+							for (; j > 0 && sr_side[j - 1] > r_nb; j--)
+								sr_side[j] = sr_side[j - 1];
+							sr_side[j] = r_nb;
+						}
+						if (su >= 5 && sh >= 5) {
+							float lo_r = (sh == 6) ? sr_side[1] : sr_side[0];
+
+							if (sr_side[4] <= 25.0f * lo_r) {
+								is_wifi_wide = 1;
+								med = sr_side[sh / 2];
+							}
+						}
+					}
+				}
+				if (is_wifi_wide) {
+					float keep_ratio = (d->at[ch].open && (d->at[ch].n_active >= 4 || d->at[ch].continued))
 								   ? WIDE_OPEN_RATIO
 								   : WIDE_SPIKE_RATIO_FOCUSED;
 
@@ -1377,7 +1446,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 						suppressed[ch] = 1;
 						wide_now[ch] = 1;
 						any_wide = 1;
-						if (d->at[ch].open && d->at[ch].n_active <= 1) {
+						if (d->at[ch].open && !d->at[ch].continued && d->at[ch].n_active <= 2) {
 							d->at[ch].open = 0;
 							open_remove(d, ch);
 						}
@@ -1387,7 +1456,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 		} else for (int rs = 0; rs < n_active; ) {
 			int re_idx = rs;
 
-			while (re_idx + 1 < n_active && active_list[re_idx + 1] - active_list[re_idx] <= 3)
+			while (re_idx + 1 < n_active && active_list[re_idx + 1] - active_list[re_idx] <= 2)
 				re_idx++;
 			int count = re_idx - rs + 1;
 			int span = active_list[re_idx] - active_list[rs] + 1;
@@ -1432,7 +1501,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 							busy[b] = 1;
 						any_busy = 1;
 					}
-					float keep_ratio = (d->at[ch].open && d->at[ch].n_active >= 4)
+					float keep_ratio = (d->at[ch].open && (d->at[ch].n_active >= 4 || d->at[ch].continued))
 								   ? WIDE_OPEN_RATIO
 								   : WIDE_SPIKE_RATIO;
 
@@ -1440,8 +1509,9 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 						suppressed[ch] = 1;
 						wide_now[ch] = 1;
 						any_wide = 1;
-						/* Cancel 1-look leading-edge openings from the Wi-Fi frame's start. */
-						if (d->at[ch].open && d->at[ch].n_active <= 1) {
+						/* Cancel 1-look leading-edge openings from the Wi-Fi frame's start
+						 * (never cancel an established continuation burst after max_looks). */
+						if (d->at[ch].open && !d->at[ch].continued && d->at[ch].n_active <= 1) {
 							d->at[ch].open = 0;
 							open_remove(d, ch);
 						}
@@ -1566,6 +1636,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				any_busy = 1;
 			float p0_ch = 0.0f, p1_ch = 0.0f;
 			double r10_re_ch = 0.0, r10_im_ch = 0.0;
+			int skipped_dc = 0;
 
 			for (int b = d->centre[best] - HALF_BINS; b <= d->centre[best] + HALF_BINS; b++) {
 				int m = n - b;
@@ -1573,6 +1644,10 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 
 				if (do_floor)
 					busy[b] = 1;
+				if (d->half_mhz_lo && b == half) {
+					skipped_dc = 1;
+					continue;
+				}
 				if (d->dual_rx) {
 					float p0b = re[kb] * re[kb] + im[kb] * im[kb];
 					float p1b = re1[kb] * re1[kb] + im1[kb] * im1[kb];
@@ -1612,18 +1687,47 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				}
 			}
 			if (d->dual_rx) {
+				if (skipped_dc) {
+					p0_ch *= 1.5f;
+					p1_ch *= 1.5f;
+					r10_re_ch *= 1.5;
+					r10_im_ch *= 1.5;
+				}
 				o->sum_p0 += (double)p0_ch;
 				o->sum_p1 += (double)p1_ch;
 				o->r10_re += r10_re_ch;
 				o->r10_im += r10_im_ch;
 				if (o->n_active == 1) {
 					o->min_p0 = p0_ch;
+					o->min2_p0 = p0_ch;
 					o->min_p1 = p1_ch;
-				} else {
-					if (p0_ch < o->min_p0)
+					o->min2_p1 = p1_ch;
+				} else if (o->n_active == 2) {
+					if (p0_ch < o->min_p0) {
+						o->min2_p0 = o->min_p0;
 						o->min_p0 = p0_ch;
-					if (p1_ch < o->min_p1)
+					} else {
+						o->min2_p0 = p0_ch;
+					}
+					if (p1_ch < o->min_p1) {
+						o->min2_p1 = o->min_p1;
 						o->min_p1 = p1_ch;
+					} else {
+						o->min2_p1 = p1_ch;
+					}
+				} else {
+					if (p0_ch < o->min_p0) {
+						o->min2_p0 = o->min_p0;
+						o->min_p0 = p0_ch;
+					} else if (p0_ch < o->min2_p0) {
+						o->min2_p0 = p0_ch;
+					}
+					if (p1_ch < o->min_p1) {
+						o->min2_p1 = o->min_p1;
+						o->min_p1 = p1_ch;
+					} else if (p1_ch < o->min2_p1) {
+						o->min2_p1 = p1_ch;
+					}
 				}
 			}
 		}
@@ -1667,7 +1771,8 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 				double avg_p1 = o->sum_p1 / denom;
 				double avg_r10r = o->r10_re / denom;
 				double avg_r10i = o->r10_im / denom;
-				float mp0 = o->min_p0, mp1 = o->min_p1;
+				float mp0 = (o->n_active >= 8) ? o->min2_p0 : o->min_p0;
+				float mp1 = (o->n_active >= 8) ? o->min2_p1 : o->min_p1;
 
 				close_burst(d, ch);
 				/* Immediately re-open with >= 180 us overlap (4 looks @ 51.2 us, 5 @ 38.4 us, 7 @ 25.6 us)
@@ -1678,6 +1783,7 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 					.open = 1,
 					.n_active = 1,
 					.strong = 1,
+					.continued = 1,
 					.first = idx > ov ? idx - ov : 0,
 					.last = idx,
 					.power = avg_p,
@@ -1687,6 +1793,8 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 					.r10_im = avg_r10i,
 					.min_p0 = mp0,
 					.min_p1 = mp1,
+					.min2_p0 = mp0,
+					.min2_p1 = mp1,
 				};
 				open_add(d, ch);
 			}

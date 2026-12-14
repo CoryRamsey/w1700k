@@ -46,7 +46,7 @@ struct stage {
 };
 
 struct nco_cached {
-	int nco_n, need_dc;
+	int nco_n, need_dc, need_dc_burst;
 	float *re, *im;
 	int16_t *re16, *im16;
 };
@@ -56,6 +56,7 @@ struct esb_ddc {
 	double fs, lo_hz;
 	int cic_r;			/* 8 at 160 Msps (/8 CIC-2), 4 at 80 Msps (/4 CIC-2) -> 20 Msps -> 5:2 Q15 FIR -> 8 Msps; 0 at 40 Msps */
 	int need_dc;			/* 1 only when channel is within +-2.5 MHz of LO (ch 60..65) */
+	int need_dc_burst;		/* 1 when 0.25 MHz <= |off| < 2.5 MHz (exact per-burst DC mean, zero signal bias) */
 	int n_stages, decim, delay;
 	struct stage st[STAGES_MAX];
 	int16_t fir20[FIR20_PHASES][FIR20_TAPS];	/* 32-tap Q15 20->8 Msps (5:2) polyphase channel filter */
@@ -338,6 +339,7 @@ static int prepare_nco(struct esb_ddc *d, int channel)
 			return 0;
 		c->nco_n = nco_n;
 		c->need_dc = llabs(hz) < 2500000ll;
+		c->need_dc_burst = llabs(hz) >= 250000ll && llabs(hz) < 2500000ll;
 		c->re = malloc(len * sizeof(float));
 		c->im = malloc(len * sizeof(float));
 		c->re16 = malloc(len * sizeof(int16_t));
@@ -385,8 +387,107 @@ static int prepare_nco(struct esb_ddc *d, int channel)
 	d->nco_im16 = c->im16;
 	d->nco_n = c->nco_n;
 	d->need_dc = c->need_dc;
+	d->need_dc_burst = c->need_dc_burst;
 	d->last_ch = channel;
 	return 1;
+}
+
+static inline void unpack_iq14(uint32_t word, int32_t *out_i, int32_t *out_q)
+{
+	int32_t ui = (int32_t)((word >> 16) & 0x3fffu);
+	int32_t uq = (int32_t)(word & 0x3fffu);
+
+	if (ui & 0x2000)
+		ui -= 0x4000;
+	if (uq & 0x2000)
+		uq -= 0x4000;
+	*out_i = ui;
+	*out_q = uq;
+}
+
+/* Measure exact per-burst I/Q DC mean over a coprime-strided sample of in_first..in_last
+ * (for channels 0.25..2.5 MHz from LO where signal has zero DC component).
+ * Odd stride coprime to 5 avoids aliasing 0.5/1.0/1.5 MHz carriers onto DC (e.g. step=160 @ 80 Msps). */
+static void measure_burst_dc_single(const struct esb_ddc *d, int64_t in_first, int64_t in_last,
+				    float *dc_i, float *dc_q)
+{
+	int64_t span = in_last - in_first;
+
+	if (span <= 0)
+		return;
+	int64_t step = span / 512;
+
+	if (step < 1)
+		step = 1;
+	step |= 1;
+	if ((step % 5) == 0)
+		step += 2;
+	int64_t sum_i = 0, sum_q = 0;
+	int cnt = 0;
+
+	for (int64_t pos = in_first; pos < in_last; pos += step) {
+		uint64_t seq = (uint64_t)(pos / ESB_SLICE_SAMPLES);
+		int at = (int)(pos % ESB_SLICE_SAMPLES);
+		const uint32_t *w = esb_ring_slice(d->v, seq);
+
+		if (!w)
+			continue;
+		int32_t vi, vq;
+
+		unpack_iq14(w[at], &vi, &vq);
+		sum_i += vi;
+		sum_q += vq;
+		cnt++;
+	}
+	if (cnt >= 32) {
+		*dc_i = (float)sum_i / (float)cnt;
+		*dc_q = (float)sum_q / (float)cnt;
+	}
+}
+
+static void measure_burst_dc_dual(const struct esb_ddc *d, int64_t in_first, int64_t in_last,
+				  float *dc0_i, float *dc0_q, float *dc1_i, float *dc1_q)
+{
+	const int slice_samples = esb_ring_slice_samples(d->v);
+	int64_t span = in_last - in_first;
+
+	if (span <= 0 || slice_samples <= 0)
+		return;
+	int64_t step = span / 512;
+
+	if (step < 1)
+		step = 1;
+	step |= 1;
+	if ((step % 5) == 0)
+		step += 2;
+	int64_t s0i = 0, s0q = 0, s1i = 0, s1q = 0;
+	int cnt = 0;
+
+	for (int64_t pos = in_first; pos < in_last; pos += step) {
+		uint64_t seq = (uint64_t)(pos / slice_samples);
+		int at = (int)(pos % slice_samples);
+		const uint32_t *w = esb_ring_slice(d->v, seq);
+
+		if (!w)
+			continue;
+		int32_t i0, q0, i1, q1;
+		/* Dual-RX 128-bit beat layout: [p0(2k), p0(2k+1), p1(2k), p1(2k+1)]. */
+		int bi = ((at >> 1) << 2) + (at & 1);
+
+		unpack_iq14(w[bi], &i0, &q0);
+		unpack_iq14(w[bi + 2], &i1, &q1);
+		s0i += i0;
+		s0q += q0;
+		s1i += i1;
+		s1q += q1;
+		cnt++;
+	}
+	if (cnt >= 32) {
+		*dc0_i = (float)s0i / (float)cnt;
+		*dc0_q = (float)s0q / (float)cnt;
+		*dc1_i = (float)s1i / (float)cnt;
+		*dc1_q = (float)s1q / (float)cnt;
+	}
 }
 
 static int ensure_c8_cap(struct esb_ddc *d, int need)
@@ -2097,7 +2198,7 @@ static void mrc_combine_c8(struct esb_ddc *d, const int16_t fir0[FIR20_TAPS],
 			   const int16_t *restrict r1, const int16_t *restrict i1,
 			   int c8_n, int ortho)
 {
-	enum { PROBE_STEP = 20, PROBES_PER_BLK = 8, BLK20 = PROBE_STEP * PROBES_PER_BLK, MAX_BLKS = 1536 };
+	enum { PROBE_STEP = 40, PROBES_PER_BLK = 4, BLK20 = PROBE_STEP * PROBES_PER_BLK, MAX_BLKS = 1536 };
 	const int center = FIR20_TAPS / 2 - 1;
 	int usable = c8_n - FIR20_TAPS;
 
@@ -2227,7 +2328,7 @@ static void mrc_combine_c8(struct esb_ddc *d, const int16_t fir0[FIR20_TAPS],
 /* 32-tap Q15 5:2 polyphase channel-select FIR (20.0 Msps -> exact 8.0 Msps).
  * Output 2*k is centered at in_20[5*k + 15] = in_first + (5*k + 15) * cic_r.
  * Output 2*k+1 is centered at in_20[5*k + 17.5] = in_first + (5*k + 17.5) * cic_r. */
-static int fir20_to_8(const int16_t fir[FIR20_PHASES][FIR20_TAPS],
+static int fir20_to_8(const int16_t (*fir)[FIR20_TAPS],
 		      const int16_t *restrict re, const int16_t *restrict im, int c8_n,
 		      int64_t in_first, int64_t first, int cic_r,
 		      cf *out, int max_out, int64_t *out_start_sample)
@@ -2335,27 +2436,170 @@ static int fir20_to_8(const int16_t fir[FIR20_PHASES][FIR20_TAPS],
 	return out_n;
 }
 
+/* Streaming L1D-resident 32-tap Q15 5:2 polyphase FIR (20.0 -> 8.0 Msps):
+ * Eliminates 256 KiB per-worker c8_re/im L2/DDR4 spill on single-path extractions while
+ * producing bit-for-bit identical output to monolithic fir20_to_8(). */
+#define FIR20_STREAM_CAP 640	/* >= 512 (single-RX 80 Msps slice /4) + 39 carry */
+
+struct fir20_stream {
+	int16_t re[FIR20_STREAM_CAP];
+	int16_t im[FIR20_STREAM_CAP];
+	int buf_n;
+	int64_t buf_base;
+	int k_start;
+	int k_next;
+	int out_n;
+};
+
+static inline void fir20_stream_init(struct fir20_stream *s, int64_t in_first, int64_t first, int cic_r)
+{
+	const int center = FIR20_TAPS / 2 - 1;
+	const int64_t step2 = 5 * (int64_t)cic_r;
+	int ks = (int)((first - in_first - (int64_t)center * cic_r + step2 / 2) / step2);
+
+	if (ks < 1)
+		ks = 1;
+	s->buf_n = 0;
+	s->buf_base = 0;
+	s->k_start = ks;
+	s->k_next = ks;
+	s->out_n = 0;
+}
+
+static void fir20_stream_drain(struct fir20_stream *s,
+			       const int16_t (*fir)[FIR20_TAPS],
+			       cf *out, int max_out)
+{
+	int64_t total_c8 = s->buf_base + s->buf_n;
+
+	if (total_c8 >= FIR20_TAPS + 8) {
+		int k_end = (int)((total_c8 - (FIR20_TAPS + 2)) / 5 + 1);
+		int k = s->k_next;
+		int out_n = s->out_n;
+		const float inv_q15 = 1.0f / 32767.0f;
+
+		if (k < k_end && out_n < max_out) {
+#if defined(__ARM_NEON)
+			float *out_f = (float *)(void *)out;
+			const float32x4_t v_sc = vdupq_n_f32(inv_q15);
+			const int16x8_t h00 = vld1q_s16(fir[0]), h01 = vld1q_s16(fir[0] + 8);
+			const int16x8_t h02 = vld1q_s16(fir[0] + 16), h03 = vld1q_s16(fir[0] + 24);
+			const int16x8_t h10 = vld1q_s16(fir[1]), h11 = vld1q_s16(fir[1] + 8);
+			const int16x8_t h12 = vld1q_s16(fir[1] + 16), h13 = vld1q_s16(fir[1] + 24);
+
+			for (; k < k_end && out_n + 2 <= max_out; k++) {
+				int i0 = (int)((int64_t)k * 5 - s->buf_base);
+				int i1 = i0 + 2;
+				const int16_t *r0 = s->re + i0, *q0 = s->im + i0;
+				const int16_t *r1 = s->re + i1, *q1 = s->im + i1;
+				int16x8_t x0, x1, x2, x3;
+
+				x0 = vld1q_s16(r0); x1 = vld1q_s16(r0 + 8); x2 = vld1q_s16(r0 + 16); x3 = vld1q_s16(r0 + 24);
+				int32x4_t ar0 = vmlal_s16(vmull_s16(vget_low_s16(x0), vget_low_s16(h00)), vget_high_s16(x0), vget_high_s16(h00));
+				ar0 = vmlal_s16(ar0, vget_low_s16(x1), vget_low_s16(h01));
+				ar0 = vmlal_s16(ar0, vget_high_s16(x1), vget_high_s16(h01));
+				ar0 = vmlal_s16(ar0, vget_low_s16(x2), vget_low_s16(h02));
+				ar0 = vmlal_s16(ar0, vget_high_s16(x2), vget_high_s16(h02));
+				ar0 = vmlal_s16(ar0, vget_low_s16(x3), vget_low_s16(h03));
+				ar0 = vmlal_s16(ar0, vget_high_s16(x3), vget_high_s16(h03));
+
+				x0 = vld1q_s16(q0); x1 = vld1q_s16(q0 + 8); x2 = vld1q_s16(q0 + 16); x3 = vld1q_s16(q0 + 24);
+				int32x4_t ai0 = vmlal_s16(vmull_s16(vget_low_s16(x0), vget_low_s16(h00)), vget_high_s16(x0), vget_high_s16(h00));
+				ai0 = vmlal_s16(ai0, vget_low_s16(x1), vget_low_s16(h01));
+				ai0 = vmlal_s16(ai0, vget_high_s16(x1), vget_high_s16(h01));
+				ai0 = vmlal_s16(ai0, vget_low_s16(x2), vget_low_s16(h02));
+				ai0 = vmlal_s16(ai0, vget_high_s16(x2), vget_high_s16(h02));
+				ai0 = vmlal_s16(ai0, vget_low_s16(x3), vget_low_s16(h03));
+				ai0 = vmlal_s16(ai0, vget_high_s16(x3), vget_high_s16(h03));
+
+				x0 = vld1q_s16(r1); x1 = vld1q_s16(r1 + 8); x2 = vld1q_s16(r1 + 16); x3 = vld1q_s16(r1 + 24);
+				int32x4_t ar1 = vmlal_s16(vmull_s16(vget_low_s16(x0), vget_low_s16(h10)), vget_high_s16(x0), vget_high_s16(h10));
+				ar1 = vmlal_s16(ar1, vget_low_s16(x1), vget_low_s16(h11));
+				ar1 = vmlal_s16(ar1, vget_high_s16(x1), vget_high_s16(h11));
+				ar1 = vmlal_s16(ar1, vget_low_s16(x2), vget_low_s16(h12));
+				ar1 = vmlal_s16(ar1, vget_high_s16(x2), vget_high_s16(h12));
+				ar1 = vmlal_s16(ar1, vget_low_s16(x3), vget_low_s16(h13));
+				ar1 = vmlal_s16(ar1, vget_high_s16(x3), vget_high_s16(h13));
+
+				x0 = vld1q_s16(q1); x1 = vld1q_s16(q1 + 8); x2 = vld1q_s16(q1 + 16); x3 = vld1q_s16(q1 + 24);
+				int32x4_t ai1 = vmlal_s16(vmull_s16(vget_low_s16(x0), vget_low_s16(h10)), vget_high_s16(x0), vget_high_s16(h10));
+				ai1 = vmlal_s16(ai1, vget_low_s16(x1), vget_low_s16(h11));
+				ai1 = vmlal_s16(ai1, vget_high_s16(x1), vget_high_s16(h11));
+				ai1 = vmlal_s16(ai1, vget_low_s16(x2), vget_low_s16(h12));
+				ai1 = vmlal_s16(ai1, vget_high_s16(x2), vget_high_s16(h12));
+				ai1 = vmlal_s16(ai1, vget_low_s16(x3), vget_low_s16(h13));
+				ai1 = vmlal_s16(ai1, vget_high_s16(x3), vget_high_s16(h13));
+
+				int32x4_t o = vpaddq_s32(vpaddq_s32(ar0, ai0), vpaddq_s32(ar1, ai1));
+
+				vst1q_f32(out_f + 2 * out_n, vmulq_f32(vcvtq_f32_s32(o), v_sc));
+				out_n += 2;
+			}
+#endif
+			for (; k < k_end && out_n < max_out; k++) {
+				int i0 = (int)((int64_t)k * 5 - s->buf_base);
+				int i1 = i0 + 2;
+				int32_t sr0 = 0, si0 = 0;
+
+				for (int m = 0; m < FIR20_TAPS; m++) {
+					int32_t h = fir[0][m];
+
+					sr0 += h * s->re[i0 + m];
+					si0 += h * s->im[i0 + m];
+				}
+				out[out_n++] = (float)sr0 * inv_q15 + I * ((float)si0 * inv_q15);
+				if (out_n >= max_out)
+					break;
+				int32_t sr1 = 0, si1 = 0;
+
+				for (int m = 0; m < FIR20_TAPS; m++) {
+					int32_t h = fir[1][m];
+
+					sr1 += h * s->re[i1 + m];
+					si1 += h * s->im[i1 + m];
+				}
+				out[out_n++] = (float)sr1 * inv_q15 + I * ((float)si1 * inv_q15);
+			}
+			s->k_next = k;
+			s->out_n = out_n;
+		}
+	}
+
+	int64_t drop = (int64_t)s->k_next * 5 - s->buf_base;
+
+	if (drop > s->buf_n)
+		drop = s->buf_n;
+	if (drop > 0) {
+		int keep = s->buf_n - (int)drop;
+
+		if (keep > 0) {
+			memmove(s->re, s->re + drop, (size_t)keep * sizeof(int16_t));
+			memmove(s->im, s->im + drop, (size_t)keep * sizeof(int16_t));
+		}
+		s->buf_base += drop;
+		s->buf_n = keep;
+	}
+}
+
 static int extract_cic(struct esb_ddc *d, int64_t first, int64_t last, float dc_i, float dc_q,
 		       cf *out, int max_out, int64_t *out_start_sample)
 {
 	const int r = d->cic_r;
-	const int shift = (r == 8) ? 3 : 2;
 	const int64_t align = ~(int64_t)(r - 1);
 	const int64_t lead = 30 * (int64_t)r;
 	const int64_t tail = 35 * (int64_t)r;
 	int64_t in_first = (first > lead ? first - lead : 0) & align;
 	int64_t in_last = (last + tail + r - 1) & align;
-	int need = (int)((in_last - in_first) >> shift) + 16;
 
-	if (!ensure_c8_cap(d, need))
-		return 0;
+	if (d->need_dc_burst)
+		measure_burst_dc_single(d, in_first, in_last, &dc_i, &dc_q);
 
-	int16_t *dst_r = d->c8_re[0], *dst_i = d->c8_im[0];
-	int c8_n = 0;
+	struct fir20_stream fs;
 	int32_t wprev_r = 0, wprev_i = 0;
 	int64_t in_pos = in_first;
 
-	while (in_pos < in_last) {
+	fir20_stream_init(&fs, in_first, first, r);
+	while (in_pos < in_last && fs.out_n < max_out) {
 		uint64_t seq = (uint64_t)(in_pos / ESB_SLICE_SAMPLES);
 		int at = (int)(in_pos % ESB_SLICE_SAMPLES);
 		int n = ESB_SLICE_SAMPLES - at;
@@ -2380,21 +2624,26 @@ static int extract_cic(struct esb_ddc *d, int64_t first, int64_t last, float dc_
 
 		const int16_t *c16 = d->nco_re16 + (in_pos % d->nco_n);
 		const int16_t *s16 = d->nco_im16 + (in_pos % d->nco_n);
+		int got;
 
 		if (r == 8)
-			c8_n += cic8_chunk_single(w + at, n, c16, s16, d->need_dc, dc_i, dc_q,
-						  &wprev_r, &wprev_i, dst_r + c8_n, dst_i + c8_n);
+			got = cic8_chunk_single(w + at, n, c16, s16, d->need_dc, dc_i, dc_q,
+						&wprev_r, &wprev_i, fs.re + fs.buf_n, fs.im + fs.buf_n);
 		else
-			c8_n += cic4_chunk_single(w + at, n, c16, s16, d->need_dc, dc_i, dc_q,
-						  &wprev_r, &wprev_i, dst_r + c8_n, dst_i + c8_n);
+			got = cic4_chunk_single(w + at, n, c16, s16, d->need_dc, dc_i, dc_q,
+						&wprev_r, &wprev_i, fs.re + fs.buf_n, fs.im + fs.buf_n);
 		if (!esb_ring_slice(d->v, seq)) {
 			atomic_store_explicit(&d->lapped, 1, memory_order_relaxed);
 			break;
 		}
+		fs.buf_n += got;
+		fir20_stream_drain(&fs, d->fir20, out, max_out);
 		in_pos += n;
 		atomic_fetch_add_explicit(&d->converted, (int64_t)n, memory_order_relaxed);
 	}
-	return fir20_to_8(d->fir20, dst_r, dst_i, c8_n, in_first, first, r, out, max_out, out_start_sample);
+	if (fs.out_n > 0 && out_start_sample)
+		*out_start_sample = in_first + (int64_t)(5 * fs.k_start + (FIR20_TAPS / 2 - 1)) * (int64_t)r;
+	return fs.out_n;
 }
 
 static int extract_cic_dual(struct esb_ddc *d, int64_t first, int64_t last, int rx_mode,
@@ -2409,6 +2658,69 @@ static int extract_cic_dual(struct esb_ddc *d, int64_t first, int64_t last, int 
 	const int slice_samples = esb_ring_slice_samples(d->v);
 	int64_t in_first = (first > lead ? first - lead : 0) & align;
 	int64_t in_last = (last + tail + r - 1) & align;
+	const int single_path = (rx_mode == ESB_DDC_PATH0 || rx_mode == ESB_DDC_PATH1);
+
+	if (d->need_dc_burst)
+		measure_burst_dc_dual(d, in_first, in_last, &dc0_i, &dc0_q, &dc1_i, &dc1_q);
+
+	if (single_path) {
+		const int path_idx = (rx_mode == ESB_DDC_PATH1) ? 1 : 0;
+		const float sp_dci = path_idx ? dc1_i : dc0_i;
+		const float sp_dcq = path_idx ? dc1_q : dc0_q;
+		struct fir20_stream fs;
+		int32_t wp0_r = 0, wp0_i = 0;
+		int64_t in_pos = in_first;
+
+		fir20_stream_init(&fs, in_first, first, r);
+		while (in_pos < in_last && fs.out_n < max_out) {
+			uint64_t seq = (uint64_t)(in_pos / slice_samples);
+			int at = (int)(in_pos % slice_samples);
+			int n = slice_samples - at;
+			const uint32_t *w = esb_ring_slice(d->v, seq);
+
+			for (int waited = 0; !w && !d->v->final && seq >= esb_ring_completed(d->v) && waited < WAIT_US;
+			     waited += WAIT_STEP_US) {
+				const struct timespec nap = { 0, WAIT_STEP_US * 1000L };
+
+				nanosleep(&nap, NULL);
+				w = esb_ring_slice(d->v, seq);
+			}
+			if (!w) {
+				atomic_store_explicit(&d->lapped, seq < esb_ring_completed(d->v), memory_order_relaxed);
+				break;
+			}
+			if (n > in_last - in_pos)
+				n = (int)(in_last - in_pos);
+			n &= ~(r - 1);
+			if (n <= 0)
+				break;
+
+			const int16_t *c16 = d->nco_re16 + (in_pos % d->nco_n);
+			const int16_t *s16 = d->nco_im16 + (in_pos % d->nco_n);
+			int got;
+
+			if (r == 8)
+				got = cic8_chunk_dual_one_path(w + 2 * at, n, path_idx, c16, s16, d->need_dc,
+							       sp_dci, sp_dcq,
+							       &wp0_r, &wp0_i, fs.re + fs.buf_n, fs.im + fs.buf_n);
+			else
+				got = cic4_chunk_dual_one_path(w + 2 * at, n, path_idx, c16, s16, d->need_dc,
+							       sp_dci, sp_dcq,
+							       &wp0_r, &wp0_i, fs.re + fs.buf_n, fs.im + fs.buf_n);
+			if (!esb_ring_slice(d->v, seq)) {
+				atomic_store_explicit(&d->lapped, 1, memory_order_relaxed);
+				break;
+			}
+			fs.buf_n += got;
+			fir20_stream_drain(&fs, d->fir20, out, max_out);
+			in_pos += n;
+			atomic_fetch_add_explicit(&d->converted, (int64_t)n, memory_order_relaxed);
+		}
+		if (fs.out_n > 0 && out_start_sample)
+			*out_start_sample = in_first + (int64_t)(5 * fs.k_start + (FIR20_TAPS / 2 - 1)) * (int64_t)r;
+		return fs.out_n;
+	}
+
 	int need = (int)((in_last - in_first) >> shift) + 16;
 
 	if (!ensure_c8_cap(d, need))
@@ -2419,10 +2731,6 @@ static int extract_cic_dual(struct esb_ddc *d, int64_t first, int64_t last, int 
 	int c8_n = 0;
 	int32_t wp0_r = 0, wp0_i = 0, wp1_r = 0, wp1_i = 0;
 	int64_t in_pos = in_first;
-	const int single_path = (rx_mode == ESB_DDC_PATH0 || rx_mode == ESB_DDC_PATH1);
-	const int path_idx = (rx_mode == ESB_DDC_PATH1) ? 1 : 0;
-	const float sp_dci = path_idx ? dc1_i : dc0_i;
-	const float sp_dcq = path_idx ? dc1_q : dc0_q;
 
 	while (in_pos < in_last) {
 		uint64_t seq = (uint64_t)(in_pos / slice_samples);
@@ -2450,27 +2758,16 @@ static int extract_cic_dual(struct esb_ddc *d, int64_t first, int64_t last, int 
 		const int16_t *c16 = d->nco_re16 + (in_pos % d->nco_n);
 		const int16_t *s16 = d->nco_im16 + (in_pos % d->nco_n);
 
-		if (single_path) {
-			if (r == 8)
-				c8_n += cic8_chunk_dual_one_path(w + 2 * at, n, path_idx, c16, s16, d->need_dc,
-								 sp_dci, sp_dcq,
-								 &wp0_r, &wp0_i, r0 + c8_n, i0 + c8_n);
-			else
-				c8_n += cic4_chunk_dual_one_path(w + 2 * at, n, path_idx, c16, s16, d->need_dc,
-								 sp_dci, sp_dcq,
-								 &wp0_r, &wp0_i, r0 + c8_n, i0 + c8_n);
-		} else {
-			if (r == 8)
-				c8_n += cic8_chunk_dual_rx(w + 2 * at, n, c16, s16, d->need_dc,
-							   dc0_i, dc0_q, dc1_i, dc1_q,
-							   &wp0_r, &wp0_i, r0 + c8_n, i0 + c8_n,
-							   &wp1_r, &wp1_i, r1 + c8_n, i1 + c8_n);
-			else
-				c8_n += cic4_chunk_dual_rx(w + 2 * at, n, c16, s16, d->need_dc,
-							   dc0_i, dc0_q, dc1_i, dc1_q,
-							   &wp0_r, &wp0_i, r0 + c8_n, i0 + c8_n,
-							   &wp1_r, &wp1_i, r1 + c8_n, i1 + c8_n);
-		}
+		if (r == 8)
+			c8_n += cic8_chunk_dual_rx(w + 2 * at, n, c16, s16, d->need_dc,
+						   dc0_i, dc0_q, dc1_i, dc1_q,
+						   &wp0_r, &wp0_i, r0 + c8_n, i0 + c8_n,
+						   &wp1_r, &wp1_i, r1 + c8_n, i1 + c8_n);
+		else
+			c8_n += cic4_chunk_dual_rx(w + 2 * at, n, c16, s16, d->need_dc,
+						   dc0_i, dc0_q, dc1_i, dc1_q,
+						   &wp0_r, &wp0_i, r0 + c8_n, i0 + c8_n,
+						   &wp1_r, &wp1_i, r1 + c8_n, i1 + c8_n);
 		if (!esb_ring_slice(d->v, seq)) {
 			atomic_store_explicit(&d->lapped, 1, memory_order_relaxed);
 			break;
@@ -2478,8 +2775,7 @@ static int extract_cic_dual(struct esb_ddc *d, int64_t first, int64_t last, int 
 		in_pos += n;
 		atomic_fetch_add_explicit(&d->converted, (int64_t)n, memory_order_relaxed);
 	}
-	if (!single_path)
-		mrc_combine_c8(d, d->fir20[0], r0, i0, r1, i1, c8_n, rx_mode == ESB_DDC_ORTHO);
+	mrc_combine_c8(d, d->fir20[0], r0, i0, r1, i1, c8_n, rx_mode == ESB_DDC_ORTHO);
 	return fir20_to_8(d->fir20, r0, i0, c8_n, in_first, first, r, out, max_out, out_start_sample);
 }
 
@@ -2541,6 +2837,12 @@ void esb_ddc_extract2_dual(struct esb_ddc *d,
 		return;
 
 	const int slice_samples = esb_ring_slice_samples(d->v);
+	if (nc0->need_dc_burst || nc1->need_dc_burst) {
+		int64_t df = f0 < f1 ? f0 : f1;
+		int64_t dl = l0 > l1 ? l0 : l1;
+
+		measure_burst_dc_dual(d, df, dl, &dc0_i, &dc0_q, &dc1_i, &dc1_q);
+	}
 	const int any_mrc = (mode0 == ESB_DDC_MRC || mode1 == ESB_DDC_MRC);
 	const int p0_idx = (mode0 == ESB_DDC_PATH1) ? 1 : 0;
 	const int p1_idx = (mode1 == ESB_DDC_PATH1) ? 1 : 0;
@@ -2772,6 +3074,9 @@ void esb_ddc_extract2(struct esb_ddc *d,
 	int32_t wp0r = 0, wp0i = 0, wp1r = 0, wp1i = 0;
 	int64_t u_first = f0 < f1 ? f0 : f1;
 	int64_t u_last = l0 > l1 ? l0 : l1;
+
+	if (nc0->need_dc_burst || nc1->need_dc_burst)
+		measure_burst_dc_single(d, u_first, u_last, &dc_i, &dc_q);
 	int64_t pos = u_first;
 
 	while (pos < u_last) {

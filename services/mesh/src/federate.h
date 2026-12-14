@@ -13,9 +13,9 @@
 #include "mesh.h"
 #include "trilat.h"
 
-#define MESH_ESB_DEDUP_WINDOW_MS 160u
-#define MESH_ESB_RING_MAX        2048
-#define MESH_ESB_HASH_BUCKETS    4096
+#define MESH_ESB_DEDUP_WINDOW_MS 400u
+#define MESH_ESB_RING_MAX        4096
+#define MESH_ESB_HASH_BUCKETS    8192
 #define MESH_ESB_TRACKS_MAX      48
 #define MESH_ESB_ADDR_HEX_MAX    16
 #define MESH_ESB_PAYLOAD_MAX     32
@@ -51,6 +51,8 @@ struct mesh_esb_node_counter {
 	int rf_off_valid;
 	int rf_off_locked;
 	int64_t rf_off_us;
+	int64_t rf_outlier_cand_us;
+	int rf_outlier_cnt;
 };
 
 struct mesh_esb_node_stat {

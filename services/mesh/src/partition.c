@@ -203,11 +203,25 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 	}
 
 	if (count == 3) {
-		/* 3-node smart ESB split: 2 spatial-diversity partners on noisy ISM (2400-2470)
-		 * + 1 dedicated node on clean OOB (2462-2525), all .5 MHz LOs & 80 MHz LPF/80 Msps. */
-		p->overlap_mhz = 9;
+		/* 3-node smart ESB split: 2 staggered spatial-diversity partners on noisy ISM + 1
+		 * dedicated node on clean OOB (2462-2525), all .5 MHz LOs & 80 MHz LPF/80 Msps.
+		 * Staggering ISM LOs (2433.5 MHz ch 0-69 vs 2435.5 MHz ch 0-70) keeps every assigned
+		 * channel within |off| <= 35.5 <= 36.0 MHz, preserves >=2x diversity across ALL
+		 * ch 0-70 (ch 70 covered by slot 1 + OOB slot 2), and eliminates dual-node +-0.5 MHz
+		 * ZIF DC-notch overlap ({33,34} vs {35,36}). */
 		p->filter_mhz = 80;
-		if (slot < 2) {
+		if (slot == 0) {
+			p->overlap_mhz = 8;
+			p->freq_start_mhz = 2400;
+			p->freq_end_mhz = 2469;
+			p->lo_khz = 2433500;
+			p->lo_mhz = 2433;
+			p->chan_start = 0;
+			p->chan_end = 69;
+			snprintf(p->band_mode, sizeof(p->band_mode), "ism-div");
+			snprintf(p->label, sizeof(p->label), "ism-div 2400-2469 MHz");
+		} else if (slot == 1) {
+			p->overlap_mhz = 9;
 			p->freq_start_mhz = 2400;
 			p->freq_end_mhz = 2470;
 			p->lo_khz = 2435500;
@@ -217,6 +231,7 @@ static void fill_esb_slot(struct mesh_band_partition *p, int slot, int count,
 			snprintf(p->band_mode, sizeof(p->band_mode), "ism-div");
 			snprintf(p->label, sizeof(p->label), "ism-div 2400-2470 MHz");
 		} else {
+			p->overlap_mhz = 9;
 			p->freq_start_mhz = 2462;
 			p->freq_end_mhz = 2525;
 			p->lo_khz = 2493500;

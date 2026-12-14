@@ -642,9 +642,9 @@ int main(void)
 			assert(plan.items[0].lo_khz == 2435500 && strcmp(plan.items[0].band_mode, "ism") == 0);
 			assert(plan.items[1].lo_khz == 2493500 && strcmp(plan.items[1].band_mode, "oob") == 0);
 		} else if (n == 3) {
-			/* 3-node smart split: 2x ism-div (2400-2470) + 1x oob (2462-2525) */
-			assert(strcmp(plan.items[0].band_mode, "ism-div") == 0 && plan.items[0].lo_khz == 2435500);
-			assert(strcmp(plan.items[1].band_mode, "ism-div") == 0 && plan.items[1].lo_khz == 2435500);
+			/* 3-node staggered smart split: ism-div (2433.5 ch 0-69 + 2435.5 ch 0-70) + oob (2493.5 ch 62-125) */
+			assert(strcmp(plan.items[0].band_mode, "ism-div") == 0 && plan.items[0].lo_khz == 2433500 && plan.items[0].chan_end == 69);
+			assert(strcmp(plan.items[1].band_mode, "ism-div") == 0 && plan.items[1].lo_khz == 2435500 && plan.items[1].chan_end == 70);
 			assert(strcmp(plan.items[2].band_mode, "oob") == 0 && plan.items[2].lo_khz == 2493500);
 		}
 	}
@@ -1006,6 +1006,60 @@ int main(void)
 		assert(fabsf(crealf(out2_a[i]) - crealf(out_a[i])) < 1e-3f &&
 		       fabsf(cimagf(out2_a[i]) - cimagf(out_a[i])) < 1e-3f);
 
+	/* L1-streamed single-path extract_dual(PATH0/PATH1) must match buffered extract2_dual bit-for-bit! */
+	int np0 = esb_ddc_extract_dual(dd, 70, df0, df1, ESB_DDC_PATH0, 0, 0, 0, 0, out_a, 4096, &st_a);
+	int np1 = esb_ddc_extract_dual(dd, 0,  df0, df1, ESB_DDC_PATH1, 0, 0, 0, 0, out_b, 4096, &st_b);
+	esb_ddc_extract2_dual(dd,
+			      70, df0, df1, ESB_DDC_PATH0, out2_a, 4096, &st2_a, &n2da,
+			      0,  df0, df1, ESB_DDC_PATH1, out2_b, 4096, &st2_b, &n2db,
+			      0, 0, 0, 0);
+	assert(n2da == np0 && st2_a == st_a);
+	assert(n2db == np1 && st2_b == st_b);
+	for (int i = 0; i < np0; i++)
+		assert(crealf(out2_a[i]) == crealf(out_a[i]) && cimagf(out2_a[i]) == cimagf(out_a[i]));
+	for (int i = 0; i < np1; i++)
+		assert(crealf(out2_b[i]) == crealf(out_b[i]) && cimagf(out2_b[i]) == cimagf(out_b[i]));
+
+	/* 3. Dual-RX near-LO ch 36 (+0.5 MHz from 2435.5 MHz LO) with strong asymmetric per-path
+	 *    DC offsets (path 0 = +600/-400, path 1 = -700/+500): measure_burst_dc_dual() must
+	 *    cancel each chain's own DC independently (verifies beat indexing + coprime stride). */
+	{
+		const double f_ch36 = (2400e6 + 36e6) - lo; /* +0.5 MHz */
+		const int64_t nf0 = 140 * (ESB_SLICE_SAMPLES / 2);
+		const int64_t nf1 = 220 * (ESB_SLICE_SAMPLES / 2); /* 81,920 samp = exact 1.024 ms */
+		for (uint32_t s = 136; s < 228; s++) {
+			uint32_t *wd = (uint32_t *)(void *)(slices_d + (size_t)s * ESB_SLICE_BYTES);
+			for (int b = 0; b < ESB_SLICE_SAMPLES / 4; b++) {
+				for (int j = 0; j < 2; j++) {
+					int64_t idx = (int64_t)s * (ESB_SLICE_SAMPLES / 2) + 2 * b + j;
+					double ph = pi2 * (f_ch36 / fs) * (double)idx;
+					int i0 = 600 + (int)llround(200.0 * cos(ph));
+					int q0 = -400 + (int)llround(200.0 * sin(ph));
+					int i1 = -700 + (int)llround(200.0 * cos(ph));
+					int q1 = 500 + (int)llround(200.0 * sin(ph));
+					wd[4 * b + j]     = pack_raw14_word(i0, q0);
+					wd[4 * b + 2 + j] = pack_raw14_word(i1, q1);
+				}
+			}
+		}
+		int n_p0 = esb_ddc_extract_dual(dd, 36, nf0, nf1, ESB_DDC_PATH0, 0, 0, 0, 0, out_a, 4096, &st_a);
+		int n_p1 = esb_ddc_extract_dual(dd, 36, nf0, nf1, ESB_DDC_PATH1, 0, 0, 0, 0, out_b, 4096, &st_b);
+		assert(n_p0 > 1000 && n_p1 > 1000);
+		double m0_min = 1e9, m0_max = 0.0, m1_min = 1e9, m1_max = 0.0;
+		for (int i = 200; i < n_p0 - 200; i++) {
+			double m0 = hypot((double)crealf(out_a[i]), (double)cimagf(out_a[i]));
+			double m1 = hypot((double)crealf(out_b[i]), (double)cimagf(out_b[i]));
+			if (m0 < m0_min) m0_min = m0;
+			if (m0 > m0_max) m0_max = m0;
+			if (m1 < m1_min) m1_min = m1;
+			if (m1 > m1_max) m1_max = m1;
+		}
+		/* Pure 200-LSB tone at +0.5 MHz must have flat envelope (~180..220); uncancelled 1300-LSB
+		 * DC beat would swing wildly between 0 and >1000! */
+		assert(m0_min > 150.0 && m0_max < 260.0);
+		assert(m1_min > 150.0 && m1_max < 260.0);
+	}
+
 	esb_ddc_free(ds);
 	esb_ddc_free(dd);
 	free(ctrl);
@@ -1048,8 +1102,8 @@ int main(void)
             by_id = {p['node_id']: p for p in s['partitions']}
             self.assertEqual(by_id['aa01']['band_mode'], 'ism-div')
             self.assertEqual(by_id['aa01']['freq_start_mhz'], 2400)
-            self.assertEqual(by_id['aa01']['freq_end_mhz'], 2470)
-            self.assertEqual(by_id['aa01']['lo_khz'], 2435500)
+            self.assertEqual(by_id['aa01']['freq_end_mhz'], 2469)
+            self.assertEqual(by_id['aa01']['lo_khz'], 2433500)
             self.assertEqual(by_id['aa01']['filter_mhz'], 80)
 
             self.assertEqual(by_id['aa02']['band_mode'], 'ism-div')
@@ -1377,6 +1431,36 @@ static void check_skew_case(int64_t skew_us, const char *peer_id)
 	/* Adjusted offset moved by (160+4)/8 = +20 us -> remaining err is -140 us (well < 1 ms) */
 	int64_t err4 = (int64_t)(out.rf_ts_us - true_rf4);
 	assert(err4 == -140);
+
+	/* 4. Cross-node ARQ retransmits (25-65 ms later, inside 400 ms arrival window) MUST pass
+	 * through (not deduped) AND NEVER poison locked rf_off_us! */
+	for (int k = 0; k < 10; k++) {
+		uint64_t t_orig = base_us + 1000000ull + (uint64_t)k * 100000ull;
+		uint64_t arq_delay_us = 25000ull + (uint64_t)(k % 4) * 12000ull; /* 25..61 ms */
+		uint16_t crc = (uint16_t)(0x4000u + k);
+		struct mesh_esb_pkt pl = mk_pkt("lead", 23, "AABBCCDDEE", (uint8_t)(k & 3), crc, -68,
+						wall_ms + 1000 + (uint64_t)k * 100, t_orig, (uint8_t)(20 + k));
+		struct mesh_esb_pkt parq = mk_pkt(peer_id, 23, "AABBCCDDEE", (uint8_t)(k & 3), crc, -62,
+						  wall_ms + 1000 + (uint64_t)k * 100 + arq_delay_us / 1000ull,
+						  (uint64_t)((int64_t)(t_orig + arq_delay_us) - (skew_us + 160)),
+						  (uint8_t)(20 + k));
+		assert(mesh_fed_ingest_esb_ex(f, &pl, 1, &out) == 1);
+		assert(mesh_fed_ingest_esb_ex(f, &parq, 0, &out) == 1); /* ARQ passes through! */
+	}
+	uint64_t true_rf5 = base_us + 2500000ull;
+	struct mesh_esb_pkt p_chk = mk_pkt(peer_id, 102, "1122334455", 1, 0x567a, -58,
+					   wall_ms + 2500, (uint64_t)((int64_t)true_rf5 - (skew_us + 160)), 99);
+	assert(mesh_fed_ingest_esb_ex(f, &p_chk, 0, &out) == 1);
+	assert((int64_t)(out.rf_ts_us - true_rf5) == -140); /* Exact unchanged locked offset! */
+
+	/* 5. Lagging duplicate arriving 300 ms late (<= 400 ms window) with matching calibrated RF ts dedups cleanly */
+	uint64_t true_rf6 = base_us + 3000000ull;
+	struct mesh_esb_pkt pl6 = mk_pkt("lead", 26, "AABBCCDDEE", 2, 0x7777, -70,
+					 wall_ms + 3000, true_rf6, 77);
+	struct mesh_esb_pkt pp6 = mk_pkt(peer_id, 26, "AABBCCDDEE", 2, 0x7777, -64,
+					 wall_ms + 3300, (uint64_t)((int64_t)true_rf6 - (skew_us + 160)), 77);
+	assert(mesh_fed_ingest_esb_ex(f, &pl6, 1, &out) == 1);
+	assert(mesh_fed_ingest_esb_ex(f, &pp6, 0, &out) == 0);
 
 	free(f);
 }

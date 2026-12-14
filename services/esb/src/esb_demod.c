@@ -274,8 +274,79 @@ void esb_demod_prep_lpf(const cf *iq, int nsamp, int lo, int hi, int act_first, 
 
 	/* Compute y[lo] first, then stream y[n+1] and output freq_out[n], pwr_out[n] for n in [lo, hi). */
 	float pr = 0.0f, pi_v = 0.0f;
+	int idx = lo;
+#if defined(__ARM_NEON)
+	int vec_lo = (lo + 1 > m_max) ? (lo + 1) : m_max;
+	int vec_hi = (hi + 1 < nsamp - m_max) ? (hi + 1) : (nsamp - m_max);
 
-	for (int idx = lo; idx <= hi; idx++) {
+	/* Leading scalar boundary where idx == lo or idx - m_max < 0. */
+	for (; idx <= hi && idx < vec_lo; idx++) {
+		float yr = cr[0] * crealf(iq[idx]);
+		float yi = cr[0] * cimagf(iq[idx]);
+
+		for (int m = 1; m <= m_max; m++) {
+			int i_m = idx - m >= 0 ? idx - m : 0;
+			int i_p = idx + m < nsamp ? idx + m : nsamp - 1;
+			float mr = crealf(iq[i_m]), mi = cimagf(iq[i_m]);
+			float pr_s = crealf(iq[i_p]), pi_s = cimagf(iq[i_p]);
+			float cm = cr[m], sm = ci[m];
+
+			yr += cm * (mr + pr_s) + sm * (pi_s - mi);
+			yi += cm * (mi + pi_s) + sm * (mr - pr_s);
+		}
+		if (idx > lo) {
+			int n = idx - 1;
+			float re = yr * pr + yi * pi_v;
+			float im = yi * pr - yr * pi_v;
+
+			freq_out[n] = fast_atan2f(im, re);
+			pwr_out[n] = yr * yr + yi * yi;
+		}
+		pr = yr;
+		pi_v = yi;
+	}
+	/* 4-lane NEON interior: safe unguarded [idx - m_max .. idx + 3 + m_max] + neon_atan2f. */
+	if (idx == vec_lo && idx + 4 <= vec_hi) {
+		const float *iqf = (const float *)(const void *)iq;
+		float32x4_t v_cr[5], v_ci[5];
+
+		for (int m = 0; m <= m_max; m++) {
+			v_cr[m] = vdupq_n_f32(cr[m]);
+			v_ci[m] = vdupq_n_f32(ci[m]);
+		}
+		float32x4_t v_pr = vdupq_n_f32(pr);
+		float32x4_t v_pi = vdupq_n_f32(pi_v);
+
+		for (; idx + 4 <= vec_hi; idx += 4) {
+			float32x4x2_t c0 = vld2q_f32(iqf + 2 * idx);
+			float32x4_t yr = vmulq_f32(v_cr[0], c0.val[0]);
+			float32x4_t yi = vmulq_f32(v_cr[0], c0.val[1]);
+
+			for (int m = 1; m <= m_max; m++) {
+				float32x4x2_t lm = vld2q_f32(iqf + 2 * (idx - m));
+				float32x4x2_t lp = vld2q_f32(iqf + 2 * (idx + m));
+
+				yr = vmlaq_f32(vmlaq_f32(yr, v_cr[m], vaddq_f32(lm.val[0], lp.val[0])),
+					       v_ci[m], vsubq_f32(lp.val[1], lm.val[1]));
+				yi = vmlaq_f32(vmlaq_f32(yi, v_cr[m], vaddq_f32(lm.val[1], lp.val[1])),
+					       v_ci[m], vsubq_f32(lm.val[0], lp.val[0]));
+			}
+			float32x4_t prev_r = vextq_f32(v_pr, yr, 3);
+			float32x4_t prev_i = vextq_f32(v_pi, yi, 3);
+			float32x4_t re = vmlaq_f32(vmulq_f32(yr, prev_r), yi, prev_i);
+			float32x4_t im = vmlsq_f32(vmulq_f32(yi, prev_r), yr, prev_i);
+			float32x4_t pv = vmlaq_f32(vmulq_f32(yr, yr), yi, yi);
+
+			vst1q_f32(freq_out + (idx - 1), neon_atan2f(im, re));
+			vst1q_f32(pwr_out + (idx - 1), pv);
+			v_pr = yr;
+			v_pi = yi;
+		}
+		pr = vgetq_lane_f32(v_pr, 3);
+		pi_v = vgetq_lane_f32(v_pi, 3);
+	}
+#endif
+	for (; idx <= hi; idx++) {
 		float yr = cr[0] * crealf(iq[idx]);
 		float yi = cr[0] * cimagf(iq[idx]);
 

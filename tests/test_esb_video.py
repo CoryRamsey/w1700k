@@ -137,7 +137,7 @@ class EsbVideoCUnitTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f'compile failed:\n{res.stderr}')
             run = subprocess.run([str(out)], capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, f'C tests failed:\n{run.stderr}\n{run.stdout}')
-            self.assertIn('8/8 test groups passed', run.stdout)
+            self.assertIn('12/12 test groups passed', run.stdout)
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux host daemon build (use `uv run build.py check` with Docker on macOS/Windows)')
@@ -544,9 +544,9 @@ class EsbVideoDaemonTest(unittest.TestCase):
         esbv_html = (ROOT / 'services/esb-video/web/index.html').read_text(encoding='utf-8')
         esb_html = (ROOT / 'services/esb/web/index.html').read_text(encoding='utf-8')
 
-        # ESB-Video SPA has per-TX Focus TX (4-byte prefix) and 4-Ant Diversity buttons + mesh bar toggle
-        for tok in ('vt-focus', 'vt-div', 'txPrefix8', 'diversityParamsForDev',
-                    'api/mesh/esb/diversity', 'svc/esb/api/control', 'btnMeshDiversity'):
+        # ESB-Video SPA has per-TX Focus TX (4-byte prefix), Audio toggle, and 4-Ant Diversity buttons
+        for tok in ('vt-focus', 'vt-audio', 'vt-div', 'txPrefix8', 'diversityParamsForDev',
+                    'api/audio/pcm', 'api/mesh/esb/diversity', 'svc/esb/api/control', 'btnMeshDiversity'):
             self.assertIn(tok, esbv_html, f'missing {tok} in esb-video SPA')
 
         # ESB SPA focuses 4-byte TX prefix (not single 5-byte pipe) + has mesh diversity toggle
@@ -567,6 +567,163 @@ class EsbVideoDaemonTest(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, f'{name} node --check failed:\n{r.stderr}')
                 finally:
                     js_path.unlink(missing_ok=True)
+
+    def test_multistream_concurrent_tx_and_audio_pcm_endpoint(self):
+        """E2E multi-stream test: 4 concurrent interleaved TXs + 100 noise devices + G.711 A-law
+        /api/audio/pcm live streaming and clean 400/404 validation."""
+        row = bytes([0x28, 0xA2, 0x8A, 0x00]) * 30
+        scan = bytearray([0x5a, 0x5a, 0x5a, 0x5a, 0x45, 0xba, 0x00, 0xff, 0xf0, 0xc3])
+        for r in range(17):
+            if r > 0:
+                scan += bytes([0xFF, 0xD0 + ((r - 1) % 8)])
+            scan += row
+        scan += bytes([0xFF, 0xD9])
+        total_pkts = (len(scan) + 30) // 31
+
+        # Build 4 concurrent interleaved synthetic video TXs (a0..a3:11:22:33:00/38) + 100 noise
+        tx_prefixes = [bytes([0xa0 + i, 0x11, 0x22, 0x33]) for i in range(4)]
+        tx_ids = [f'{0xa0 + i:02x}:11:22:33:00/38' for i in range(4)]
+        init_recs = []
+        ts = 4000.0
+        for p_idx in range(total_pkts):
+            chunk = bytearray(31)
+            part = scan[p_idx * 31:(p_idx + 1) * 31]
+            chunk[:len(part)] = part
+            for tx_i, pfx in enumerate(tx_prefixes):
+                hdr = bytes([
+                    0x01, 10 + tx_i * 8 + (p_idx % 4), 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+                    0x12, 0x34, 0x20, 0x00,
+                ]) + pfx + bytes([p_idx & 3, 0x00])
+                init_recs.append((ts, hdr + bytes([1 + (p_idx % 254)]) + bytes(chunk)))
+            ts += 0.000161
+        # Mix 100 distinct single-packet noise addresses
+        for ni in range(100):
+            nhdr = bytes([
+                0x01, ni % 70, 0x05, 0x13, 0x00, 0xa8, 0xa1, 0x02,
+                0x11, 0x22, 0x06, 0x00, 0x71, 0x00, ni, 0xaa, 0x01, 0x00,
+            ]) + b'\x01\x02\x03\x04\x05\x06'
+            init_recs.append((ts, nhdr))
+        # Flush frames + seed audio_packets on TX0
+        ts += 0.050
+        for tx_i, pfx in enumerate(tx_prefixes):
+            ahdr = bytes([
+                0x01, 10 + tx_i * 8, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+                0x12, 0x34, 0x20, 0x00,
+            ]) + pfx + bytes([0, 0x00])
+            init_recs.append((ts, ahdr + bytes([100, 0xa5, 0xa5, 0xa5, 0xa5, 34, 255 - 34, 0x00, 0xff]) + bytes([0xD5] * 23)))
+        init_recs.append((ts + 0.060, bytes([
+            0x01, 10, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+            0x12, 0x34, 0x20, 0x00,
+        ]) + tx_prefixes[0] + bytes([0, 0x00, 200]) + bytes(31)))
+
+        def encode_recs(recs):
+            out = bytearray()
+            for rts, f in recs:
+                sec = int(rts)
+                usec = int((rts - sec) * 1_000_000)
+                out += struct.pack('<IIII', sec, usec, len(f), len(f)) + f
+            return bytes(out)
+
+        pcap_hdr = struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 147)
+        init_blob = pcap_hdr + encode_recs(init_recs)
+
+        # Build a second live audio burst sent AFTER /api/audio/pcm connects
+        live_audio_recs = []
+        ats = ts + 0.200
+        ahdr0 = bytes([
+            0x01, 10, 0x05, 0x33, 0x00, 0xba, 0xa1, 0x02,
+            0x12, 0x34, 0x20, 0x00,
+        ]) + tx_prefixes[0] + bytes([0, 0x00])
+        live_audio_recs.append((ats, ahdr0 + bytes([10, 0xa5, 0xa5, 0xa5, 0xa5, 34, 255 - 34, 0x00, 0xff]) + bytes([0xAA] * 23)))
+        for k in range(1, 34):
+            ats += 0.000161
+            live_audio_recs.append((ats, ahdr0 + bytes([10 + k]) + bytes([0xAA] * 31)))
+        # Push past 35 ms reorder window
+        live_audio_recs.append((ats + 0.060, ahdr0 + bytes([120, 0x5a, 0x5a, 0x5a, 0x5a]) + bytes(27)))
+        audio_blob = encode_recs(live_audio_recs)
+
+        port = free_port()
+        with tempfile.TemporaryDirectory(prefix='w1700k-esbv-multi-') as td:
+            sock_path = Path(td) / 'esb.sock'
+            stop_srv = threading.Event()
+            send_audio = threading.Event()
+
+            ln = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ln.bind(str(sock_path))
+            ln.listen(4)
+            ln.settimeout(0.2)
+
+            def feed_unix():
+                while not stop_srv.is_set():
+                    try:
+                        conn, _ = ln.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        try:
+                            conn.sendall(init_blob)
+                            if send_audio.wait(timeout=5.0) and not stop_srv.is_set():
+                                conn.sendall(audio_blob)
+                            while not stop_srv.is_set():
+                                time.sleep(0.05)
+                        except OSError:
+                            pass
+
+            t = threading.Thread(target=feed_unix, daemon=True)
+            t.start()
+
+            proc = subprocess.Popen(
+                [str(BIN), '-source', f'unix://{sock_path}', '-listen', f'127.0.0.1:{port}'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                base = f'http://127.0.0.1:{port}'
+                snap = None
+                for _ in range(80):
+                    try:
+                        code, _, body = http_req(base + '/api/snapshot')
+                        if code == 200:
+                            data = json.loads(body.decode())
+                            vmap = data.get('video', {})
+                            if all(vmap.get(tid, {}).get('frames_decoded', 0) >= 1 for tid in tx_ids):
+                                snap = data
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                self.assertIsNotNone(snap, 'timed out waiting for all 4 concurrent video TXs')
+                self.assertEqual(snap['stats']['video_tx_devices'], 4)
+                self.assertEqual(snap['stats']['filtered_noise_devices'], 100)
+                for tid in tx_ids:
+                    self.assertEqual(snap['video'][tid]['packet_loss_pct'], 0.0, tid)
+                    self.assertEqual(snap['video'][tid]['last_slices'], 17, tid)
+
+                # /api/audio/pcm validation (400 missing, 404 unknown)
+                code, _, _ = http_req(f'{base}/api/audio/pcm')
+                self.assertEqual(code, 400)
+                code, _, _ = http_req(f'{base}/api/audio/pcm?device_id=nonexistent')
+                self.assertEqual(code, 404)
+
+                # Live /api/audio/pcm stream delivers exact decoded G.711 A-law (+32256 for 0xAA)
+                qdev0 = urllib.parse.quote(tx_ids[0], safe='')
+                with urllib.request.urlopen(f'{base}/api/audio/pcm?device_id={qdev0}', timeout=5) as r:
+                    self.assertIn('audio/L16', r.headers.get('Content-Type', ''))
+                    send_audio.set()
+                    pcm_bytes = r.read(1046 * 2)
+                    self.assertEqual(len(pcm_bytes), 1046 * 2)
+                    samples = struct.unpack(f'<{1046}h', pcm_bytes)
+                    self.assertEqual(samples[0], 32256)
+                    self.assertEqual(samples[-1], 32256)
+            finally:
+                stop_srv.set()
+                send_audio.set()
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+                ln.close()
 
 
 if __name__ == '__main__':

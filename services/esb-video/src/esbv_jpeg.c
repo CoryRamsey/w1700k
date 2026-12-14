@@ -95,6 +95,7 @@ static struct huff_table huff_dc_lum;
 static struct huff_table huff_dc_chr;
 static struct huff_table huff_ac_lum;
 static struct huff_table huff_ac_chr;
+static int16_t alaw_lut[256];
 static pthread_once_t huff_once = PTHREAD_ONCE_INIT;
 
 static void build_huff_table(struct huff_table *t, const uint8_t counts[16],
@@ -146,11 +147,27 @@ static void init_huff_tables(void)
 	build_huff_table(&huff_dc_chr, dc_chr_counts, dc_chr_syms, (int)sizeof(dc_chr_syms));
 	build_huff_table(&huff_ac_lum, ac_lum_counts, ac_lum_syms, (int)sizeof(ac_lum_syms));
 	build_huff_table(&huff_ac_chr, ac_chr_counts, ac_chr_syms, (int)sizeof(ac_chr_syms));
+	for (int i = 0; i < 256; i++) {
+		uint8_t v = (uint8_t)(i ^ 0x55u);
+		int sign = v & 0x80;
+		int exp = (v >> 4) & 0x07;
+		int mant = v & 0x0f;
+		int sample = (exp == 0) ? ((mant << 4) + 8)
+					: (((mant << 4) + 0x108) << (exp - 1));
+
+		alaw_lut[i] = (int16_t)(sign ? sample : -sample);
+	}
 }
 
 static void ensure_huff(void)
 {
 	pthread_once(&huff_once, init_huff_tables);
+}
+
+int16_t esbv_alaw_to_pcm16(uint8_t a)
+{
+	ensure_huff();
+	return alaw_lut[a];
 }
 
 static void scale_quant(const int base[64], int quality, uint8_t out[64])
@@ -644,37 +661,77 @@ void esbv_count_clean_mcus_420(const uint8_t *data, size_t len, int max_mcus,
 
 /* ---- Lossless bit-level MCU splicer ---- */
 
-static int copy_unstuffed_bit_range(struct bit_writer *bw, const uint8_t *data, size_t len,
-				    int start_bit, int end_bit)
+struct bit_cursor {
+	const uint8_t *data;
+	size_t len;
+	size_t byte_pos;
+	int bit_pos;
+	uint8_t cur_byte;
+	int have_cur;
+	int eof;
+};
+
+static void bc_init(struct bit_cursor *bc, const uint8_t *data, size_t len)
+{
+	bc->data = data;
+	bc->len = len;
+	bc->byte_pos = 0;
+	bc->bit_pos = 0;
+	bc->cur_byte = 0;
+	bc->have_cur = 0;
+	bc->eof = 0;
+}
+
+static int bc_next_byte(struct bit_cursor *bc)
+{
+	if (bc->eof || bc->byte_pos >= bc->len) {
+		bc->eof = 1;
+		bc->have_cur = 0;
+		return 0;
+	}
+	uint8_t b = bc->data[bc->byte_pos++];
+
+	if (b == 0xff) {
+		if (bc->byte_pos < bc->len && bc->data[bc->byte_pos] == 0x00) {
+			bc->byte_pos++;
+		} else {
+			bc->byte_pos--;
+			bc->eof = 1;
+			bc->have_cur = 0;
+			return 0;
+		}
+	}
+	bc->cur_byte = b;
+	bc->have_cur = 1;
+	return 1;
+}
+
+static int bc_copy_range(struct bit_cursor *bc, struct bit_writer *bw, int start_bit, int end_bit)
 {
 	if (start_bit >= end_bit)
 		return start_bit == end_bit;
-	int bit_pos = 0;
+	while (bc->bit_pos < end_bit) {
+		if (!bc->have_cur && !bc_next_byte(bc))
+			return 0;
+		int byte_start = bc->bit_pos & ~7;
+		int byte_end = byte_start + 8;
 
-	for (size_t i = 0; i < len && bit_pos < end_bit; i++) {
-		uint8_t b = data[i];
-
-		if (b == 0xff) {
-			if (i + 1 < len && data[i + 1] == 0x00)
-				i++;
-			else
-				break;
-		}
-		int next_bit_pos = bit_pos + 8;
-
-		if (next_bit_pos <= start_bit) {
-			bit_pos = next_bit_pos;
+		if (byte_end <= start_bit) {
+			bc->bit_pos = byte_end;
+			bc->have_cur = 0;
 			continue;
 		}
-		int lo = start_bit > bit_pos ? (start_bit - bit_pos) : 0;
-		int hi = end_bit < next_bit_pos ? (end_bit - bit_pos) : 8;
+		int lo = start_bit > bc->bit_pos ? start_bit : bc->bit_pos;
+		int hi = end_bit < byte_end ? end_bit : byte_end;
 		int cnt = hi - lo;
-		unsigned shift = (unsigned)(8 - hi);
+		unsigned shift = (unsigned)(byte_end - hi);
 
-		bw_write_bits(bw, (uint64_t)(b >> shift), cnt);
-		bit_pos = next_bit_pos;
+		bw_write_bits(bw, (uint64_t)(bc->cur_byte >> shift), cnt);
+		bc->bit_pos = hi;
+		if (hi == byte_end)
+			bc->have_cur = 0;
 	}
-	return bit_pos >= end_bit && !bw->oom;
+	return !bw->oom;
 }
 
 static int skip_ac_block(struct bit_reader *br, const struct huff_table *ac_tbl)
@@ -844,16 +901,19 @@ int esbv_splice_mcus_420(const uint8_t *new_pref, size_t new_len,
 		return 0;
 
 	struct bit_writer bw;
+	struct bit_cursor bc_new, bc_prev;
 
 	if (bw_init(&bw, prev_len + 32) != 0)
 		return 0;
-	if (!copy_unstuffed_bit_range(&bw, new_pref, new_len, 0, new_end_bit) ||
+	bc_init(&bc_new, new_pref, new_len);
+	bc_init(&bc_prev, prev_row, prev_len);
+	if (!bc_copy_range(&bc_new, &bw, 0, new_end_bit) ||
 	    !bw_write_dc(&bw, &huff_dc_lum, diff_y0 + dy) ||
-	    !copy_unstuffed_bit_range(&bw, prev_row, prev_len, y0_ac_start, y123_end) ||
+	    !bc_copy_range(&bc_prev, &bw, y0_ac_start, y123_end) ||
 	    !bw_write_dc(&bw, &huff_dc_chr, diff_cb + dcb) ||
-	    !copy_unstuffed_bit_range(&bw, prev_row, prev_len, cb_ac_start, cb_ac_end) ||
+	    !bc_copy_range(&bc_prev, &bw, cb_ac_start, cb_ac_end) ||
 	    !bw_write_dc(&bw, &huff_dc_chr, diff_cr + dcr) ||
-	    !copy_unstuffed_bit_range(&bw, prev_row, prev_len, cr_ac_start, tail_end_bit)) {
+	    !bc_copy_range(&bc_prev, &bw, cr_ac_start, tail_end_bit)) {
 		free(bw.out);
 		return 0;
 	}

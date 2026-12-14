@@ -90,18 +90,42 @@ static void test_esb_partitioning(void)
 	assert(strcmp(plan.items[0].band_mode, "wide") == 0 && plan.items[0].filter_mhz == 320);
 	assert(strcmp(plan.items[1].band_mode, "wide") == 0 && plan.items[1].filter_mhz == 320);
 
-	/* 3-node ESB: 2x ISM spatial-diversity partners (2400-2470, 2435.5 MHz) + 1x OOB (2462-2525, 2493.5 MHz) */
+	/* 3-node ESB: 2x staggered ISM spatial-diversity partners (2433.5 ch 0-69 & 2435.5 ch 0-70)
+	 * + 1x OOB (2462-2525, 2493.5 MHz): >=2x diversity across ALL ch 0-70, |off| <= 35.5 <= 36 MHz,
+	 * and zero +-0.5 MHz near-LO overlap ({33,34} vs {35,36}). */
 	add_online_peer(&cl, 1, "n003", 0x03, "esb", 1, 49);
 	assert(mesh_partition_compute(&cl, 1, NULL, &plan) == 3);
-	assert(strcmp(plan.items[0].band_mode, "ism-div") == 0 && plan.items[0].lo_khz == 2435500);
+	assert(strcmp(plan.items[0].band_mode, "ism-div") == 0 && plan.items[0].lo_khz == 2433500);
 	assert(strcmp(plan.items[1].band_mode, "ism-div") == 0 && plan.items[1].lo_khz == 2435500);
 	assert(strcmp(plan.items[2].band_mode, "oob") == 0 && plan.items[2].lo_khz == 2493500);
-	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2470);
+	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2469);
+	assert(plan.items[0].chan_start == 0 && plan.items[0].chan_end == 69);
 	assert(plan.items[1].freq_start_mhz == 2400 && plan.items[1].freq_end_mhz == 2470);
+	assert(plan.items[1].chan_start == 0 && plan.items[1].chan_end == 70);
 	assert(plan.items[2].freq_start_mhz == 2462 && plan.items[2].freq_end_mhz == 2525);
 	for (int i = 0; i < 3; i++) {
 		assert(plan.items[i].filter_mhz == 80);
 		assert(plan.items[i].lo_khz % 1000 == 500);
+		double lo_m = (double)plan.items[i].lo_khz / 1000.0;
+		assert(lo_m - (double)plan.items[i].freq_start_mhz <= 36.0);
+		assert((double)plan.items[i].freq_end_mhz - lo_m <= 36.0);
+	}
+	for (int ch = 0; ch <= 125; ch++) {
+		int cov = 0, clean_cov = 0;
+
+		for (int i = 0; i < 3; i++) {
+			if (ch >= plan.items[i].chan_start && ch <= plan.items[i].chan_end) {
+				double off = (2400.0 + (double)ch) - (double)plan.items[i].lo_khz / 1000.0;
+
+				assert(off >= -36.0 && off <= 36.0);
+				cov++;
+				if (off <= -1.5 || off >= 1.5)
+					clean_cov++;
+			}
+		}
+		assert(cov >= (ch <= 70 ? 2 : 1));
+		if (ch <= 70)
+			assert(clean_cov >= 1);
 	}
 
 	/* 4-node ESB: equal non-blind sub-bands with 6 MHz overlap, half-MHz LOs, tightest filter */
@@ -280,9 +304,9 @@ static void test_esb_dedup_and_pcap_relay(void)
 	assert(mesh_fed_ingest_esb(fed, &p_same, &best) == 1);
 	assert(fed->esb_unique_pkts == 3 && fed->esb_dedup_dropped == 1);
 
-	/* Same tuple > 120 ms later from sibling node -> preserved as distinct packet */
+	/* Same tuple > MESH_ESB_DEDUP_WINDOW_MS (400 ms) later from sibling node -> preserved as distinct packet */
 	p3 = p2;
-	p3.ts_ms = 10250;
+	p3.ts_ms = 10500;
 	assert(mesh_fed_ingest_esb(fed, &p3, &best) == 1);
 	assert(fed->esb_unique_pkts == 4);
 
@@ -397,8 +421,8 @@ static void test_esb_dedup_and_pcap_relay(void)
 	assert(mesh_fed_ingest_esb_ex(hf, &rem_u, 0, &best) == 1);
 	assert(best.rf_ts_us == loc_base_us + 75000ull);
 
-	/* Stress ring wraparound (>2500 unique packets) verifying hash unlink/link integrity */
-	for (int i = 0; i < 2500; i++) {
+	/* Stress ring wraparound (>MESH_ESB_RING_MAX unique packets) verifying hash unlink/link integrity */
+	for (int i = 0; i < MESH_ESB_RING_MAX + 512; i++) {
 		struct mesh_esb_pkt w;
 
 		memset(&w, 0, sizeof(w));

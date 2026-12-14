@@ -421,45 +421,88 @@ int mesh_fed_ingest_esb_ex(struct mesh_federate *f, const struct mesh_esb_pkt *p
 		    pay_match &&
 		    strcmp(e->addr_hex, norm_addr) == 0 &&
 		    abs_diff_u64(e->ts_ms, pkt->ts_ms) <= MESH_ESB_DEDUP_WINDOW_MS) {
-			f->esb_dedup_dropped++;
-			tr->dedup_pkts++;
-			f->esb_ring_node_mask[idx] |= node_bit;
-
-			/* Exact sub-ms RF clock calibration when local + peer capture the same packet */
 			uint64_t e_raw_rf = f->esb_ring_raw_rf_us[idx];
+			int e_is_local = f->esb_ring_is_local[idx] ? 1 : 0;
+			int e_node_idx = (int)f->esb_ring_node_idx[idx];
 
+			/* Exact sub-ms RF clock calibration + ARQ outlier protection when local + peer
+			 * (or two calibrated peers) observe matching packets within the arrival window. */
 			if (raw_rf_us > 0 && raw_rf_us <= MESH_RF_TS_MAX_SAFE &&
-			    e_raw_rf > 0 && e_raw_rf <= MESH_RF_TS_MAX_SAFE &&
-			    (is_local ? 1 : 0) != (f->esb_ring_is_local[idx] ? 1 : 0)) {
-				int peer_idx = is_local ? (int)f->esb_ring_node_idx[idx] : node_idx;
-				uint64_t loc_rf = is_local ? raw_rf_us : e_raw_rf;
-				uint64_t peer_rf = is_local ? e_raw_rf : raw_rf_us;
-				int64_t exact_off = 0;
+			    e_raw_rf > 0 && e_raw_rf <= MESH_RF_TS_MAX_SAFE) {
+				if ((is_local ? 1 : 0) != e_is_local) {
+					int peer_idx = is_local ? e_node_idx : node_idx;
+					uint64_t loc_rf = is_local ? raw_rf_us : e_raw_rf;
+					uint64_t peer_rf = is_local ? e_raw_rf : raw_rf_us;
+					int64_t exact_off = 0;
 
-				if (peer_idx >= 0 && peer_idx < f->esb_node_counter_n &&
-				    signed_diff_u64_checked(loc_rf, peer_rf, &exact_off) == 0) {
-					struct mesh_esb_node_counter *pnc = &f->esb_node_counters[peer_idx];
-					int64_t delta_off = 0;
+					if (peer_idx >= 0 && peer_idx < f->esb_node_counter_n &&
+					    signed_diff_u64_checked(loc_rf, peer_rf, &exact_off) == 0) {
+						struct mesh_esb_node_counter *pnc = &f->esb_node_counters[peer_idx];
+						int64_t delta_off = 0;
 
-					if (exact_off > 1000ll || exact_off < -1000ll || pnc->rf_off_locked) {
-						if (!pnc->rf_off_locked ||
-						    __builtin_sub_overflow(exact_off, pnc->rf_off_us, &delta_off) ||
-						    delta_off > 5000000ll || delta_off < -5000000ll) {
+						if (pnc->rf_off_locked) {
+							int ovf = __builtin_sub_overflow(exact_off, pnc->rf_off_us, &delta_off);
+
+							if (ovf || delta_off > 2000ll || delta_off < -2000ll) {
+								/* >2 ms calibrated RF discrepancy: likely a cross-node ARQ
+								 * retransmit (11-67 ms later), NOT a duplicate. Require 5
+								 * consecutive consistent outliers before re-locking (real
+								 * clock step or initial lock onto an ARQ). */
+								int64_t odiff = 0;
+
+								if (pnc->rf_outlier_cnt > 0 &&
+								    !__builtin_sub_overflow(exact_off, pnc->rf_outlier_cand_us, &odiff) &&
+								    odiff >= -1500ll && odiff <= 1500ll) {
+									pnc->rf_outlier_cnt++;
+								} else {
+									pnc->rf_outlier_cand_us = exact_off;
+									pnc->rf_outlier_cnt = 1;
+								}
+								if (pnc->rf_outlier_cnt >= 5) {
+									pnc->rf_off_us = exact_off;
+									pnc->rf_off_valid = 1;
+									pnc->rf_off_locked = 1;
+									pnc->rf_outlier_cnt = 0;
+									if (!is_local)
+										eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
+								} else {
+									continue;
+								}
+							} else {
+								pnc->rf_outlier_cnt = 0;
+								if (delta_off >= -1500ll && delta_off <= 1500ll) {
+									int64_t step = (delta_off >= 0)
+											? (delta_off + 4ll) / 8ll
+											: (delta_off - 4ll) / 8ll;
+
+									pnc->rf_off_us += step;
+								}
+								if (!is_local)
+									eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
+							}
+						} else if (exact_off > 1000ll || exact_off < -1000ll) {
 							pnc->rf_off_us = exact_off;
 							pnc->rf_off_valid = 1;
 							pnc->rf_off_locked = 1;
-						} else {
-							int64_t step = (delta_off >= 0)
-									? (delta_off + 4ll) / 8ll
-									: (delta_off - 4ll) / 8ll;
-
-							pnc->rf_off_us += step;
+							pnc->rf_outlier_cnt = 0;
+							if (!is_local)
+								eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
 						}
-						if (!is_local)
-							eff_rf_us = apply_rf_offset(raw_rf_us, pnc->rf_off_us);
 					}
+				} else if (!is_local && !e_is_local &&
+					   node_idx >= 0 && node_idx < f->esb_node_counter_n &&
+					   e_node_idx >= 0 && e_node_idx < f->esb_node_counter_n &&
+					   f->esb_node_counters[node_idx].rf_off_locked &&
+					   f->esb_node_counters[e_node_idx].rf_off_locked &&
+					   e->rf_ts_us > 0 && eff_rf_us > 0 &&
+					   abs_diff_u64(e->rf_ts_us, eff_rf_us) > 2000ull) {
+					continue;
 				}
 			}
+
+			f->esb_dedup_dropped++;
+			tr->dedup_pkts++;
+			f->esb_ring_node_mask[idx] |= node_bit;
 
 			/* Keep strongest RSSI copy */
 			if (pkt->rssi_dbm > e->rssi_dbm) {

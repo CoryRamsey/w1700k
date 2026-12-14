@@ -347,21 +347,53 @@ static int is_all_byte(const uint8_t *b, size_t n, uint8_t v)
 	return 1;
 }
 
+static inline void set_lit(char *dst, size_t cap, const char *lit, size_t len)
+{
+	if (len >= cap)
+		len = cap - 1;
+	memcpy(dst, lit, len);
+	dst[len] = '\0';
+}
+
+static inline char *put_str(char *p, const char *s, size_t n)
+{
+	memcpy(p, s, n);
+	return p + n;
+}
+
+static inline char *put_hex2(char *p, uint8_t v)
+{
+	p[0] = hex_digits[v >> 4];
+	p[1] = hex_digits[v & 0x0fu];
+	return p + 2;
+}
+
 void esbv_decode_payload(struct esbv_packet *p)
 {
 	struct esbv_decoded_frame *d = &p->decoded;
 
-	memset(d, 0, sizeof(*d));
+	d->kind_id = ESBV_KIND_RAW;
+	d->kind[0] = '\0';
+	d->summary[0] = '\0';
+	d->sub_idx = 0;
+	d->dir_type[0] = '\0';
+	d->has_seq = 0;
+	d->seq = 0;
+	d->has_ack = 0;
+	d->ack = 0;
+
 	const uint8_t *pl = p->payload;
 	size_t plen = p->stored_payload_len;
 
 	if (p->payload_len == 0 || plen == 0) {
 		if (p->is_esb && !p->no_ack) {
-			snprintf(d->kind, sizeof(d->kind), "ack");
-			snprintf(d->summary, sizeof(d->summary), "ESB Auto-ACK (empty payload)");
+			d->kind_id = ESBV_KIND_ACK;
+			set_lit(d->kind, sizeof(d->kind), "ack", 3);
+			set_lit(d->summary, sizeof(d->summary), "ESB Auto-ACK (empty payload)", 28);
 		} else {
-			snprintf(d->kind, sizeof(d->kind), "empty");
-			snprintf(d->summary, sizeof(d->summary), "Empty payload");
+			d->kind_id = ESBV_KIND_EMPTY;
+			set_lit(d->kind, sizeof(d->kind), "empty", 5);
+			set_lit(d->summary, sizeof(d->summary), "Empty payload", 13);
 		}
 		return;
 	}
@@ -388,17 +420,26 @@ void esbv_decode_payload(struct esbv_packet *p)
 
 		if (shifted[0] == 0x5a && shifted[1] == 0x5a &&
 		    shifted[2] == 0x5a && shifted[3] == 0x5a) {
-			snprintf(d->kind, sizeof(d->kind), "video_start");
-			snprintf(d->summary, sizeof(d->summary),
-				 "JPEG Frame Start (5A5A5A5A) | Q=0x%02x | Seq 0x%02x",
-				 shifted[4], seq);
+			d->kind_id = ESBV_KIND_VIDEO_START;
+			set_lit(d->kind, sizeof(d->kind), "video_start", 11);
+			char *o = d->summary;
+
+			o = put_str(o, "JPEG Frame Start (5A5A5A5A) | Q=0x", 34);
+			o = put_hex2(o, shifted[4]);
+			o = put_str(o, " | Seq 0x", 9);
+			o = put_hex2(o, seq);
+			*o = '\0';
 			return;
 		}
 		if (shifted[0] == 0xa5 && shifted[1] == 0xa5 &&
 		    shifted[2] == 0xa5 && shifted[3] == 0xa5) {
-			snprintf(d->kind, sizeof(d->kind), "audio_burst");
-			snprintf(d->summary, sizeof(d->summary),
-				 "ShockBurst Audio Start (A5A5A5A5) | Seq 0x%02x", seq);
+			d->kind_id = ESBV_KIND_AUDIO_BURST;
+			set_lit(d->kind, sizeof(d->kind), "audio_burst", 11);
+			char *o = d->summary;
+
+			o = put_str(o, "ShockBurst Audio Start (A5A5A5A5) | Seq 0x", 42);
+			o = put_hex2(o, seq);
+			*o = '\0';
 			return;
 		}
 		for (int i = 0; i < 30; i++) {
@@ -406,23 +447,36 @@ void esbv_decode_payload(struct esbv_packet *p)
 				uint8_t b1 = shifted[i + 1];
 
 				if (b1 == 0xd9) {
-					snprintf(d->kind, sizeof(d->kind), "video_eoi");
-					snprintf(d->summary, sizeof(d->summary),
-						 "JPEG End of Image (FFD9) | Seq 0x%02x", seq);
+					d->kind_id = ESBV_KIND_VIDEO_EOI;
+					set_lit(d->kind, sizeof(d->kind), "video_eoi", 9);
+					char *o = d->summary;
+
+					o = put_str(o, "JPEG End of Image (FFD9) | Seq 0x", 33);
+					o = put_hex2(o, seq);
+					*o = '\0';
 					return;
 				}
 				if (b1 >= 0xd0 && b1 <= 0xd7) {
-					snprintf(d->kind, sizeof(d->kind), "video_rst");
-					snprintf(d->summary, sizeof(d->summary),
-						 "JPEG Slice Marker (RST%u) | Seq 0x%02x",
-						 (unsigned)(b1 - 0xd0), seq);
+					d->kind_id = ESBV_KIND_VIDEO_RST;
+					set_lit(d->kind, sizeof(d->kind), "video_rst", 9);
+					char *o = d->summary;
+
+					o = put_str(o, "JPEG Slice Marker (RST", 22);
+					*o++ = (char)('0' + (b1 - 0xd0));
+					o = put_str(o, ") | Seq 0x", 10);
+					o = put_hex2(o, seq);
+					*o = '\0';
 					return;
 				}
 			}
 		}
-		snprintf(d->kind, sizeof(d->kind), "video_burst");
-		snprintf(d->summary, sizeof(d->summary),
-			 "ShockBurst 32B JPEG Data | Seq 0x%02x", seq);
+		d->kind_id = ESBV_KIND_VIDEO_BURST;
+		set_lit(d->kind, sizeof(d->kind), "video_burst", 11);
+		char *o = d->summary;
+
+		o = put_str(o, "ShockBurst 32B JPEG Data | Seq 0x", 33);
+		o = put_hex2(o, seq);
+		*o = '\0';
 		return;
 	}
 
@@ -436,28 +490,45 @@ void esbv_decode_payload(struct esbv_packet *p)
 			if (hi == 0 && plen >= 10 && pl[1] == 0xa5 && pl[2] == 0xa5 &&
 			    (uint8_t)(pl[3] ^ pl[5]) == 0xff &&
 			    (uint8_t)(pl[4] ^ pl[6]) == 0xff) {
-				snprintf(d->dir_type, sizeof(d->dir_type),
-					 "0x%02x%02x", pl[3], pl[4]);
+				char *dt = d->dir_type;
+
+				dt = put_str(dt, "0x", 2);
+				dt = put_hex2(dt, pl[3]);
+				dt = put_hex2(dt, pl[4]);
+				*dt = '\0';
 				d->sub_idx = 0;
 				d->has_seq = 1;
 				d->seq = pl[8];
 				d->has_ack = 1;
 				d->ack = pl[9];
-				snprintf(d->kind, sizeof(d->kind), "fhss_sync");
-				snprintf(d->summary, sizeof(d->summary),
-					 "Subframe 0 (Sync A5A5) | Dir %s | Seq 0x%02x Ack 0x%02x",
-					 d->dir_type, d->seq, d->ack);
+				d->kind_id = ESBV_KIND_FHSS_SYNC;
+				set_lit(d->kind, sizeof(d->kind), "fhss_sync", 9);
+				char *o = d->summary;
+
+				o = put_str(o, "Subframe 0 (Sync A5A5) | Dir ", 29);
+				o = put_str(o, d->dir_type, 6);
+				o = put_str(o, " | Seq 0x", 9);
+				o = put_hex2(o, d->seq);
+				o = put_str(o, " Ack 0x", 7);
+				o = put_hex2(o, d->ack);
+				*o = '\0';
 				return;
 			}
 			if (is_all_byte(pl + 1, plen - 1, 0x5a)) {
 				d->sub_idx = hi;
-				snprintf(d->kind, sizeof(d->kind), "fhss_pad");
-				snprintf(d->summary, sizeof(d->summary),
-					 "Subframe %d | End-of-Frame Padding (0x5a)", hi);
+				d->kind_id = ESBV_KIND_FHSS_PAD;
+				set_lit(d->kind, sizeof(d->kind), "fhss_pad", 8);
+				char *o = d->summary;
+
+				o = put_str(o, "Subframe ", 9);
+				*o++ = (char)('0' + hi);
+				o = put_str(o, " | End-of-Frame Padding (0x5a)", 30);
+				*o = '\0';
 				return;
 			}
 			d->sub_idx = hi;
-			snprintf(d->kind, sizeof(d->kind), "fhss_data");
+			d->kind_id = ESBV_KIND_FHSS_DATA;
+			set_lit(d->kind, sizeof(d->kind), "fhss_data", 9);
 			snprintf(d->summary, sizeof(d->summary),
 				 "Subframe %d | Media/Control Payload (%zu B)", hi, plen - 1);
 			return;
@@ -467,26 +538,31 @@ void esbv_decode_payload(struct esbv_packet *p)
 	/* Logitech Unifying / HID-style small Auto-ACK packets */
 	if (p->is_esb && !p->no_ack && plen <= 16) {
 		if (plen == 5 && pl[0] == 0x00 && pl[1] == 0x40) {
-			snprintf(d->kind, sizeof(d->kind), "hid_keepalive");
-			snprintf(d->summary, sizeof(d->summary), "HID Keepalive (Logitech-style)");
+			d->kind_id = ESBV_KIND_HID_KEEPALIVE;
+			set_lit(d->kind, sizeof(d->kind), "hid_keepalive", 13);
+			set_lit(d->summary, sizeof(d->summary), "HID Keepalive (Logitech-style)", 30);
 			return;
 		}
 		if (plen == 10 && pl[0] == 0x00 && pl[1] == 0xc2) {
-			snprintf(d->kind, sizeof(d->kind), "hid_mouse");
-			snprintf(d->summary, sizeof(d->summary), "HID Mouse Movement Report");
+			d->kind_id = ESBV_KIND_HID_MOUSE;
+			set_lit(d->kind, sizeof(d->kind), "hid_mouse", 9);
+			set_lit(d->summary, sizeof(d->summary), "HID Mouse Movement Report", 25);
 			return;
 		}
 		if (plen == 10 && pl[0] == 0x00 && pl[1] == 0x4f) {
-			snprintf(d->kind, sizeof(d->kind), "hid_report");
-			snprintf(d->summary, sizeof(d->summary), "HID Control/Button Report");
+			d->kind_id = ESBV_KIND_HID_REPORT;
+			set_lit(d->kind, sizeof(d->kind), "hid_report", 10);
+			set_lit(d->summary, sizeof(d->summary), "HID Control/Button Report", 25);
 			return;
 		}
-		snprintf(d->kind, sizeof(d->kind), "hid_other");
+		d->kind_id = ESBV_KIND_HID_OTHER;
+		set_lit(d->kind, sizeof(d->kind), "hid_other", 9);
 		snprintf(d->summary, sizeof(d->summary), "ESB ACK Control (%zu B)", plen);
 		return;
 	}
 
-	snprintf(d->kind, sizeof(d->kind), "raw");
+	d->kind_id = ESBV_KIND_RAW;
+	set_lit(d->kind, sizeof(d->kind), "raw", 3);
 	snprintf(d->summary, sizeof(d->summary), "%s | %u B payload",
 		 p->mode ? p->mode : "ESB", (unsigned)p->payload_len);
 }
@@ -495,7 +571,12 @@ int esbv_parse_esb_frame(const uint8_t *raw, size_t raw_len, struct esbv_packet 
 {
 	if (!raw || !out || raw_len < ESBV_HDR_SIZE)
 		return -1;
-	memset(out, 0, sizeof(*out));
+	out->id = 0;
+	out->ts_sec = 0;
+	out->ts_usec = 0;
+	out->timestamp = 0.0;
+	out->received_at_ms = 0;
+	out->device_id[0] = '\0';
 
 	uint8_t version = raw[0];
 	uint8_t channel = raw[1];
@@ -537,6 +618,7 @@ int esbv_parse_esb_frame(const uint8_t *raw, size_t raw_len, struct esbv_packet 
 	out->payload_len = (uint16_t)plen;
 	out->stored_payload_len = (uint16_t)stored;
 
+	memset(out->addr_bytes, 0, sizeof(out->addr_bytes));
 	if (addr_len > 0)
 		memcpy(out->addr_bytes, raw + 12, addr_len);
 	esbv_format_addr(out->addr_bytes, addr_len, out->address, sizeof(out->address));
