@@ -32,6 +32,20 @@ def _free_udp_port():
     return p
 
 
+def _free_udp_ports(count):
+    """Allocate `count` guaranteed-distinct UDP ports (avoids SO_REUSEPORT collisions)."""
+    socks = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            socks.append(s)
+            s.bind(('127.0.0.1', 0))
+        return tuple(s.getsockname()[1] for s in socks)
+    finally:
+        for s in socks:
+            s.close()
+
+
 def _wait_for_port_file(path: Path, timeout=5.0):
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout:
@@ -550,6 +564,7 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
                     p.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     p.kill()
+                    p.wait(timeout=2)
         self._td.cleanup()
 
     def _spawn_mesh(self, nid, mac, udp_port, peer_ports, esb_in_sock, esb_mesh_sock=None):
@@ -570,6 +585,11 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
             '--http-listen', '127.0.0.1',
             '--http-port', '0',
             '--http-port-file', str(port_file),
+            '--net-state', str(ndir / 'no-net.json'),
+            '--radio-state', str(ndir / 'no-radio.json'),
+            '--gps-status', str(ndir / 'no-gps.json'),
+            '--radar-status', str(ndir / 'no-radar.json'),
+            '--esb-relay-port', '0',
             '--active-svc', 'esb',
             '--esb-in-sock', str(esb_in_sock),
             '--beacon-ms', '150',
@@ -614,13 +634,15 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         t1.start()
         t2.start()
 
-        p1, p2 = _free_udp_port(), _free_udp_port()
+        p1, p2 = _free_udp_ports(2)
         n1 = self._spawn_mesh('aa01', '02:00:00:00:00:01', p1, [p2], in1_path, esb_mesh_sock=out_mesh_sock)
         n2 = self._spawn_mesh('aa02', '02:00:00:00:00:02', p2, [p1], in2_path)
 
-        # Wait until leader aa01 & follower aa02 pair and connect to their local esb.sock servers
-        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
-        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        # Wait until leader aa01 & follower aa02 pair, elect, and connect to their local esb.sock servers
+        _wait_until(lambda: (lambda s: s.get('cluster_size') == 2 and s.get('is_leader') is True)(
+            json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])))
+        _wait_until(lambda: (lambda s: s.get('cluster_size') == 2 and s.get('is_leader') is False)(
+            json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2])))
         self.assertTrue(ev1.wait(timeout=4.0), 'Leader did not connect to local esb_in_sock')
         self.assertTrue(ev2.wait(timeout=4.0), 'Follower did not connect to local esb_in_sock')
 
@@ -635,22 +657,61 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(magic, 0xa1b2c3d4)
         self.assertEqual(dlt, 147)
 
+        got_recs = []
+        buf = b''
+
+        def drain_relay_until(target_n, timeout=2.0):
+            nonlocal buf
+            orig_to = relay_cli.gettimeout()
+            deadline = time.monotonic() + timeout
+            try:
+                while len(got_recs) < target_n:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    relay_cli.settimeout(max(0.05, rem))
+                    try:
+                        chunk = relay_cli.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while len(buf) >= 16:
+                        ts_sec, ts_usec, incl, _ = struct.unpack_from('<IIII', buf, 0)
+                        if len(buf) < 16 + incl:
+                            break
+                        ch = buf[16 + 1]
+                        fl = buf[16 + 3]
+                        ext9 = buf[16 + 17]
+                        got_recs.append((ch, ts_sec, ts_usec, fl, ext9))
+                        buf = buf[16 + incl:]
+            finally:
+                relay_cli.settimeout(orig_to)
+
         # Leader sees ch 20 (unique, Legacy ShockBurst flags=0) + same-node retransmit on ch 20
-        # (MUST NOT be dropped by cross-node-only dedup!) + ch 66 overlap (-75 dBm), all with exact RF timestamps
+        # (MUST NOT be dropped by cross-node-only dedup!) + ch 66 overlap (-75 dBm), all with exact RF timestamps.
+        # Drain the 3 local records from relay_cli immediately so ordering (local ch 66 before peer ch 66)
+        # is deterministic without an arbitrary sleep that risks crossing MESH_ESB_DEDUP_WINDOW_MS under CI load.
         ts_base = 1712345678
-        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -68,
-                                          b'\x01\x02\x03\x04', flags=0x00, ts_sec=ts_base, ts_usec=111222))
-        conn1[0].sendall(_pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -67,
-                                          b'\x01\x02\x03\x04', flags=0x00, ts_sec=ts_base, ts_usec=112000))
-        conn1[0].sendall(_pcap_esb_record(66, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -75,
-                                          b'\xde\xad\xbe\xef', flags=0x13, ts_sec=ts_base, ts_usec=222333))
-        time.sleep(0.03)
+        conn1[0].sendall(
+            _pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -68,
+                             b'\x01\x02\x03\x04', flags=0x00, ts_sec=ts_base, ts_usec=111222) +
+            _pcap_esb_record(20, b'\x11\x22\x33\x44\x55', 1, 0x1111, -67,
+                             b'\x01\x02\x03\x04', flags=0x00, ts_sec=ts_base, ts_usec=112000) +
+            _pcap_esb_record(66, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -75,
+                             b'\xde\xad\xbe\xef', flags=0x13, ts_sec=ts_base, ts_usec=222333)
+        )
+        drain_relay_until(3, timeout=2.0)
+        self.assertEqual(len(got_recs), 3, f'expected 3 local records before sending peer burst, got {got_recs!r}')
         # Follower sees SAME ch 66 overlap with STRONGER RSSI (-55 dBm) -> cross-node deduped!
-        # + ch 100 (unique OOB, ESB_EXT9 flags=0x33) with exact RF microsecond timestamp preserved over W17E v2 UDP!
-        conn2[0].sendall(_pcap_esb_record(66, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -55,
-                                          b'\xde\xad\xbe\xef', flags=0x13, ts_sec=ts_base, ts_usec=222350))
-        conn2[0].sendall(_pcap_esb_record(100, b'\x66\x77\x88\x99\x00', 3, 0x3333, -62,
-                                          b'\xca\xfe\xba\xbe', flags=0x33, ts_sec=ts_base, ts_usec=333444))
+        # + ch 100 (unique OOB, ESB_EXT9 flags=0x33) with exact RF microsecond timestamp preserved over W17E UDP!
+        conn2[0].sendall(
+            _pcap_esb_record(66, b'\xaa\xbb\xcc\xdd\xee', 2, 0x2222, -55,
+                             b'\xde\xad\xbe\xef', flags=0x13, ts_sec=ts_base, ts_usec=222350) +
+            _pcap_esb_record(100, b'\x66\x77\x88\x99\x00', 3, 0x3333, -62,
+                             b'\xca\xfe\xba\xbe', flags=0x33, ts_sec=ts_base, ts_usec=333444)
+        )
 
         # Wait until leader reports all 5 rx (3 local, 2 peer, 1 cross-node dedup_dropped, 4 unique)
         def esb_merged_ready():
@@ -676,25 +737,9 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(ov_tracks[0]['best_node_id'], 'aa02')
         self.assertEqual(ov_tracks[0]['dedup_pkts'], 1)
 
-        # Read merged PCAP stream from /tmp/esb-mesh.sock: MUST have 4 records (2x ch 20, 1x ch 66, 1x ch 100)
+        # Read remaining merged PCAP stream from /tmp/esb-mesh.sock: MUST have 4 records (2x ch 20, 1x ch 66, 1x ch 100)
         # Verify exact RF microsecond timestamps (both local and peer-relayed) + DLT_USER0 flags fidelity
-        got_recs = []
-        buf = b''
-        deadline = time.monotonic() + 2.0
-        while len(got_recs) < 4 and time.monotonic() < deadline:
-            chunk = relay_cli.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-            while len(buf) >= 16:
-                ts_sec, ts_usec, incl, _ = struct.unpack_from('<IIII', buf, 0)
-                if len(buf) < 16 + incl:
-                    break
-                ch = buf[16 + 1]
-                fl = buf[16 + 3]
-                ext9 = buf[16 + 17]
-                got_recs.append((ch, ts_sec, ts_usec, fl, ext9))
-                buf = buf[16 + incl:]
+        drain_relay_until(4, timeout=2.0)
         self.assertEqual(len(got_recs), 4)
         by_ch = {}
         for rec in got_recs:
@@ -831,6 +876,10 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
             '--http-port-file', str(port_file),
             '--net-state', str(ndir / 'no-net.json'),
             '--radio-state', str(radio_state),
+            '--gps-status', str(ndir / 'no-gps.json'),
+            '--radar-status', str(ndir / 'no-radar.json'),
+            '--esb-in-sock', str(ndir / 'no-esb.sock'),
+            '--esb-relay-port', '0',
             '--role-script', str(role_script),
             '--role-grace-ms', str(grace_ms),
             '--rebalance-debounce-ms', str(debounce_ms),
@@ -848,7 +897,7 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         """Regression for #140 Bug 1: transient missing radio-state.json during inittab startup
         grace MUST preserve active_service, assigned_role, and slots==2 in state.json, while
         manual stop outside grace (and grace expiry) still resets immediately to 'idle'."""
-        p1, p2 = _free_udp_port(), _free_udp_port()
+        p1, p2 = _free_udp_ports(2)
         rs1 = self.tmp / 'grace-r1.json'
         rs2 = self.tmp / 'grace-r2.json'
         log1 = self.tmp / 'grace-log1.txt'
@@ -925,7 +974,7 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         """Regression for #140 Bug 2: manual w1700k-esb start on Unit A then Unit B transitions
         slots 1 -> 2, flushes state.json BEFORE invoking role_script rebalance, invokes rebalance
         exactly once (no flap loop), and w1700k-esb args yields ism & oob flags."""
-        p1, p2 = _free_udp_port(), _free_udp_port()
+        p1, p2 = _free_udp_ports(2)
         rs1 = self.tmp / 'reb-r1.json'
         rs2 = self.tmp / 'reb-r2.json'
         log1 = self.tmp / 'reb-log1.jsonl'
@@ -1067,7 +1116,7 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         threading.Thread(target=accept_one, args=(srv1, conn1, ev1), daemon=True).start()
         threading.Thread(target=accept_one, args=(srv2, conn2, ev2), daemon=True).start()
 
-        p1, p2 = _free_udp_port(), _free_udp_port()
+        p1, p2 = _free_udp_ports(2)
         n1 = self._spawn_mesh('aa01', '02:00:00:00:03:01', p1, [p2], in1_path, esb_mesh_sock=out_mesh_sock)
         n2 = self._spawn_mesh('aa02', '02:00:00:00:03:02', p2, [p1], in2_path)
 
@@ -1155,14 +1204,46 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.addCleanup(relay_cli.close)
         self.assertEqual(len(relay_cli.recv(24)), 24)
 
+        recs = []
+        buf = b''
+
+        def drain_div_until(target_n, timeout=2.0):
+            nonlocal buf
+            orig_to = relay_cli.gettimeout()
+            deadline = time.monotonic() + timeout
+            try:
+                while len(recs) < target_n:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    relay_cli.settimeout(max(0.05, rem))
+                    try:
+                        chunk = relay_cli.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while len(buf) >= 16:
+                        ts_s, ts_u, incl, _ = struct.unpack_from('<IIII', buf, 0)
+                        if len(buf) < 16 + incl:
+                            break
+                        recs.append((buf[16 + 1], ts_s, ts_u))
+                        buf = buf[16 + incl:]
+            finally:
+                relay_cli.settimeout(orig_to)
+
         ts_base = 1712349999
         conn1[0].sendall(_pcap_esb_record(24, b'\xaa\xbb\xcc\xdd\xee', 1, 0x4444, -84,
                                           b'\x11\x22\x33\x44', flags=0x33, ts_sec=ts_base, ts_usec=400100))
-        time.sleep(0.02)
-        conn2[0].sendall(_pcap_esb_record(24, b'\xaa\xbb\xcc\xdd\xee', 1, 0x4444, -71,
-                                          b'\x11\x22\x33\x44', flags=0x33, ts_sec=ts_base, ts_usec=400105))
-        conn2[0].sendall(_pcap_esb_record(36, b'\xaa\xbb\xcc\xdd\xef', 2, 0x5555, -73,
-                                          b'\x55\x66\x77\x88', flags=0x33, ts_sec=ts_base, ts_usec=400500))
+        drain_div_until(1, timeout=2.0)
+        self.assertEqual(len(recs), 1, f'expected 1 local record before sending peer burst, got {recs!r}')
+        conn2[0].sendall(
+            _pcap_esb_record(24, b'\xaa\xbb\xcc\xdd\xee', 1, 0x4444, -71,
+                             b'\x11\x22\x33\x44', flags=0x33, ts_sec=ts_base, ts_usec=400105) +
+            _pcap_esb_record(36, b'\xaa\xbb\xcc\xdd\xef', 2, 0x5555, -73,
+                             b'\x55\x66\x77\x88', flags=0x33, ts_sec=ts_base, ts_usec=400500)
+        )
 
         esb_d = _wait_until(
             lambda: (lambda d: d if d.get('total_rx', 0) >= 3 else None)(
@@ -1176,20 +1257,7 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         self.assertEqual(tr_cc['best_rssi_dbm'], -71)
         self.assertEqual(tr_cc['best_node_id'], 'aa02')
 
-        recs = []
-        buf = b''
-        deadline = time.monotonic() + 2.0
-        while len(recs) < 2 and time.monotonic() < deadline:
-            chunk = relay_cli.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-            while len(buf) >= 16:
-                ts_s, ts_u, incl, _ = struct.unpack_from('<IIII', buf, 0)
-                if len(buf) < 16 + incl:
-                    break
-                recs.append((buf[16 + 1], ts_s, ts_u))
-                buf = buf[16 + incl:]
+        drain_div_until(2, timeout=2.0)
         self.assertEqual(recs, [(24, ts_base, 400100), (36, ts_base, 400500)])
 
         # 6. Disable diversity -> BOTH leader & follower cleanly restore ism/oob split
@@ -1252,7 +1320,7 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         unauthenticated W17E frames MUST NOT extend peer liveness."""
         in1_path = self.tmp / 'live-esb1.sock'
         in2_path = self.tmp / 'live-esb2.sock'
-        p1, p2 = _free_udp_port(), _free_udp_port()
+        p1, p2 = _free_udp_ports(2)
         n1 = self._spawn_mesh('aa01', '02:00:00:00:04:01', p1, [p2], in1_path)
         n2 = self._spawn_mesh('aa02', '02:00:00:00:04:02', p2, [p1], in2_path)
 
@@ -1283,32 +1351,34 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
 
         # Freeze follower n2 so ZERO beacons are sent (simulating beacon starvation)
         n2['proc'].send_signal(signal.SIGSTOP)
-        self.addCleanup(lambda: n2['proc'].poll() is None and n2['proc'].send_signal(signal.SIGCONT))
+        try:
+            # 1. Valid monotonically increasing W17E stream for 1.4s (> lease_ms=800ms) keeps aa02 online
+            seq = 10000
+            t_end = time.monotonic() + 1.4
+            while time.monotonic() < t_end:
+                seq += 1
+                udp.sendto(make_w17e(seq, flags=0x04), ('127.0.0.1', p1))
+                time.sleep(0.12)
 
-        # 1. Valid monotonically increasing W17E stream for 1.4s (> lease_ms=800ms) keeps aa02 online
-        seq = 10000
-        t_end = time.monotonic() + 1.4
-        while time.monotonic() < t_end:
-            seq += 1
-            udp.sendto(make_w17e(seq, flags=0x04), ('127.0.0.1', p1))
-            time.sleep(0.12)
+            st_alive = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
+            self.assertEqual(st_alive['cluster_size'], 2)
+            aa02 = [p for p in st_alive['peers'] if p['node_id'] == 'aa02'][0]
+            self.assertTrue(aa02['online'], f'expected aa02 to remain online via W17E, got {aa02!r}')
 
-        st_alive = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
-        self.assertEqual(st_alive['cluster_size'], 2)
-        aa02 = [p for p in st_alive['peers'] if p['node_id'] == 'aa02'][0]
-        self.assertTrue(aa02['online'], f'expected aa02 to remain online via W17E, got {aa02!r}')
+            # 2. Replayed seq and unauthenticated (flags=0) W17E MUST NOT extend lease past 800ms
+            replayed = make_w17e(seq, flags=0x04)
+            unauth = make_w17e(seq + 1, flags=0x00)
+            t_exp = time.monotonic() + 1.25
+            while time.monotonic() < t_exp:
+                udp.sendto(replayed, ('127.0.0.1', p1))
+                udp.sendto(unauth, ('127.0.0.1', p1))
+                time.sleep(0.12)
 
-        # 2. Replayed seq and unauthenticated (flags=0) W17E MUST NOT extend lease past 800ms
-        replayed = make_w17e(seq, flags=0x04)
-        unauth = make_w17e(seq + 1, flags=0x00)
-        t_exp = time.monotonic() + 1.25
-        while time.monotonic() < t_exp:
-            udp.sendto(replayed, ('127.0.0.1', p1))
-            udp.sendto(unauth, ('127.0.0.1', p1))
-            time.sleep(0.12)
-
-        st_dead = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
-        self.assertEqual(st_dead['cluster_size'], 1, f'replayed/unauth W17E must not keep peer alive: {st_dead!r}')
+            st_dead = json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])
+            self.assertEqual(st_dead['cluster_size'], 1, f'replayed/unauth W17E must not keep peer alive: {st_dead!r}')
+        finally:
+            if n2['proc'].poll() is None:
+                n2['proc'].send_signal(signal.SIGCONT)
 
 
 if __name__ == '__main__':

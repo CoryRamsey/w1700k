@@ -27,6 +27,17 @@ def _free_port():
         return s.getsockname()[1]
 
 
+def _wait_for_port_file(path, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file():
+            txt = path.read_text(encoding='utf-8').strip()
+            if txt.isdigit() and int(txt) > 0:
+                return int(txt)
+        time.sleep(0.02)
+    raise RuntimeError(f'Timed out waiting for port file {path}')
+
+
 def _wait_http(port, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -350,29 +361,39 @@ class TapUnitAndE2ETest(unittest.TestCase):
         subprocess.run([sys.executable, str(ROOT / 'services/hub/build.py'), 'host'], check=True)
         hub_bin = ROOT / 'services/hub/build/host/w1700k-hubd'
         tap_port = _free_port()
-        hub_port = _free_port()
         with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            hub_pf = td_path / 'hub.port'
+            hub_no_tap_pf = td_path / 'hub-no-tap.port'
             tap_proc = subprocess.Popen(
                 [str(TAP_BIN), '--listen', '127.0.0.1', '--port', str(tap_port),
-                 '--demo', '--captures-dir', str(Path(td) / 'caps')],
+                 '--demo', '--captures-dir', str(td_path / 'caps')],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            hub_proc = subprocess.Popen(
-                [str(hub_bin), '--listen', '127.0.0.1', '--port', str(hub_port),
-                 '--tap-script', str(TAP_SCRIPT), '--tap-run', str(Path(td) / 'tap-run'),
-                 '--tap-port', str(tap_port),
-                 '--state', str(Path(td) / 'hub-state.json')],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            hub_no_tap_port = _free_port()
-            hub_no_tap = subprocess.Popen(
-                [str(hub_bin), '--listen', '127.0.0.1', '--port', str(hub_no_tap_port),
-                 '--tap-script', '/nonexistent/w1700k-tap',
-                 '--state', str(Path(td) / 'hub-state2.json')],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            hub_proc = None
+            hub_no_tap = None
             try:
                 _wait_http(tap_port)
+                hub_proc = subprocess.Popen(
+                    [str(hub_bin), '--listen', '127.0.0.1', '--port', '0',
+                     '--port-file', str(hub_pf),
+                     '--tap-script', str(TAP_SCRIPT), '--tap-run', str(td_path / 'tap-run'),
+                     '--tap-port', str(tap_port),
+                     '--state', str(td_path / 'hub-state.json')],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                hub_no_tap = subprocess.Popen(
+                    [str(hub_bin), '--listen', '127.0.0.1', '--port', '0',
+                     '--port-file', str(hub_no_tap_pf),
+                     '--tap-script', '/nonexistent/w1700k-tap',
+                     '--state', str(td_path / 'hub-state2.json')],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                hub_port = _wait_for_port_file(hub_pf)
+                hub_no_tap_port = _wait_for_port_file(hub_no_tap_pf)
+                self.assertNotEqual(hub_no_tap_port, hub_port)
+                self.assertIsNone(hub_proc.poll(), 'hub_proc exited unexpectedly')
+                self.assertIsNone(hub_no_tap.poll(), 'hub_no_tap exited unexpectedly')
                 raw = None
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
@@ -413,12 +434,16 @@ class TapUnitAndE2ETest(unittest.TestCase):
                 svcs2 = json.loads(raw2.decode('utf-8'))['services']
                 self.assertEqual([s for s in svcs2 if s['id'] == 'tap'], [])
             finally:
-                hub_no_tap.terminate()
-                hub_proc.terminate()
-                tap_proc.terminate()
-                hub_no_tap.wait(timeout=5)
-                hub_proc.wait(timeout=5)
-                tap_proc.wait(timeout=5)
+                for p in (hub_no_tap, hub_proc, tap_proc):
+                    if p is not None and p.poll() is None:
+                        p.terminate()
+                for p in (hub_no_tap, hub_proc, tap_proc):
+                    if p is not None:
+                        try:
+                            p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                            p.wait(timeout=2)
 
     def test_full_table_inventory_valid_json_and_http_hardening(self):
         """Regression tests for full-table /api/inventory JSON and HTTP parser hardening."""
