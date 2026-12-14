@@ -512,8 +512,31 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 			peak_p = pv;
 	}
 
-	/* Find best symbol timing phase (0..FLRC_SPS-1) maximizing power-gated alternating preamble energy. */
+	/* Estimate power-gated coarse discriminator DC bias (rad/bit) so +/-60 kHz crystal CFO
+	 * does not skew timing-phase selection, hard sync slicing, or blind preamble detection.
+	 * Keep the same |bias| <= 0.8 rad/bit guard as flrc_decode_window so off-frequency
+	 * carriers (e.g. -400 kHz BLE) are never zeroed into fake FLRC candidates. */
 	float p_thr = 0.15f * peak_p;
+	float bit_dc = 0.0f;
+	{
+		double dsum = 0.0;
+		int dcnt = 0;
+
+		for (int s = 1; s < max_s; s++) {
+			if (pwr[s] >= p_thr) {
+				dsum += (double)disc[s];
+				dcnt++;
+			}
+		}
+		if (dcnt >= 32) {
+			float est = (float)(4.0 * dsum / (double)dcnt);
+
+			if (fabsf(est) <= 0.8f)
+				bit_dc = est;
+		}
+	}
+
+	/* Find best symbol timing phase (0..FLRC_SPS-1) maximizing power-gated alternating preamble energy. */
 	int best_phase = 0;
 	double best_score = -1.0;
 
@@ -526,9 +549,9 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 
 			if (pwr[at + 1] < p_thr && pwr[at + 2] < p_thr)
 				continue;
-			float v0 = disc[at] + disc[at + 1] + disc[at + 2] + disc[at + 3];
+			float v0 = disc[at] + disc[at + 1] + disc[at + 2] + disc[at + 3] - bit_dc;
 			float v1 = (b + 1 < nb && at + 7 < max_s)
-				       ? (disc[at + 4] + disc[at + 5] + disc[at + 6] + disc[at + 7])
+				       ? (disc[at + 4] + disc[at + 5] + disc[at + 6] + disc[at + 7] - bit_dc)
 				       : 0.0f;
 			if (v0 * v1 < 0.0f)
 				score += (double)fabsf(v0 - v1);
@@ -539,7 +562,8 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 		}
 	}
 
-	/* Compute bit-integrated soft metrics and pre-pack 32-bit sliding hard-bit windows. */
+	/* Compute raw bit-integrated soft metrics (flrc_decode_window estimates exact per-packet
+	 * preamble CFO on raw bits[]), and slice hard_win[] around bit_dc. */
 	int n_bits = (max_s - best_phase) / FLRC_SPS;
 	if (n_bits > FLRC_MAX_BITS)
 		n_bits = FLRC_MAX_BITS;
@@ -552,11 +576,11 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 		uint32_t win = 0;
 
 		for (int b = 0; b < 32 && b < n_bits; b++)
-			win = (win << 1) | (bits[b] > 0.0f ? 1u : 0u);
+			win = (win << 1) | (bits[b] > bit_dc ? 1u : 0u);
 		if (n_bits >= 32) {
 			hard_win[0] = win;
 			for (int pos = 1; pos + 32 <= n_bits; pos++) {
-				win = (win << 1) | (bits[pos + 31] > 0.0f ? 1u : 0u);
+				win = (win << 1) | (bits[pos + 31] > bit_dc ? 1u : 0u);
 				hard_win[pos] = win;
 			}
 		}
@@ -653,7 +677,7 @@ int elrs_flrc_demod(struct elrs_flrc_rx *rx, const cf *samples, int n_samples, c
 		int run = 0, best_run = 0, run_end = -1;
 
 		for (int b = search_from + 1; b < n_bits - FLRC_SYNC_BITS; b++) {
-			if ((bits[b] > 0.0f) != (bits[b - 1] > 0.0f)) {
+			if ((bits[b] > bit_dc) != (bits[b - 1] > bit_dc)) {
 				run++;
 				if (run > best_run) {
 					best_run = run;

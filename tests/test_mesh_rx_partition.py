@@ -180,13 +180,25 @@ int main(void)
 	assert(plan.items[1].freq_start_mhz == 5658 && plan.items[1].freq_end_mhz == 5945);
 	assert(plan.items[0].lo_mhz == 5510 && plan.items[1].lo_mhz == 5806);
 
-	/* 4. ELRS 2-node split: 2400-2442 vs 2438-2484 */
+	/* 4. ELRS multi-node full-band spatial & DC-spur diversity: staggered .9 MHz LOs, 160 MHz filter */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
 	snprintf(c.active_svc, sizeof(c.active_svc), "elrs");
+	assert(mesh_partition_compute(&c, 1, "elrs", &plan) == 1);
+	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2480);
+	assert(plan.items[0].lo_khz == 2437900 && plan.items[0].filter_mhz == 160);
+	assert(strcmp(plan.items[0].band_mode, "wide") == 0);
 	add_peer(&c, 0, "n02", 2, "elrs");
-	assert(mesh_partition_compute(&c, 1, "elrs", &plan) == 2);
-	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2442);
-	assert(plan.items[1].freq_start_mhz == 2438 && plan.items[1].freq_end_mhz == 2484);
+	add_peer(&c, 1, "n03", 3, "elrs");
+	assert(mesh_partition_compute(&c, 1, "elrs", &plan) == 3);
+	assert(plan.items[0].freq_start_mhz == 2400 && plan.items[0].freq_end_mhz == 2480);
+	assert(plan.items[1].freq_start_mhz == 2400 && plan.items[1].freq_end_mhz == 2480);
+	assert(plan.items[2].freq_start_mhz == 2400 && plan.items[2].freq_end_mhz == 2480);
+	assert(plan.items[0].lo_khz == 2437900 && plan.items[0].filter_mhz == 160);
+	assert(plan.items[1].lo_khz == 2435900 && plan.items[1].filter_mhz == 160);
+	assert(plan.items[2].lo_khz == 2443900 && plan.items[2].filter_mhz == 160);
+	assert(strcmp(plan.items[0].band_mode, "elrs-div") == 0);
+	assert(strcmp(plan.items[1].band_mode, "elrs-div") == 0);
+	assert(strcmp(plan.items[2].band_mode, "elrs-div") == 0);
 
 	/* 5. Auracast (valid BLE Primary Adv ch 38=2426 / ch 39=2480 / ch 37=2402) & ISM 2-node split */
 	mesh_cluster_init(&c, "n01", mac1, "w1700k");
@@ -371,18 +383,32 @@ class WrapperSliceArgsTests(unittest.TestCase):
         self.assertEqual(self._arg_val(a0, '--bands'), '2g4')
         self.assertEqual(self._arg_val(a1, '--bands'), '5g,6g')
 
-        # 6. ELRS
+        # 6. ELRS (staggered .9 MHz lo_khz full-band diversity + lo_mhz legacy fallback)
         parts_el = [
+            {'node_id': 'aa01', 'role': 'elrs', 'slot': 0, 'slots': 3, 'band_mode': 'elrs-div',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2437, 'lo_khz': 2437900, 'filter_mhz': 160},
+            {'node_id': 'aa02', 'role': 'elrs', 'slot': 1, 'slots': 3, 'band_mode': 'elrs-div',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2435, 'lo_khz': 2435900, 'filter_mhz': 160},
+            {'node_id': 'aa03', 'role': 'elrs', 'slot': 2, 'slots': 3, 'band_mode': 'elrs-div',
+             'band_mask': 1, 'band_id': 0, 'lo_mhz': 2443, 'lo_khz': 2443900, 'filter_mhz': 160},
+        ]
+        a0 = self._run_args('w1700k-elrs', self._write_state('aa01', 3, True, parts_el))
+        a1 = self._run_args('w1700k-elrs', self._write_state('aa02', 3, True, parts_el))
+        a2 = self._run_args('w1700k-elrs', self._write_state('aa03', 3, True, parts_el))
+        self.assertEqual(self._arg_val(a0, '--lo'), '2437900e3')
+        self.assertEqual(self._arg_val(a0, '--filter'), '160')
+        self.assertEqual(self._arg_val(a1, '--lo'), '2435900e3')
+        self.assertEqual(self._arg_val(a2, '--lo'), '2443900e3')
+        # Fallback when state only has integer lo_mhz (no lo_khz)
+        parts_el_legacy = [
             {'node_id': 'aa01', 'role': 'elrs', 'slot': 0, 'slots': 2, 'band_mode': '2.4g-low',
              'band_mask': 1, 'band_id': 0, 'lo_mhz': 2421, 'filter_mhz': 80},
             {'node_id': 'aa02', 'role': 'elrs', 'slot': 1, 'slots': 2, 'band_mode': '2.4g-high',
              'band_mask': 1, 'band_id': 0, 'lo_mhz': 2461, 'filter_mhz': 80},
         ]
-        a0 = self._run_args('w1700k-elrs', self._write_state('aa01', 2, True, parts_el))
-        a1 = self._run_args('w1700k-elrs', self._write_state('aa02', 2, True, parts_el))
-        self.assertEqual(self._arg_val(a0, '--lo'), '2421e6')
-        self.assertEqual(self._arg_val(a0, '--filter'), '80')
-        self.assertEqual(self._arg_val(a1, '--lo'), '2461e6')
+        al0 = self._run_args('w1700k-elrs', self._write_state('aa01', 2, True, parts_el_legacy, tag='legacy'))
+        self.assertEqual(self._arg_val(al0, '--lo'), '2421e6')
+        self.assertEqual(self._arg_val(al0, '--filter'), '80')
 
         # 7. Radar (dual_band + multistatic)
         parts_rd = [

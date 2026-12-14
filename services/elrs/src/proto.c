@@ -356,7 +356,7 @@ int elrs_seed_search(uint8_t uid4, uint8_t uid5, int version, int known_uid4_top
 /* ---- link tracker, StubbornReceiver, CRSF/MAVLink, JSON emitter ------------------------------- */
 
 #define MAX_LINKS 64
-#define MAX_CANDS 32
+#define MAX_CANDS 128
 #define MAX_HOPS 16
 #define REASM_MAX 288
 #define LINK_EXPIRE_S 15.0
@@ -406,6 +406,8 @@ struct elrs_link {
 	uint8_t uid3;
 	int has_uid4_top2, has_uid3, has_uid5_tx;
 	int gemini_mode;
+	int iq_invert;			/* LoRa SX1280 IQ polarity: 0 = normal, 1 = inverted */
+	int weak_disc_next_hop;		/* next hop delta to probe for weak LINK_DISCOVERING link */
 	int ota_protocol;		/* 0 = CRSF, 1 = MAVLink */
 	int tlm_denom;			/* 0 = off, else 2..128 */
 	int switch_mode;
@@ -632,12 +634,13 @@ static void emit_lock_event(struct elrs_proto *p, const struct elrs_link *l, con
 	elrs_sb_printf(&sb,
 		       "{\"event\":\"lock\",\"t_ns\":%llu,\"uid\":\"%02x%02x\",\"seed\":\"%08x\","
 		       "\"version\":%d,\"rate\":\"%s\",\"modem\":\"%s\",\"phase\":%d,\"channel\":%d,"
-		       "\"gemini\":%s,\"tlm_denom\":%d,\"state\":\"%s\"",
+		       "\"gemini\":%s,\"iq_invert\":%s,\"tlm_denom\":%d,\"state\":\"%s\"",
 		       (unsigned long long)(m ? m->t_ns : 0), l->uid4, l->uid5, l->seed,
 		       l->version, elrs_rates[l->rate_id].name,
 		       l->modem == ELRS_MODEM_FLRC ? "flrc" : (l->modem == ELRS_MODEM_GFSK ? "gfsk" : "lora"),
 		       l->fhss_phase, m ? m->channel : l->last_channel,
-		       l->gemini_mode ? "true" : "false", l->tlm_denom, state_name(l->state));
+		       l->gemini_mode ? "true" : "false", l->iq_invert ? "true" : "false",
+		       l->tlm_denom, state_name(l->state));
 	append_gps_json(&sb, m);
 	elrs_sb_puts(&sb, "}");
 	emit_json(p, sb.buf, sb.len);
@@ -1937,10 +1940,18 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 			uint8_t fhss_idx = bytes[1];
 			uint8_t sync_nonce = bytes[2];
 
-			l->last_nonce = sync_nonce;
-			l->has_nonce = 1;
-			if (fhss_idx < ELRS_FHSS_LEN && l->n_hops > 0) {
-				int cur_delta = l->hops[l->n_hops - 1].hop_delta;
+			if (!l->has_nonce || m->sample >= l->last_tx_sample) {
+				l->last_nonce = sync_nonce;
+				l->has_nonce = 1;
+			}
+			if (fhss_idx < ELRS_FHSS_LEN && l->n_hops > 0 &&
+			    (!l->has_sync_phase || m->sample >= l->last_tx_sample)) {
+				const struct elrs_rate_info *sri = &elrs_rates[l->rate_id];
+				double hop_s = (double)sri->interval_us * (double)sri->hop_interval * 1e-6 * p->fs;
+				int cur_delta = (l->has_hop_anchor && hop_s > 0.0)
+							? (l->hop_anchor_idx +
+							   (int)llround((double)(m->sample - l->hop_anchor_sample) / hop_s))
+							: l->hops[l->n_hops - 1].hop_delta;
 				int p0 = ((int)fhss_idx - cur_delta) % ELRS_FHSS_LEN;
 
 				if (p0 < 0)
@@ -1957,7 +1968,7 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 
 				if (sync_rate >= 0) {
 					l->rate_confirmed = 1;
-					if (sync_rate != l->rate_id) {
+					if (l->modem != ELRS_MODEM_LORA && sync_rate != l->rate_id) {
 						l->rate_id = sync_rate;
 						if (l->state != LINK_LOCKED) {
 							l->n_hops = 0;
@@ -1989,7 +2000,7 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 
 				if (sync_rate >= 0) {
 					l->rate_confirmed = 1;
-					if (sync_rate != l->rate_id) {
+					if (l->modem != ELRS_MODEM_LORA && sync_rate != l->rate_id) {
 						l->rate_id = sync_rate;
 						if (l->state != LINK_LOCKED) {
 							l->n_hops = 0;
@@ -2033,6 +2044,9 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 			tlm_req->valid = 1;
 			tlm_req->channel = m->channel;
 			tlm_req->rate_id = l->rate_id;
+			tlm_req->iq_mode = l->modem == ELRS_MODEM_LORA
+					       ? (l->iq_invert ? ELRS_IQ_INVERTED : ELRS_IQ_NORMAL)
+					       : ELRS_IQ_AUTO;
 			tlm_req->first_sample = m->end_sample;
 			tlm_req->last_sample = m->end_sample + toa_s + 2 * margin_s;
 		}
@@ -2295,6 +2309,7 @@ static void feed_lora_locked(struct elrs_proto *p, const struct elrs_lora_pkt *p
 			l->version = is_v4 ? 4 : 3;
 			l->modem = ELRS_MODEM_LORA;
 			l->rate_id = pkt->rate_id;
+			l->iq_invert = pkt->iq_invert ? 1 : 0;
 			l->crc_init = init_val;
 			l->crc_mask = crc_mask;
 			l->uid4 = u4;
@@ -2317,7 +2332,7 @@ static void feed_lora_locked(struct elrs_proto *p, const struct elrs_lora_pkt *p
 		double signed_dt_us = (double)(m->sample - c->sample) / p->fs * 1e6;
 		double dt_us = fabs(signed_dt_us);
 
-		if (dt_us > 1000000.0)
+		if (dt_us > 3500000.0)
 			continue;
 		uint16_t x = (uint16_t)(init_val ^ c->init_val);
 
@@ -2342,6 +2357,7 @@ static void feed_lora_locked(struct elrs_proto *p, const struct elrs_lora_pkt *p
 			l->version = 3;
 			l->modem = ELRS_MODEM_LORA;
 			l->rate_id = pkt->rate_id;
+			l->iq_invert = pkt->iq_invert ? 1 : 0;
 			l->crc_init = init_val;
 			l->crc_mask = crc_mask;
 			l->uid4 = is_ota8 ? (uint8_t)((init_val >> 8) & 0xFFu)
@@ -2433,6 +2449,7 @@ static void feed_lora_locked(struct elrs_proto *p, const struct elrs_lora_pkt *p
 						l->version = 4;
 						l->modem = ELRS_MODEM_LORA;
 						l->rate_id = pkt->rate_id;
+						l->iq_invert = pkt->iq_invert ? 1 : 0;
 						l->crc_init = base_init;
 						l->crc_mask = crc_mask;
 						/* 4.x: crc_init = ((uid4<<8)|uid5) ^ (4<<8) -> uid4 = (base_init>>8) ^ 4. */
@@ -2776,11 +2793,12 @@ int elrs_proto_should_decode(struct elrs_proto *p, int channel, int64_t sample, 
 	return elrs_proto_should_decode_ex(p, channel, sample, tlm_only, 0);
 }
 
-int elrs_proto_match_locked(struct elrs_proto *p, int channel, int64_t sample,
-			    int *out_has_lora, int *out_has_flrc, unsigned int *out_lora_mask,
-			    int *out_any_locked)
+int elrs_proto_match_locked_ex(struct elrs_proto *p, int channel, int64_t sample,
+			       int *out_has_lora, int *out_has_flrc, unsigned int *out_lora_mask,
+			       int *out_iq_mode, int *out_any_locked)
 {
 	int matched = 0, any_locked = 0, has_lora = 0, has_flrc = 0;
+	int seen_norm = 0, seen_inv = 0;
 	unsigned int lora_mask = 0;
 
 	pthread_mutex_lock(&p->lock);
@@ -2822,6 +2840,10 @@ int elrs_proto_match_locked(struct elrs_proto *p, int channel, int64_t sample,
 		if (l->modem == ELRS_MODEM_LORA) {
 			has_lora = 1;
 			lora_mask |= (1u << l->rate_id);
+			if (l->iq_invert)
+				seen_inv = 1;
+			else
+				seen_norm = 1;
 		} else {
 			has_flrc = 1;
 		}
@@ -2833,9 +2855,25 @@ int elrs_proto_match_locked(struct elrs_proto *p, int channel, int64_t sample,
 		*out_has_flrc = has_flrc;
 	if (out_lora_mask)
 		*out_lora_mask = lora_mask;
+	if (out_iq_mode) {
+		if (seen_norm && !seen_inv)
+			*out_iq_mode = ELRS_IQ_NORMAL;
+		else if (seen_inv && !seen_norm)
+			*out_iq_mode = ELRS_IQ_INVERTED;
+		else
+			*out_iq_mode = ELRS_IQ_AUTO;
+	}
 	if (out_any_locked)
 		*out_any_locked = any_locked;
 	return matched;
+}
+
+int elrs_proto_match_locked(struct elrs_proto *p, int channel, int64_t sample,
+			    int *out_has_lora, int *out_has_flrc, unsigned int *out_lora_mask,
+			    int *out_any_locked)
+{
+	return elrs_proto_match_locked_ex(p, channel, sample, out_has_lora, out_has_flrc,
+					  out_lora_mask, NULL, out_any_locked);
 }
 
 int elrs_proto_known_flrc_syncs(struct elrs_proto *p, uint32_t *dst, int max_dst)
@@ -2921,12 +2959,142 @@ int elrs_proto_due_weak_hops(struct elrs_proto *p, int64_t now_sample, int tlm_o
 		out[n].valid = 1;
 		out[n].channel = l->fhss_seq[idx];
 		out[n].rate_id = l->rate_id;
+		out[n].iq_mode = l->iq_invert ? ELRS_IQ_INVERTED : ELRS_IQ_NORMAL;
 		out[n].first_sample = h_start > (int64_t)llround(pre_s) ? h_start - (int64_t)llround(pre_s) : 0;
 		out[n].last_sample = h_end;
 		n++;
 	}
 	pthread_mutex_unlock(&p->lock);
 	return n;
+}
+
+static inline void mask80_set(uint64_t *lo, uint32_t *hi, int ch)
+{
+	if (ch < 0 || ch >= ELRS_CHANNELS)
+		return;
+	if (ch < 64)
+		*lo |= 1ull << (unsigned)ch;
+	else
+		*hi |= 1u << (unsigned)(ch - 64);
+}
+
+int elrs_proto_next_disc_probe(struct elrs_proto *p, int64_t now_sample, int64_t end_sample,
+			       int future_only, struct elrs_disc_probe_req *out)
+{
+	if (!p || !out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	pthread_mutex_lock(&p->lock);
+	for (int i = 0; i < MAX_LINKS; i++) {
+		struct elrs_link *l = &p->links[i];
+
+		if (l->state != LINK_DISCOVERING || l->modem != ELRS_MODEM_LORA ||
+		    !l->has_sync_phase || l->searching || l->n_hops < 1)
+			continue;
+		const struct elrs_rate_info *ri = &elrs_rates[l->rate_id];
+		double hop_s = (double)ri->interval_us * (double)ri->hop_interval * 1e-6 * p->fs;
+
+		if (hop_s <= 0.0)
+			continue;
+		if (future_only) {
+			double age_s = (double)(now_sample - l->last_sample) / p->fs;
+
+			if (age_s > 6.0)
+				continue;
+			/* Strong links lock naturally via FFT bursts; only probe weak or stalled links. */
+			if (l->last_snr_db >= 8.0f && (double)(now_sample - l->last_sample) < 1.5 * hop_s)
+				continue;
+		}
+		int next_h = l->weak_disc_next_hop > 0 ? l->weak_disc_next_hop : 1;
+
+		if (future_only) {
+			int min_h = (int)ceil((double)(now_sample - l->base_sample) / hop_s);
+
+			if (min_h > next_h)
+				next_h = min_h;
+		}
+		int max_h = future_only ? (next_h + 16) : 24;
+		int chosen_h = -1;
+
+		for (int h = next_h; h <= max_h; h++) {
+			int phase_idx = (l->sync_phase_at_hop0 + h) % ELRS_FHSS_LEN;
+
+			if (phase_idx < 0)
+				phase_idx += ELRS_FHSS_LEN;
+			/* Skip sync channel positions (0, 80, 160): identical for every seed -> 0 entropy. */
+			if ((phase_idx % ELRS_BLOCK_LEN) == 0)
+				continue;
+			int already = 0;
+
+			for (int j = 0; j < l->n_hops; j++) {
+				if (l->hops[j].hop_delta == h) {
+					already = 1;
+					break;
+				}
+			}
+			if (already)
+				continue;
+			int64_t hs = l->base_sample + (int64_t)llround((double)h * hop_s);
+			int64_t he = hs + (int64_t)llround(hop_s);
+
+			if (!future_only && end_sample > 0 && hs >= end_sample)
+				break;
+			if (!future_only && end_sample > 0 && he > end_sample)
+				he = end_sample;
+			chosen_h = h;
+			out->first_sample = hs;
+			out->last_sample = he;
+			break;
+		}
+		if (chosen_h < 0)
+			continue;
+		l->weak_disc_next_hop = chosen_h + 1;
+		out->valid = 1;
+		out->rate_id = l->rate_id;
+		out->iq_mode = l->iq_invert ? ELRS_IQ_INVERTED : ELRS_IQ_NORMAL;
+
+		/* Narrow candidate channel mask using 128-seed table when v3 SYNC gave uid3! */
+		uint64_t mlo = 0;
+		uint32_t mhi = 0;
+		int phase_idx = (l->sync_phase_at_hop0 + chosen_h) % ELRS_FHSS_LEN;
+
+		if (phase_idx < 0)
+			phase_idx += ELRS_FHSS_LEN;
+		if (l->has_uid3 && l->has_uid4_top2) {
+			uint8_t u5_xor = (uint8_t)((l->has_uid5_tx ? l->uid5_tx : l->uid5) ^ (uint8_t)l->version);
+			uint32_t low24 = ((uint32_t)l->uid3 << 16) | ((uint32_t)l->uid4 << 8) | u5_xor;
+			uint8_t seq[ELRS_FHSS_LEN];
+
+			for (int u2 = 0; u2 < 128; u2++) {
+				elrs_fhss_generate_ver(((uint32_t)u2 << 24) | low24, l->version, seq);
+				int ch = (int)seq[phase_idx];
+
+				mask80_set(&mlo, &mhi, ch);
+				if (l->gemini_mode)
+					mask80_set(&mlo, &mhi, elrs_gemini_ch(ch));
+			}
+		} else {
+			int sync_ch = (l->version == 3) ? ELRS_SYNC_CH_V3 : ELRS_SYNC_CH;
+
+			for (int ch = 0; ch < ELRS_CHANNELS; ch++) {
+				if (ch != sync_ch)
+					mask80_set(&mlo, &mhi, ch);
+			}
+		}
+		out->ch_mask_lo = mlo;
+		out->ch_mask_hi = mhi;
+		float max_lin = powf(10.0f, (l->last_snr_db + 12.0f) / 10.0f);
+
+		if (max_lin < 20.0f)
+			max_lin = 20.0f;
+		if (max_lin > 1000.0f)
+			max_lin = 1000.0f;
+		out->max_snr_lin = max_lin;
+		pthread_mutex_unlock(&p->lock);
+		return 1;
+	}
+	pthread_mutex_unlock(&p->lock);
+	return 0;
 }
 
 void elrs_proto_set_priority(struct elrs_proto *p, uint32_t uid45, int priority)
@@ -2972,7 +3140,7 @@ int elrs_proto_links_json(struct elrs_proto *p, char *dst, size_t cap)
 		elrs_sb_printf(&isb,
 			       "%s{\"uid\":\"%02x%02x\",\"seed\":\"%08x\",\"version\":%d,\"rate\":\"%s\","
 			       "\"modem\":\"%s\",\"ota_proto\":\"%s\",\"state\":\"%s\",\"channel\":%d,\"rssi_dbm\":%.1f,"
-			       "\"snr_db\":%.1f,\"tlm_denom\":%d,\"gemini\":%s,\"armed\":%s,\"priority\":%d,"
+			       "\"snr_db\":%.1f,\"tlm_denom\":%d,\"gemini\":%s,\"iq_invert\":%s,\"armed\":%s,\"priority\":%d,"
 			       "\"packets\":%llu,\"tlm\":%llu,\"crsf\":%llu,\"mavlink\":%llu",
 			       first ? "" : ",", l->uid4, l->uid5, l->has_seed ? l->seed : 0u,
 			       l->version, elrs_rates[l->rate_id].name,
@@ -2982,6 +3150,7 @@ int elrs_proto_links_json(struct elrs_proto *p, char *dst, size_t cap)
 			       isfinite(l->last_rssi_dbm) ? (double)l->last_rssi_dbm : 0.0,
 			       isfinite(l->last_snr_db) ? (double)l->last_snr_db : 0.0,
 			       l->tlm_denom, l->gemini_mode ? "true" : "false",
+			       l->iq_invert ? "true" : "false",
 			       l->armed ? "true" : "false", l->priority,
 			       (unsigned long long)l->pkt_count, (unsigned long long)l->tlm_count,
 			       (unsigned long long)l->crsf_count, (unsigned long long)l->mavlink_count);

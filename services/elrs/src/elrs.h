@@ -111,7 +111,13 @@ struct elrs_ring_view {
 	const uint8_t *slices;
 	uint32_t n_slices, slots;
 	int final;
+	int dual_rx;			/* 1 = 2-path interleaved 128-bit beats (1024 time samples/slice/path) */
 };
+
+static inline int elrs_ring_slice_samples(const struct elrs_ring_view *v)
+{
+	return (v && v->dual_rx) ? (ELRS_SLICE_SAMPLES / 2) : ELRS_SLICE_SAMPLES;
+}
 
 static inline uint64_t elrs_ring_completed(const struct elrs_ring_view *v)
 {
@@ -170,12 +176,16 @@ int elrs_li_table_load(struct elrs_li_table *t, const char *path, char *err, siz
 
 /* ---- wideband burst detector (detect.c) ------------------------------------------------------- */
 
+#define ELRS_HOP_PROBE_TOP 3
+
 struct elrs_burst {
 	int channel;			/* 0..79 */
 	int alt;			/* secondary candidate channel, or -1 */
 	int hint;			/* ELRS_HINT_BOTH / FLRC / LORA */
 	int64_t first, last;		/* capture sample indices */
 	float power, floor;		/* channel mean burst power and noise floor (ADC^2 units) */
+	float p0, p1;			/* mean active-look power on path 0 / path 1 (dual-RX, ADC^2) */
+	float min_p0, min_p1;		/* min (or 2nd-min if >=8 looks) active power on path 0 / 1 */
 	float bw_khz;			/* estimated occupied -6 dB bandwidth in kHz */
 };
 
@@ -183,6 +193,7 @@ struct elrs_detect_cfg {
 	double fs, lo_hz;
 	float open_db, strong_db;
 	int filter_mhz;			/* analog passband filter width in MHz (0 = unclamped / fs) */
+	int dual_rx;			/* 1 = 2-path interleaved 128-bit beats (RX0 & RX1) */
 };
 
 struct elrs_detect;
@@ -192,8 +203,11 @@ struct elrs_detect *elrs_detect_new(const struct elrs_detect_cfg *cfg, elrs_burs
 void elrs_detect_free(struct elrs_detect *d);
 void elrs_detect_slice(struct elrs_detect *d, uint64_t seq, const uint32_t *words);
 void elrs_detect_dc(const struct elrs_detect *d, float *i, float *q);
+void elrs_detect_dc2(const struct elrs_detect *d, float *i0, float *q0, float *i1, float *q1);
 int elrs_detect_take_peak(struct elrs_detect *d);
 int elrs_detect_take_clips(struct elrs_detect *d);
+int elrs_detect_take_hot(struct elrs_detect *d);
+int elrs_detect_look_rate_hz(const struct elrs_detect *d);
 int elrs_detect_stride(const struct elrs_detect *d);
 void elrs_detect_reset(struct elrs_detect *d);
 float elrs_detect_floor(const struct elrs_detect *d, int ch);
@@ -201,8 +215,24 @@ uint64_t elrs_detect_images(const struct elrs_detect *d);
 void elrs_detect_set_burst_limits(struct elrs_detect *d, int max_looks, int quiet_looks);
 void elrs_detect_set_filter(struct elrs_detect *d, int filter_mhz);
 int elrs_detect_channel_usable(const struct elrs_detect *d, int ch);
+/* Weak-signal post-SYNC hop window accumulator (runs zero work unless armed). */
+void elrs_detect_arm_hop_probe(struct elrs_detect *d, int64_t first_sample, int64_t last_sample,
+			       uint64_t ch_mask_lo, uint32_t ch_mask_hi, float max_snr_lin);
+int elrs_detect_poll_hop_probe(struct elrs_detect *d, int top_ch[ELRS_HOP_PROBE_TOP], int *out_n,
+			       int64_t *out_first, int64_t *out_last);
+void elrs_detect_cancel_hop_probe(struct elrs_detect *d);
+/* Offline replay helper: score candidate channels across [first_sample, last_sample] directly from ring. */
+int elrs_detect_scan_hop_window(struct elrs_detect *d, const struct elrs_ring_view *v,
+				int64_t first_sample, int64_t last_sample,
+				uint64_t ch_mask_lo, uint32_t ch_mask_hi, float max_snr_lin,
+				int top_ch[ELRS_HOP_PROBE_TOP]);
 
 /* ---- on-demand DDC (ddc.c) -------------------------------------------------------------------- */
+
+/* Dual-RX path selection modes for elrs_ddc_extract_dual() / elrs_ddc_extract_mesh_dual(). */
+#define ELRS_DDC_MRC   0		/* coherent baseband MRC combining (paths 0 & 1) */
+#define ELRS_DDC_PATH0 1		/* single-path extraction of path 0 from dual-RX beats */
+#define ELRS_DDC_PATH1 2		/* single-path extraction of path 1 from dual-RX beats */
 
 struct elrs_ddc;
 
@@ -213,20 +243,38 @@ void elrs_ddc_free(struct elrs_ddc *d);
  * sample corresponding to out[0]. */
 int elrs_ddc_extract(struct elrs_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
 		     double out_fs, cf *out, int max_out, int64_t *out_start_sample);
+/* Dual-RX channel extraction: rx_mode = ELRS_DDC_MRC / PATH0 / PATH1. */
+int elrs_ddc_extract_dual(struct elrs_ddc *d, int channel, int64_t first, int64_t last, int rx_mode,
+			  float dc0_i, float dc0_q, float dc1_i, float dc1_q,
+			  double out_fs, cf *out, int max_out, int64_t *out_start_sample);
+/* Dual-RX uncombined baseband extraction: outputs both RX0 (`out0`) and RX1 (`out1`) at `out_fs` Hz
+ * from a single shared-pass ring read (for post-dechirp coherent LoRa MRC down to -14 dB SNR). */
+int elrs_ddc_extract_dual_iq(struct elrs_ddc *d, int channel, int64_t first, int64_t last,
+			     float dc0_i, float dc0_q, float dc1_i, float dc1_q,
+			     double out_fs, cf *out0, cf *out1, int max_out, int64_t *out_start_sample);
 /* Extract a Meshtastic 2.4 GHz burst with auto-centering in the 5 Msps passband and long-burst span. */
 int elrs_ddc_extract_mesh(struct elrs_ddc *d, int channel, int64_t first, int64_t last, float dc_i, float dc_q,
 			  double out_fs, double max_span_s, cf *out, int max_out,
 			  int64_t *out_start_sample, double *out_freq_hz);
+int elrs_ddc_extract_mesh_dual(struct elrs_ddc *d, int channel, int64_t first, int64_t last, int rx_mode,
+			       float dc0_i, float dc0_q, float dc1_i, float dc1_q,
+			       double out_fs, double max_span_s, cf *out, int max_out,
+			       int64_t *out_start_sample, double *out_freq_hz);
 int elrs_ddc_lapped(const struct elrs_ddc *d);
 int64_t elrs_ddc_converted(const struct elrs_ddc *d);
 
 /* ---- LoRa demodulator (lora.c) ---------------------------------------------------------------- */
+
+#define ELRS_IQ_AUTO 0			/* try normal IQ, fall back to inverted IQ if 0 clean pkts */
+#define ELRS_IQ_NORMAL 1		/* SX1280 LORA_IQ_NORMAL only */
+#define ELRS_IQ_INVERTED 2		/* SX1280 LORA_IQ_INVERTED only */
 
 struct elrs_lora_pkt {
 	uint8_t bytes[13];
 	int len;			/* 8 or 13 */
 	int rate_id;			/* ELRS_RATE_L500..ELRS_RATE_L50 */
 	int sf, cr;
+	int iq_invert;			/* 0 = LORA_IQ_NORMAL, 1 = LORA_IQ_INVERTED */
 	int fec_uncorr;			/* Hamming(8,4) double-bit uncorrectable codewords (0 = clean) */
 	int64_t sample_offset;		/* offset within the 1.625 Msps input buffer */
 	int64_t end_offset;		/* end of packet in 1.625 Msps input buffer */
@@ -240,7 +288,14 @@ struct elrs_lora_rx;
 struct elrs_lora_rx *elrs_lora_new(const struct elrs_li_table *li);
 void elrs_lora_free(struct elrs_lora_rx *rx);
 /* Demodulate up to `max_out` LoRa packets from 1.625 Msps baseband samples.
- * rate_mask: bitmask of (1 << rate_id); 0 means try all LoRa rates. */
+ * rate_mask: bitmask of (1 << rate_id); 0 means try all LoRa rates.
+ * iq_mode: ELRS_IQ_AUTO / ELRS_IQ_NORMAL / ELRS_IQ_INVERTED. */
+int elrs_lora_demod_ex(struct elrs_lora_rx *rx, const cf *samples, int n_samples, unsigned int rate_mask,
+		       int iq_mode, struct elrs_lora_pkt *out, int max_out);
+/* Dual-RX post-dechirp coherent MRC LoRa demodulator (operates on synchronized RX0 & RX1 1.625 Msps
+ * streams; delivers full +3.0 dB MRC gain above and below the noise floor down to -14 dB SNR). */
+int elrs_lora_demod_dual_ex(struct elrs_lora_rx *rx, const cf *s0, const cf *s1, int n_samples,
+			    unsigned int rate_mask, int iq_mode, struct elrs_lora_pkt *out, int max_out);
 int elrs_lora_demod(struct elrs_lora_rx *rx, const cf *samples, int n_samples, unsigned int rate_mask,
 		    struct elrs_lora_pkt *out, int max_out);
 
@@ -295,8 +350,21 @@ struct elrs_tlm_req {
 	int valid;
 	int channel;
 	int rate_id;
+	int iq_mode;			/* ELRS_IQ_AUTO / NORMAL / INVERTED */
 	int64_t first_sample;
 	int64_t last_sample;
+};
+
+/* Weak-signal post-SYNC hop acquisition probe request for LINK_DISCOVERING LoRa links. */
+struct elrs_disc_probe_req {
+	int valid;
+	int rate_id;
+	int iq_mode;			/* ELRS_IQ_NORMAL or ELRS_IQ_INVERTED */
+	int64_t first_sample;
+	int64_t last_sample;
+	uint64_t ch_mask_lo;		/* bitmask of candidate channels 0..63 */
+	uint32_t ch_mask_hi;		/* bitmask of candidate channels 64..79 */
+	float max_snr_lin;		/* clutter ceiling: last_snr_db + 12 dB (linear) */
 };
 
 struct elrs_proto;
@@ -332,11 +400,19 @@ int elrs_proto_should_decode_ex(struct elrs_proto *p, int channel, int64_t sampl
 int elrs_proto_match_locked(struct elrs_proto *p, int channel, int64_t sample,
 			    int *out_has_lora, int *out_has_flrc, unsigned int *out_lora_mask,
 			    int *out_any_locked);
+int elrs_proto_match_locked_ex(struct elrs_proto *p, int channel, int64_t sample,
+			       int *out_has_lora, int *out_has_flrc, unsigned int *out_lora_mask,
+			       int *out_iq_mode, int *out_any_locked);
 /* Collect currently known FLRC sync words for coherent correlation. */
 int elrs_proto_known_flrc_syncs(struct elrs_proto *p, uint32_t *dst, int max_dst);
 /* Emit due targeted hop windows for weak locked LoRa links (SNR < 5 dB, below FFT burst floor). */
 int elrs_proto_due_weak_hops(struct elrs_proto *p, int64_t now_sample, int tlm_only,
 			     struct elrs_tlm_req *out, int max_out);
+/* Request the next weak-signal post-SYNC hop probe window for a LINK_DISCOVERING LoRa link.
+ * If future_only != 0 (live mode), advances to a hop starting at/after now_sample;
+ * if future_only == 0 (offline replay), probes from hop +1 up to end_sample. */
+int elrs_proto_next_disc_probe(struct elrs_proto *p, int64_t now_sample, int64_t end_sample,
+			       int future_only, struct elrs_disc_probe_req *out);
 /* Control operations. */
 void elrs_proto_set_priority(struct elrs_proto *p, uint32_t uid45, int priority);
 void elrs_proto_clear(struct elrs_proto *p);
@@ -351,6 +427,7 @@ struct elrs_pipe_cfg {
 	double fs, lo_hz;
 	int filter_mhz;			/* analog passband filter width in MHz (0 = unclamped / fs) */
 	int workers;
+	int dual_rx;			/* 1 = 2-path interleaved beats with dual-RX coherent MRC */
 	int mode;			/* ELRS_MODE_ALL or ELRS_MODE_TLM */
 	int proto_mode;			/* ELRS_PROTO_ELRS / MESHTASTIC / BOTH */
 	int mesh_preset;		/* enum mesh_preset_id */
@@ -368,10 +445,11 @@ struct elrs_pipe_stats {
 	uint64_t slices, slices_lost;
 	uint64_t bursts, bursts_shed, bursts_dropped, bursts_lapped, images;
 	uint64_t lora_pkts, flrc_pkts, tlm_windows, sync_scans;
+	uint64_t ddc_fast, ddc_mrc;
 	uint64_t packets, links_locked, tlm_frames, crsf_frames, mavlink_frames;
 	uint64_t mesh_packets, mesh_text_msgs, mesh_positions, mesh_nodeinfos, mesh_telemetries;
 	uint64_t converted, located, clock_sets;
-	int active_links, rc_classified_links, queued, mode, proto_mode, mesh_preset, mesh_nodes, mesh_msgs;
+	int dual_rx, active_links, rc_classified_links, queued, mode, proto_mode, mesh_preset, mesh_nodes, mesh_msgs;
 	float floor_dbfs[ELRS_CHANNELS];
 };
 
@@ -386,6 +464,8 @@ void elrs_pipe_drain(struct elrs_pipe *p, uint64_t upto_seq);
 void elrs_pipe_stats(struct elrs_pipe *p, struct elrs_pipe_stats *out);
 int elrs_pipe_take_peak(struct elrs_pipe *p);
 int elrs_pipe_take_clips(struct elrs_pipe *p);
+int elrs_pipe_take_hot(struct elrs_pipe *p);
+int elrs_pipe_look_rate_hz(struct elrs_pipe *p);
 int elrs_pipe_fix(struct elrs_pipe *p, int64_t at, const struct gps_fix *fix);
 int64_t elrs_pipe_newest(struct elrs_pipe *p);
 void elrs_pipe_gain(struct elrs_pipe *p, int64_t at, float less_db);

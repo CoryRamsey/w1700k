@@ -51,22 +51,32 @@
 #define GAIN_AGC 1
 #define GAIN_FIXED 2
 #define CLIP 7800
-#define CLIP_LOOKS_STEP 200
-#define CLIP_LOOKS_QUIET 20
-#define QUIET_SECONDS 5
+#define GAIN_POLL_US 100000		/* 10 Hz auto-gain control loop (100 ms tick) */
+#define STATUS_TICKS 10			/* write status.json at ~1 Hz (every 10 ticks) */
+#define CLIP_STREAK_STEP 3		/* 300 ms of sustained >=15% clipping before stepping down */
+#define QUIET_TICKS 30			/* 3.0 s of low-clip ticks (leaky decay) before stepping up */
 #define GPS_AGAIN_S 2
 #define GPS_SILENT_NS 5000000000ull
 #define GPS_FRESH_NS 250000000ull
 
-/* Vendor forced-gain ladder, strongest first (identical to sniffer/src/main.c). */
-static const int ladder[][2] = { { 4, 9 }, { 3, 9 }, { 2, 9 }, { 1, 9 }, { 0, 9 }, { 0, 5 }, { 0, 0 } };
+/* LPF-first measured gain ladder (include/hw/mt7996/phy.h:136-138):
+ * Preserves LNA=4 noise figure through -8 dB before stepping LNA down, with finer 1.6-6.8 dB steps. */
+static const int ladder[][2] = {
+	{ 4, 9 }, { 4, 7 }, { 4, 5 }, { 3, 7 }, { 3, 5 },
+	{ 2, 7 }, { 2, 5 }, { 1, 5 }, { 0, 5 }, { 0, 0 },
+};
 #define RUNGS ((int)(sizeof(ladder) / sizeof(ladder[0])))
-static const float ladder_less_db[] = { 0.0f, 5.6f, 11.4f, 17.5f, 24.3f, 32.3f, ELRS_GAIN_UNKNOWN };
+static const float ladder_less_db[] = {
+	0.0f, 4.0f, 8.0f, 9.6f, 13.6f, 15.4f, 19.4f, 25.5f, 32.3f, ELRS_GAIN_UNKNOWN,
+};
+_Static_assert(sizeof(ladder) / sizeof(ladder[0]) == sizeof(ladder_less_db) / sizeof(ladder_less_db[0]),
+	       "ladder and ladder_less_db length mismatch");
 
 struct options {
 	const char *device, *replay, *write_path, *listen, *load, *eeprom, *status, *state, *gps, *gain_steps;
 	const char *li_table_path;
 	int port, ci16, gain_mode, lna, lpf, pump_cpu, filter_mhz, serve_clients, shed_given, drop_given;
+	int dual_rx_set;
 	int set_clock, gps_only;
 	long gps_baud;
 	struct elrs_pipe_cfg pipe;
@@ -248,10 +258,10 @@ static int usage(void)
 		"usage: w1700k-elrsd [--device DEV] [--listen ADDRESS] [--port N] [--rate 40|80|160] [--lo HZ]\n"
 		"       [--filter MHZ] [--gain auto|agc|LNA,LPF] [--mode all|tlm|elrs|meshtastic|both]\n"
 		"       [--mesh-preset AUTO|LONG_FAST|SHORT_FAST|SHORT_TURBO|LONG_MODERATE|MEDIUM_FAST] [--workers N]\n"
-		"       [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--shed-ms MS] [--drop-ms MS]\n"
+		"       [--dual-rx|--single-rx] [--noise-dbm DBM|none] [--cal DB] [--open-db DB] [--shed-ms MS] [--drop-ms MS]\n"
 		"       [--li-table FILE] [--pump-cpu N] [--gps PORT] [--gps-baud 115200|230400|460800|921600]\n"
 		"       [--set-clock] [--load COMMAND] [--eeprom FILE] [--status FILE] [--state FILE]\n"
-		"       w1700k-elrsd --replay FILE [--ci16] [--write FILE] [--serve-clients N] [--gps FILE]\n"
+		"       w1700k-elrsd --replay FILE [--dual-rx|--single-rx] [--ci16] [--write FILE] [--serve-clients N] [--gps FILE]\n"
 		"       [--gain-steps S:DB[,S:DB]...] [--rate ...] [--lo ...] [--mode all|tlm] [--li-table FILE]\n"
 		"       w1700k-elrsd --gps-only --gps PORT [--gps-baud N] [--set-clock]\n");
 	return 2;
@@ -314,6 +324,12 @@ static int parse(int argc, char **argv, struct options *o)
 
 		if (!strcmp(a, "--ci16")) {
 			o->ci16 = 1;
+		} else if (!strcmp(a, "--dual-rx")) {
+			o->pipe.dual_rx = 1;
+			o->dual_rx_set = 1;
+		} else if (!strcmp(a, "--single-rx")) {
+			o->pipe.dual_rx = 0;
+			o->dual_rx_set = 1;
 		} else if (!strcmp(a, "--verbose")) {
 			o->pipe.verbose = 1;
 		} else if (!strcmp(a, "--set-clock")) {
@@ -465,6 +481,12 @@ static int parse(int argc, char **argv, struct options *o)
 	}
 	if (o->gps_baud != 115200 && o->gps_baud != 230400 && o->gps_baud != 460800 && o->gps_baud != 921600) {
 		say("--gps-baud: 115200, 230400, 460800 or 921600");
+		return -1;
+	}
+	if (o->replay && !o->dual_rx_set)
+		o->pipe.dual_rx = 0;
+	if (o->replay && o->pipe.dual_rx && o->ci16) {
+		say("--dual-rx replay requires raw 14-bit beat format (cannot combine with --ci16)");
 		return -1;
 	}
 	if (!o->replay && o->gain_steps) {
@@ -698,11 +720,12 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       ",\"listening\":%s,"
 		       "\"sse_clients\":%d,\"http_requests\":%llu,\"bytes_sent\":%llu,"
 		       "\"mode\":\"%s\",\"proto_mode\":\"%s\",\"mesh_preset\":\"%s\","
-		       "\"rate_msps\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,"
+		       "\"rate_msps\":%d,\"lo_hz\":%.0f,\"filter_mhz\":%d,\"dual_rx\":%s,"
 		       "\"gain\":\"%s\",\"lna\":%d,\"lpf\":%d,\"noise_dbm\":%.1f,"
 		       "\"slices\":%llu,\"slices_lost\":%llu,\"bursts\":%llu,\"bursts_shed\":%llu,"
 		       "\"bursts_dropped\":%llu,\"bursts_lapped\":%llu,\"images\":%llu,\"lora_pkts\":%llu,\"flrc_pkts\":%llu,"
-		       "\"tlm_windows\":%llu,\"sync_scans\":%llu,\"packets\":%llu,\"links_locked\":%llu,\"active_links\":%d,\"rc_classified_links\":%d,"
+		       "\"tlm_windows\":%llu,\"sync_scans\":%llu,\"ddc_fast\":%llu,\"ddc_mrc\":%llu,"
+		       "\"packets\":%llu,\"links_locked\":%llu,\"active_links\":%d,\"rc_classified_links\":%d,"
 		       "\"tlm_frames\":%llu,\"crsf_frames\":%llu,\"mavlink_frames\":%llu,"
 		       "\"mesh_packets\":%llu,\"mesh_nodes\":%d,\"mesh_messages\":%d,"
 		       "\"events\":%llu,\"converted\":%llu,\"queued\":%d,"
@@ -711,6 +734,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       (unsigned long long)hs.requests, (unsigned long long)hs.bytes_sent,
 		       mode_s, proto_mode_str(pm), mesh_preset_name((enum mesh_preset_id)mp),
 		       (int)(app->o->pipe.fs / 1e6), app->o->pipe.lo_hz, filter_mhz,
+		       (p ? st.dual_rx : app->o->pipe.dual_rx) ? "true" : "false",
 		       gain_mode == GAIN_AGC ? "agc" : gain_mode == GAIN_AUTO ? "auto" : "fixed",
 		       eff_lna, eff_lpf, (double)app->o->pipe.noise_dbm,
 		       (unsigned long long)st.slices, (unsigned long long)st.slices_lost,
@@ -719,6 +743,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       (unsigned long long)st.images,
 		       (unsigned long long)st.lora_pkts, (unsigned long long)st.flrc_pkts,
 		       (unsigned long long)st.tlm_windows, (unsigned long long)st.sync_scans,
+		       (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc,
 		       (unsigned long long)st.packets,
 		       (unsigned long long)st.links_locked, st.active_links, st.rc_classified_links,
 		       (unsigned long long)st.tlm_frames, (unsigned long long)st.crsf_frames,
@@ -1404,6 +1429,7 @@ static int replay(struct app_ctx *app)
 	view.n_slices = (uint32_t)(n + slots + 65);
 	view.slots = slots;
 	view.final = 1;
+	view.dual_rx = cfg.dual_rx ? 1 : 0;
 	if (!o->shed_given)
 		cfg.shed_s = 1e9;
 	if (!o->drop_given)
@@ -1450,7 +1476,7 @@ static int replay(struct app_ctx *app)
 	clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_ended);
 
 	printf("{\"slices\":%llu,\"bursts\":%llu,\"bursts_shed\":%llu,\"bursts_dropped\":%llu,"
-	       "\"bursts_lapped\":%llu,\"images\":%llu,"
+	       "\"bursts_lapped\":%llu,\"images\":%llu,\"dual_rx\":%s,\"ddc_fast\":%llu,\"ddc_mrc\":%llu,"
 	       "\"lora_pkts\":%llu,\"flrc_pkts\":%llu,\"tlm_windows\":%llu,\"sync_scans\":%llu,\"packets\":%llu,"
 	       "\"links_locked\":%llu,\"active_links\":%d,\"rc_classified_links\":%d,\"tlm_frames\":%llu,\"crsf_frames\":%llu,"
 	       "\"mavlink_frames\":%llu,\"mesh_packets\":%llu,\"mesh_text_msgs\":%llu,"
@@ -1459,7 +1485,10 @@ static int replay(struct app_ctx *app)
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
 	       (unsigned long long)st.slices, (unsigned long long)st.bursts,
 	       (unsigned long long)st.bursts_shed, (unsigned long long)st.bursts_dropped,
-	       (unsigned long long)st.bursts_lapped, (unsigned long long)st.images, (unsigned long long)st.lora_pkts,
+	       (unsigned long long)st.bursts_lapped, (unsigned long long)st.images,
+	       st.dual_rx ? "true" : "false",
+	       (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc,
+	       (unsigned long long)st.lora_pkts,
 	       (unsigned long long)st.flrc_pkts, (unsigned long long)st.tlm_windows,
 	       (unsigned long long)st.sync_scans,
 	       (unsigned long long)st.packets, (unsigned long long)st.links_locked,
@@ -1470,7 +1499,7 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)st.mesh_nodeinfos, (unsigned long long)st.mesh_telemetries,
 	       (unsigned long long)atomic_load(&app->sink->events),
 	       (unsigned long long)st.converted, (unsigned long long)st.located,
-	       (double)n * ELRS_SLICE_SAMPLES / cfg.fs,
+	       (double)n * (double)elrs_ring_slice_samples(&view) / cfg.fs,
 	       (double)(ended.tv_sec - began.tv_sec) + (double)(ended.tv_nsec - began.tv_nsec) / 1e9,
 	       (double)(cpu_ended.tv_sec - cpu_began.tv_sec) + (double)(cpu_ended.tv_nsec - cpu_began.tv_nsec) / 1e9);
 
@@ -1632,7 +1661,11 @@ static void stream_stop(struct device *d, const struct radio_io *io, uint32_t re
 
 static int stream_start(struct device *d, const struct radio_io *io, uint32_t *req, struct radio_err *err)
 {
-	const uint32_t args[4] = { RADIO_PACKING_RAW };
+	const uint32_t args[4] = {
+		RADIO_PACKING_RAW,
+		d->view.dual_rx ? RADIO_STREAM_PATHS_TWO : RADIO_STREAM_PATHS_ONE,
+		0, 0,
+	};
 	uint32_t res = 0, word = 0;
 
 	if (radio_post(io, RADIO_OP_STREAM, args, req, err))
@@ -1953,9 +1986,11 @@ static int session(struct app_ctx *app)
 		set_error(app, "%s", err.text[0] ? err.text : "cannot map ring");
 		return 1;
 	}
+	d->view.dual_rx = cfg.dual_rx ? 1 : 0;
 
 	if (d->view.n_slices > d->view.slots + 64) {
-		double keeps = 0.8 * (double)(d->view.n_slices - d->view.slots - 64) * ELRS_SLICE_SAMPLES / cfg.fs;
+		double keeps = 0.8 * (double)(d->view.n_slices - d->view.slots - 64) *
+			       (double)elrs_ring_slice_samples(&d->view) / cfg.fs;
 
 		if (!o->drop_given || cfg.drop_s > keeps)
 			cfg.drop_s = keeps;
@@ -1985,8 +2020,9 @@ static int session(struct app_ctx *app)
 		}
 		streaming = 1;
 		{
+			const int slice_samples = elrs_ring_slice_samples(&d->view);
 			const uint64_t come = elrs_ring_completed(&d->view) - from;
-			const double since = (double)come * ELRS_SLICE_SAMPLES / cfg.fs;
+			const double since = (double)come * (double)slice_samples / cfg.fs;
 
 			if (elrs_pipe_start(p, from, wall_ns() - (since < 15.0 ? (uint64_t)llround(since * 1e9) : 0))) {
 				set_error(app, "cannot start pipeline threads");
@@ -2005,7 +2041,7 @@ static int session(struct app_ctx *app)
 							init_less = ladder_less_db[ri];
 				}
 				pthread_mutex_unlock(&app->lock);
-				elrs_pipe_gain(p, (int64_t)from * ELRS_SLICE_SAMPLES, init_less);
+				elrs_pipe_gain(p, (int64_t)from * slice_samples, init_less);
 			}
 		}
 		locator_stream(p);
@@ -2016,10 +2052,15 @@ static int session(struct app_ctx *app)
 		app->error[0] = '\0';
 		pthread_mutex_unlock(&app->lock);
 
+		int status_tick = 0;
+		int clip_streak = 0;
+
 		while (!stopping && !atomic_load(&d->done)) {
-			sleep(1);
+			usleep(GAIN_POLL_US);
 			int peak = elrs_pipe_take_peak(p);
 			int clips = elrs_pipe_take_clips(p);
+			(void)elrs_pipe_take_hot(p);
+			int rung_changed = 0;
 
 			/* Apply any pending control requests from /api/control. */
 			pthread_mutex_lock(&app->lock);
@@ -2072,6 +2113,7 @@ static int session(struct app_ctx *app)
 					if (!radio_gain(&io, ladder[0][0], ladder[0][1], &err)) {
 						rung = 0;
 						quiet = 0;
+						clip_streak = 0;
 						elrs_pipe_gain(p, elrs_pipe_newest(p), ladder_less_db[0]);
 						gain_ok = 1;
 					} else {
@@ -2095,17 +2137,39 @@ static int session(struct app_ctx *app)
 				}
 			} else if (cur_gm == GAIN_AUTO) {
 				int to = rung;
+				/* Wideband 160 MHz Wi-Fi immunity:
+				 * - Ambient Wi-Fi A-MPDUs clip intermittently (1..6% of looks) for 2..8 ms.
+				 * - A genuine saturating nearby TX clips continuously (>=15% of looks).
+				 * Require >=15% clip duty (~296 looks/100ms at 160 Msps) for 3 consecutive ticks
+				 * (300 ms) before stepping down; decouple step-up from HOT_LEVEL and use leaky
+				 * decay on quiet ticks so transient Wi-Fi packets never trap gain at -19 dB. */
+				int look_hz = elrs_pipe_look_rate_hz(p);
+				int clip_step = look_hz / 66;
+				int clip_up = look_hz / 1000;
 
-				quiet = clips < CLIP_LOOKS_QUIET ? quiet + 1 : 0;
-				if (peak >= CLIP && clips >= CLIP_LOOKS_STEP && rung + 1 < RUNGS)
+				if (clip_step < 16)
+					clip_step = 16;
+				if (clip_up < 2)
+					clip_up = 2;
+				if (peak >= CLIP && clips >= clip_step)
+					clip_streak++;
+				else
+					clip_streak = 0;
+				if (clips <= clip_up)
+					quiet++;
+				else
+					quiet = quiet > 2 ? quiet - 2 : 0;
+				if (clip_streak >= CLIP_STREAK_STEP && rung + 1 < RUNGS)
 					to = rung + 1;
-				else if (quiet >= QUIET_SECONDS && rung > 0)
+				else if (quiet >= QUIET_TICKS && rung > 0)
 					to = rung - 1;
 				if (to != rung) {
 					elrs_pipe_gain(p, elrs_pipe_newest(p), ladder_less_db[to]);
 					if (!radio_gain(&io, ladder[to][0], ladder[to][1], &err)) {
 						rung = to;
 						quiet = 0;
+						clip_streak = 0;
+						rung_changed = 1;
 					} else {
 						elrs_pipe_gain(p, elrs_pipe_newest(p), ladder_less_db[rung]);
 					}
@@ -2114,7 +2178,10 @@ static int session(struct app_ctx *app)
 			pthread_mutex_lock(&app->lock);
 			app->rung = rung;
 			pthread_mutex_unlock(&app->lock);
-			write_status(app);
+			if (++status_tick >= STATUS_TICKS || do_filter || do_gain || rung_changed) {
+				status_tick = 0;
+				write_status(app);
+			}
 			if (do_filter || do_gain)
 				publish_state(app, 1);
 		}
@@ -2165,6 +2232,7 @@ int main(int argc, char **argv)
 			.fs = ELRS_DEFAULT_FS,
 			.lo_hz = ELRS_DEFAULT_LO_HZ,
 			.workers = 3,
+			.dual_rx = 1,
 			.mode = ELRS_MODE_TLM,
 			.mesh_preset = MESH_PRESET_AUTO,
 			.have_noise = 1,

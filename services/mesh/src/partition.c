@@ -502,62 +502,33 @@ static void fill_fpv_slot(struct mesh_band_partition *p, int slot, int count)
 
 static void fill_elrs_slot(struct mesh_band_partition *p, int slot, int count)
 {
+	/* ELRS hops pseudo-randomly across all 80 1-MHz channels (2400.4..2479.4 MHz)
+	 * with sync channels at 2440.4/2441.4 MHz. Splitting nodes into narrow sub-bands
+	 * blinds non-center nodes to sync channels and breaks single-node FHSS lock.
+	 * Instead, run every node full-band at 160 MHz filter with staggered .9 MHz LOs
+	 * (between 1 MHz channels to avoid DC spurs) for spatial & DC-spur diversity. */
+	static const int div_lo_khz[3] = { 2437900, 2435900, 2443900 };
+	int idx = (count <= 1) ? 0 : (slot % 3);
+	int lo_khz = div_lo_khz[idx];
+
 	p->band_mask = MESH_BAND_2G4;
 	p->band_id = 0;
 	p->chan_start = -1;
 	p->chan_end = -1;
+	p->freq_start_mhz = 2400;
+	p->freq_end_mhz = 2480;
+	p->lo_khz = lo_khz;
+	p->lo_mhz = lo_khz / 1000;
+	p->filter_mhz = 160;
+	p->overlap_mhz = 0;
 
 	if (count <= 1) {
-		p->freq_start_mhz = 2400;
-		p->freq_end_mhz = 2484;
-		p->lo_mhz = 2438;
-		p->filter_mhz = 320;
-		p->overlap_mhz = 0;
 		snprintf(p->band_mode, sizeof(p->band_mode), "wide");
-		snprintf(p->label, sizeof(p->label), "2.4 GHz 2400-2483.5 MHz");
+		snprintf(p->label, sizeof(p->label), "2.4 GHz 2400-2480 MHz");
 		return;
 	}
-
-	if (count == 2) {
-		p->overlap_mhz = 4;
-		p->filter_mhz = 80;
-		if (slot == 0) {
-			p->freq_start_mhz = 2400;
-			p->freq_end_mhz = 2442;
-			p->lo_mhz = 2421;
-			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-low");
-			snprintf(p->label, sizeof(p->label), "2.4G low 2400-2442 MHz");
-		} else {
-			p->freq_start_mhz = 2438;
-			p->freq_end_mhz = 2484;
-			p->lo_mhz = 2461;
-			snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-high");
-			snprintf(p->label, sizeof(p->label), "2.4G high 2438-2483.5 MHz");
-		}
-		return;
-	}
-
-	int total_span = 84;
-	int s = 2400 + (total_span * slot) / count;
-	int e = 2400 + (total_span * (slot + 1)) / count;
-
-	if (slot > 0)
-		s -= 2;
-	if (slot < count - 1)
-		e += 2;
-	if (s < 2400)
-		s = 2400;
-	if (e > 2484)
-		e = 2484;
-	int span = e - s;
-
-	p->freq_start_mhz = s;
-	p->freq_end_mhz = e;
-	p->lo_mhz = (s + e + 1) / 2;
-	p->filter_mhz = (span <= 40) ? 40 : 80;
-	p->overlap_mhz = 4;
-	snprintf(p->band_mode, sizeof(p->band_mode), "2.4g-sub");
-	snprintf(p->label, sizeof(p->label), "2.4G %d-%d MHz", s, e);
+	snprintf(p->band_mode, sizeof(p->band_mode), "elrs-div");
+	snprintf(p->label, sizeof(p->label), "2.4G full-band div %.1f MHz", (double)lo_khz / 1000.0);
 }
 
 static void fill_auracast_ism_slot(struct mesh_band_partition *p, int slot, int count, int is_auracast)

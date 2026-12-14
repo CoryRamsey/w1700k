@@ -25,25 +25,28 @@
 #include "rc_classifier.h"
 
 #define QUEUE_CAP 4096
+#define HI_QUEUE_CAP 64
 #define FIXES_CAP 64
 #define THREAD_STACK_BYTES (1u << 20)
-#define WORK_BUF_SAMPLES 65536		/* ~40 ms at 1.625 Msps, ~25 ms at 2.6 Msps */
+#define WORK_BUF_SAMPLES 98304		/* ~60.5 ms at 1.625 Msps, ~37.8 ms at 2.6 Msps */
 #define MESH_BUF_MAX_SAMPLES 524288	/* up to ~320 ms at 1.625 Msps or ~640 ms at 0.8125 Msps */
 #define MESH_MAX_LOOKS 9000		/* ~460 ms max burst for SF11 LONG_MODERATE */
 #define MESH_QUIET_LOOKS 24		/* ~1.2 ms quiet gap so off-grid chirps stay intact */
 #define MAX_PKTS_PER_BURST 8
-#define SYNC_SCAN_WIN_S 0.032		/* 32 ms coherent LoRa scan window (~52k samples @ 1.625 Msps) */
-#define SYNC_SCAN_PERIOD_S 0.320	/* 10% duty cycle alternating sync ch 40 (v4) and ch 41 (v3) */
-#define SYNC_SCAN_MAX_QUEUE 8		/* skip blind scan if worker queue is busy */
-#define WEAK_HOP_CHECK_S 0.002		/* check weak locked links' due hop windows every ~2 ms */
+#define SYNC_SCAN_WIN_S 0.048		/* 48 ms coherent LoRa scan window (~78k samples @ 1.625 Msps) */
+#define SYNC_SCAN_PERIOD_S 0.173	/* coprime 173 ms period (~13.9%/ch duty, zero L500 640 ms aliasing) */
+#define SYNC_SCAN_MAX_HI_QUEUE 4	/* gate only on hi-priority queue, never starved by clutter queue */
+#define WEAK_HOP_CHECK_S 0.002		/* check weak locked/discovering links every ~2 ms */
 
 struct elrs_job {
 	struct elrs_burst b;
 	float dc_i, dc_q;
+	float dc1_i, dc1_q;
 	int is_tlm_win;			/* 1: targeted follow-up telemetry or weak-hop window */
 	int is_sync_scan;		/* 1: duty-cycled coherent below-noise-floor sync channel scan */
 	int is_gemini_pair;		/* 1: had simultaneous partner on (ch+40)%80 (uplink Gemini TX) */
 	int tlm_rate_id;
+	int iq_mode;			/* ELRS_IQ_AUTO / NORMAL / INVERTED */
 };
 
 #define RECENT_CAP 16
@@ -63,6 +66,7 @@ struct elrs_worker {
 	struct elrs_flrc_rx *flrc;
 	struct mesh_rx *mesh;
 	cf *buf;
+	cf *buf1;			/* path-1 baseband buffer (allocated only when view.dual_rx) */
 	cf *mesh_buf;
 	int mesh_buf_cap;
 	int id;
@@ -89,6 +93,8 @@ struct elrs_pipe {
 	struct elrs_worker *workers;
 	struct elrs_job queue[QUEUE_CAP];
 	unsigned int head, tail;
+	struct elrs_job hi_queue[HI_QUEUE_CAP];
+	unsigned int hi_head, hi_tail;
 	pthread_mutex_t lock;
 	pthread_cond_t ready, idle;
 	int busy;
@@ -100,6 +106,7 @@ struct elrs_pipe {
 	_Atomic uint64_t epoch_ns, next_seq;
 	_Atomic uint64_t n_slices_gap, n_bursts, n_bursts_shed, n_bursts_dropped, n_bursts_lapped;
 	_Atomic uint64_t n_lora_pkts, n_flrc_pkts, n_tlm_windows, n_sync_scans, n_converted, n_located, n_clock_sets;
+	_Atomic uint64_t n_ddc_fast, n_ddc_mrc;
 	pthread_mutex_t fix_lock;
 	struct elrs_located fixes[FIXES_CAP];
 	unsigned int n_fixes;
@@ -117,11 +124,13 @@ struct elrs_pipe {
 
 static void gains_met(struct elrs_pipe *p, uint64_t seq)
 {
+	const int64_t at_sample = (int64_t)seq * elrs_ring_slice_samples(&p->view);
+
 	pthread_mutex_lock(&p->gain_lock);
 	while (p->n_gains_met < p->n_gains) {
 		const struct elrs_gain_step *g = &p->gains[p->n_gains_met % ELRS_GAINS];
 
-		if (g->at > (int64_t)seq * ELRS_SLICE_SAMPLES)
+		if (g->at > at_sample)
 			break;
 		if (p->less_db == 0.0f && g->less_db != 0.0f) {
 			for (int ch = 0; ch < ELRS_CHANNELS; ch++)
@@ -155,7 +164,7 @@ static float gain_at(struct elrs_pipe *p, int64_t sample, int channel, float *to
 
 static uint64_t stream_ns(const struct elrs_pipe *p, int64_t sample)
 {
-	double since = (double)(sample - (int64_t)p->from_seq * ELRS_SLICE_SAMPLES) / p->cfg.fs;
+	double since = (double)(sample - (int64_t)p->from_seq * elrs_ring_slice_samples(&p->view)) / p->cfg.fs;
 
 	return since > 0.0 ? (uint64_t)llround(since * 1e9) : 0;
 }
@@ -181,14 +190,14 @@ static int located(struct elrs_pipe *p, int64_t sample, struct gps_fix *out)
 	return found;
 }
 
-static void enqueue_job(struct elrs_pipe *p, const struct elrs_job *job)
+static void enqueue_hi_job(struct elrs_pipe *p, const struct elrs_job *job)
 {
 	pthread_mutex_lock(&p->lock);
-	if (p->tail - p->head >= QUEUE_CAP) {
-		p->head++;
-		atomic_fetch_add(&p->n_bursts_dropped, 1);
+	if (p->hi_tail - p->hi_head >= HI_QUEUE_CAP) {
+		p->hi_head++;
+		atomic_fetch_add(&p->n_bursts_shed, 1);
 	}
-	p->queue[p->tail++ % QUEUE_CAP] = *job;
+	p->hi_queue[p->hi_tail++ % HI_QUEUE_CAP] = *job;
 	pthread_cond_signal(&p->ready);
 	pthread_mutex_unlock(&p->lock);
 }
@@ -244,12 +253,15 @@ static void maybe_schedule_tlm(struct elrs_pipe *p, const struct elrs_job *orig,
 		},
 		.dc_i = orig->dc_i,
 		.dc_q = orig->dc_q,
+		.dc1_i = orig->dc1_i,
+		.dc1_q = orig->dc1_q,
 		.is_tlm_win = 1,
 		.tlm_rate_id = req->rate_id,
+		.iq_mode = req->iq_mode,
 	};
 
 	atomic_fetch_add(&p->n_tlm_windows, 1);
-	enqueue_job(p, &follow);
+	enqueue_hi_job(p, &follow);
 }
 
 static double mesh_preset_min_dur_s(const struct mesh_preset_spec *sp)
@@ -301,10 +313,35 @@ static int mesh_decim2_halfband_inplace(cf *buf, int n)
 	return out_n;
 }
 
+/* Pick dual-RX extraction mode from per-path burst SNR:
+ * - >= +18 dB (63.1x floor) mean AND >= +14 dB (25.1x floor) min on the stronger chain:
+ *   single-path fast path (avoids 2x DDC/FFT on high-SNR Wi-Fi/BLE clutter while giving
+ *   full +3 dB MRC to all moderate/weak LoRa, FLRC, and Meshtastic bursts). */
+static inline int burst_rx_mode(const struct elrs_pipe *p, const struct elrs_burst *b)
+{
+	if (!p->view.dual_rx)
+		return ELRS_DDC_PATH0;
+	if (b->floor > 0.0f) {
+		const float avg_thr = 63.1f * b->floor;
+		const float min_thr = 25.1f * b->floor;
+		int ok0 = (b->p0 >= avg_thr && b->min_p0 >= min_thr);
+		int ok1 = (b->p1 >= avg_thr && b->min_p1 >= min_thr);
+
+		if (ok0 && ok1)
+			return b->p0 >= b->p1 ? ELRS_DDC_PATH0 : ELRS_DDC_PATH1;
+		if (ok0)
+			return ELRS_DDC_PATH0;
+		if (ok1)
+			return ELRS_DDC_PATH1;
+	}
+	return ELRS_DDC_MRC;
+}
+
 static void work(struct elrs_worker *w, const struct elrs_job *job)
 {
 	struct elrs_pipe *p = w->p;
-	double behind = (double)((int64_t)elrs_ring_completed(&p->view) * ELRS_SLICE_SAMPLES - job->b.first) /
+	const int slice_samples = elrs_ring_slice_samples(&p->view);
+	double behind = (double)((int64_t)elrs_ring_completed(&p->view) * slice_samples - job->b.first) /
 			p->cfg.fs;
 
 	if (behind > p->cfg.drop_s) {
@@ -318,18 +355,33 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	if (job->is_sync_scan && !want_elrs)
 		return;
 	if (job->is_sync_scan) {
-		if (!p->view.final && behind > 0.05)
+		if (!p->view.final && behind > 0.25)
 			return;
 		atomic_fetch_add(&p->n_sync_scans, 1);
 	}
 	int user_tlm = (atomic_load(&p->mode) == ELRS_MODE_TLM);
 	int auto_shed = (behind > p->cfg.shed_s);
-	int locked_has_lora = 0, locked_has_flrc = 0, any_locked = 0;
+	int locked_has_lora = 0, locked_has_flrc = 0, any_locked = 0, locked_iq_mode = ELRS_IQ_AUTO;
 	unsigned int locked_lora_mask = 0;
 	int on_locked = want_elrs && (!job->is_tlm_win && !job->is_sync_scan) &&
-			elrs_proto_match_locked(p->proto, job->b.channel, job->b.first,
-						&locked_has_lora, &locked_has_flrc,
-						&locked_lora_mask, &any_locked);
+			elrs_proto_match_locked_ex(p->proto, job->b.channel, job->b.first,
+						   &locked_has_lora, &locked_has_flrc,
+						   &locked_lora_mask, &locked_iq_mode, &any_locked);
+	int is_sync_ch = (job->b.channel == ELRS_SYNC_CH || job->b.channel == ELRS_SYNC_CH_V3);
+	double dur_us = (double)(job->b.last - job->b.first) / p->cfg.fs * 1e6;
+
+	/* Discovery-mode live clutter shedding (when any_locked == 0):
+	 * Preserve replay determinism (!view.final), sync channels 40/41, sync scans, and targeted
+	 * weak/TLM windows, while shedding low-priority short BLE/Wi-Fi clutter under lag so
+	 * external-antenna nodes never saturate CPU or drop bursts. */
+	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && !any_locked && !is_sync_ch &&
+	    !p->view.final && p->cfg.shed_s > 0.0) {
+		if ((behind > 0.040 && (job->b.hint == ELRS_HINT_FLRC || dur_us < 1100.0)) ||
+		    behind > 0.080 || auto_shed) {
+			atomic_fetch_add(&p->n_bursts_shed, 1);
+			return;
+		}
+	}
 
 	/* Under auto-shedding (workers behind due to 2.4 GHz clutter), shed non-locked clutter bursts
 	 * FIRST (in both all and tlm modes) so locked links' telemetry/MAVLink streams never lose
@@ -339,7 +391,7 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	 *   - shed 100% of non-locked non-sync clutter when lag > 50 ms
 	 *   - shed 75% (keep 1-in-4 for blind RC-only discovery) when lag > 15 ms, freeing 1+ core. */
 	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && any_locked && !on_locked &&
-	    job->b.channel != ELRS_SYNC_CH && job->b.channel != ELRS_SYNC_CH_V3) {
+	    !is_sync_ch) {
 		int shed_clutter = 0;
 
 		if (auto_shed)
@@ -371,6 +423,7 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	int try_flrc = want_elrs && (job->b.hint == ELRS_HINT_FLRC || job->b.hint == ELRS_HINT_BOTH);
 	int try_lora = want_elrs && (job->b.hint == ELRS_HINT_LORA || job->b.hint == ELRS_HINT_BOTH);
 	unsigned int lora_mask = 0;
+	int lora_iq_mode = ELRS_IQ_AUTO;
 
 	if (!want_elrs) {
 		try_lora = 0;
@@ -379,6 +432,7 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 		try_lora = 1;
 		try_flrc = 0;
 		lora_mask = 0;
+		lora_iq_mode = ELRS_IQ_AUTO;
 	} else if (job->is_tlm_win) {
 		if (elrs_rates[job->tlm_rate_id].modem == ELRS_MODEM_FLRC) {
 			try_flrc = 1;
@@ -387,28 +441,62 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 			try_flrc = 0;
 			try_lora = 1;
 			lora_mask = 1u << job->tlm_rate_id;
+			lora_iq_mode = job->iq_mode;
 		}
 	} else if (on_locked) {
-		/* Fast-path for locked links: use the exact known modem & LoRa rate(s) first, skipping
-		 * redundant SF scans and FLRC extraction on known LoRa hops (and vice versa). */
+		/* Fast-path for locked links: use the exact known modem, LoRa rate(s), & IQ polarity. */
 		try_lora = locked_has_lora;
 		try_flrc = locked_has_flrc;
 		lora_mask = locked_lora_mask;
+		lora_iq_mode = locked_iq_mode;
 	} else if (want_mesh && user_tlm &&
 		   !elrs_proto_should_decode_ex(p->proto, job->b.channel, job->b.first, 1, job->is_gemini_pair)) {
 		try_lora = 0;
 		try_flrc = 0;
+	} else {
+		/* Inverted-IQ CPU guard: always run both polarities on sync ch 40/41 and un-shed LoRa
+		 * duration bursts (>= 1100 us) while workers are keeping up (<= 15 ms behind); avoid
+		 * doubling CPU on short or lagging non-sync clutter bursts. */
+		if (is_sync_ch || (dur_us >= 1100.0 && (p->view.final || behind <= 0.015)))
+			lora_iq_mode = ELRS_IQ_AUTO;
+		else
+			lora_iq_mode = ELRS_IQ_NORMAL;
 	}
 
 	int got_any = 0;
 	int got_lora_chirp = 0;
 	int got_flrc_valid = 0;
 	int got_mesh = 0;
+	const int dual_rx = p->view.dual_rx ? 1 : 0;
+	const int rx_mode = !dual_rx ? ELRS_DDC_PATH0
+			  : (job->is_sync_scan || job->is_tlm_win) ? ELRS_DDC_MRC
+								    : burst_rx_mode(p, &job->b);
+	int ddc_counted = 0;
 
 	if (try_lora) {
 		int64_t out_start = 0;
-		int n = elrs_ddc_extract(w->ddc, job->b.channel, job->b.first, job->b.last,
-					 job->dc_i, job->dc_q, ELRS_LORA_FS_HZ, w->buf, WORK_BUF_SAMPLES, &out_start);
+		int n;
+
+		if (dual_rx) {
+			if (rx_mode == ELRS_DDC_MRC && w->buf1) {
+				atomic_fetch_add(&p->n_ddc_mrc, 1);
+				ddc_counted = 1;
+				n = elrs_ddc_extract_dual_iq(w->ddc, job->b.channel, job->b.first, job->b.last,
+							     job->dc_i, job->dc_q, job->dc1_i, job->dc1_q,
+							     ELRS_LORA_FS_HZ, w->buf, w->buf1,
+							     WORK_BUF_SAMPLES, &out_start);
+			} else {
+				atomic_fetch_add(&p->n_ddc_fast, 1);
+				ddc_counted = 1;
+				n = elrs_ddc_extract_dual(w->ddc, job->b.channel, job->b.first, job->b.last, rx_mode,
+							  job->dc_i, job->dc_q, job->dc1_i, job->dc1_q,
+							  ELRS_LORA_FS_HZ, w->buf, WORK_BUF_SAMPLES, &out_start);
+			}
+		} else {
+			n = elrs_ddc_extract(w->ddc, job->b.channel, job->b.first, job->b.last,
+					     job->dc_i, job->dc_q, ELRS_LORA_FS_HZ, w->buf, WORK_BUF_SAMPLES,
+					     &out_start);
+		}
 
 		atomic_fetch_add(&p->n_converted, (uint64_t)elrs_ddc_converted(w->ddc));
 		if (elrs_ddc_lapped(w->ddc)) {
@@ -417,7 +505,11 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 		}
 		if (n > 0) {
 			struct elrs_lora_pkt pkts[MAX_PKTS_PER_BURST];
-			int np = elrs_lora_demod(w->lora, w->buf, n, lora_mask, pkts, MAX_PKTS_PER_BURST);
+			int np = (dual_rx && rx_mode == ELRS_DDC_MRC && w->buf1)
+					 ? elrs_lora_demod_dual_ex(w->lora, w->buf, w->buf1, n, lora_mask,
+								   lora_iq_mode, pkts, MAX_PKTS_PER_BURST)
+					 : elrs_lora_demod_ex(w->lora, w->buf, n, lora_mask, lora_iq_mode,
+							      pkts, MAX_PKTS_PER_BURST);
 
 			for (int i = 0; i < np; i++) {
 				struct elrs_rx_meta m;
@@ -434,7 +526,10 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 				/* Only schedule follow-up if the burst didn't already cover the downlink window. */
 				if (treq.valid && i + 1 == np && treq.last_sample > job->b.last)
 					maybe_schedule_tlm(p, job, &treq);
-				got_any = 1;
+				/* Do NOT block FLRC fallback on ELRS_HINT_BOTH bursts when LoRa only produced
+				 * uncorrectable FEC candidates (which proto.c discards during discovery). */
+				if (pkts[i].fec_uncorr == 0 || on_locked)
+					got_any = 1;
 				got_lora_chirp = 1;
 			}
 		}
@@ -442,8 +537,24 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 
 	if (try_flrc && !got_any) {
 		int64_t out_start = 0;
-		int n = elrs_ddc_extract(w->ddc, job->b.channel, job->b.first, job->b.last,
-					 job->dc_i, job->dc_q, ELRS_FLRC_FS_HZ, w->buf, WORK_BUF_SAMPLES, &out_start);
+		int n;
+
+		if (dual_rx) {
+			if (!ddc_counted) {
+				if (rx_mode == ELRS_DDC_MRC)
+					atomic_fetch_add(&p->n_ddc_mrc, 1);
+				else
+					atomic_fetch_add(&p->n_ddc_fast, 1);
+				ddc_counted = 1;
+			}
+			n = elrs_ddc_extract_dual(w->ddc, job->b.channel, job->b.first, job->b.last, rx_mode,
+						  job->dc_i, job->dc_q, job->dc1_i, job->dc1_q,
+						  ELRS_FLRC_FS_HZ, w->buf, WORK_BUF_SAMPLES, &out_start);
+		} else {
+			n = elrs_ddc_extract(w->ddc, job->b.channel, job->b.first, job->b.last,
+					     job->dc_i, job->dc_q, ELRS_FLRC_FS_HZ, w->buf, WORK_BUF_SAMPLES,
+					     &out_start);
+		}
 
 		atomic_fetch_add(&p->n_converted, (uint64_t)elrs_ddc_converted(w->ddc));
 		if (elrs_ddc_lapped(w->ddc)) {
@@ -526,10 +637,18 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 				if (w->mesh && w->mesh_buf && w->mesh_buf_cap >= 4096) {
 					int64_t out_start = 0;
 					double freq_hz = elrs_channel_hz(job->b.channel);
-					int n = elrs_ddc_extract_mesh(w->ddc, job->b.channel, job->b.first, job->b.last,
-								      job->dc_i, job->dc_q, init_fs, max_span_s,
-								      w->mesh_buf, w->mesh_buf_cap, &out_start,
-								      &freq_hz);
+					int n = dual_rx
+						? elrs_ddc_extract_mesh_dual(w->ddc, job->b.channel, job->b.first,
+									     job->b.last, rx_mode,
+									     job->dc_i, job->dc_q,
+									     job->dc1_i, job->dc1_q,
+									     init_fs, max_span_s,
+									     w->mesh_buf, w->mesh_buf_cap,
+									     &out_start, &freq_hz)
+						: elrs_ddc_extract_mesh(w->ddc, job->b.channel, job->b.first,
+									job->b.last, job->dc_i, job->dc_q,
+									init_fs, max_span_s, w->mesh_buf,
+									w->mesh_buf_cap, &out_start, &freq_hz);
 
 					atomic_fetch_add(&p->n_converted, (uint64_t)elrs_ddc_converted(w->ddc));
 					if (elrs_ddc_lapped(w->ddc)) {
@@ -593,11 +712,20 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 									w->mesh_buf_cap = MESH_BUF_MAX_SAMPLES;
 								}
 							}
-							int n_lf = elrs_ddc_extract_mesh(
-								w->ddc, job->b.channel, job->b.first, job->b.last,
-								job->dc_i, job->dc_q, 1625000.0,
-								mesh_presets[MESH_PRESET_LONG_FAST].max_toa_s + 0.05,
-								w->mesh_buf, w->mesh_buf_cap, &out_start, &freq_hz);
+							int n_lf = dual_rx
+								? elrs_ddc_extract_mesh_dual(
+									w->ddc, job->b.channel, job->b.first,
+									job->b.last, rx_mode, job->dc_i, job->dc_q,
+									job->dc1_i, job->dc1_q, 1625000.0,
+									mesh_presets[MESH_PRESET_LONG_FAST].max_toa_s + 0.05,
+									w->mesh_buf, w->mesh_buf_cap,
+									&out_start, &freq_hz)
+								: elrs_ddc_extract_mesh(
+									w->ddc, job->b.channel, job->b.first,
+									job->b.last, job->dc_i, job->dc_q, 1625000.0,
+									mesh_presets[MESH_PRESET_LONG_FAST].max_toa_s + 0.05,
+									w->mesh_buf, w->mesh_buf_cap,
+									&out_start, &freq_hz);
 							if (!elrs_ddc_lapped(w->ddc) && n_lf > 0) {
 								np = mesh_rx_demod(w->mesh, MESH_PRESET_LONG_FAST,
 										   w->mesh_buf, n_lf, mpkts, 4);
@@ -652,10 +780,19 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 				if (w->mesh && w->mesh_buf && w->mesh_buf_cap >= 4096) {
 					int64_t out_start = 0;
 					double freq_hz = elrs_channel_hz(job->b.channel);
-					int n = elrs_ddc_extract_mesh(w->ddc, job->b.channel, job->b.first, job->b.last,
-								      job->dc_i, job->dc_q, sp->sample_rate_hz,
-								      sp->max_toa_s + 0.05, w->mesh_buf, w->mesh_buf_cap,
-								      &out_start, &freq_hz);
+					int n = dual_rx
+						? elrs_ddc_extract_mesh_dual(w->ddc, job->b.channel, job->b.first,
+									     job->b.last, rx_mode,
+									     job->dc_i, job->dc_q,
+									     job->dc1_i, job->dc1_q,
+									     sp->sample_rate_hz,
+									     sp->max_toa_s + 0.05, w->mesh_buf,
+									     w->mesh_buf_cap, &out_start, &freq_hz)
+						: elrs_ddc_extract_mesh(w->ddc, job->b.channel, job->b.first,
+									job->b.last, job->dc_i, job->dc_q,
+									sp->sample_rate_hz, sp->max_toa_s + 0.05,
+									w->mesh_buf, w->mesh_buf_cap, &out_start,
+									&freq_hz);
 
 					atomic_fetch_add(&p->n_converted, (uint64_t)elrs_ddc_converted(w->ddc));
 					if (elrs_ddc_lapped(w->ddc)) {
@@ -734,13 +871,16 @@ static void *worker_main(void *arg)
 		struct elrs_job job;
 
 		pthread_mutex_lock(&p->lock);
-		while (p->head == p->tail && !atomic_load(&p->stopping))
+		while (p->hi_head == p->hi_tail && p->head == p->tail && !atomic_load(&p->stopping))
 			pthread_cond_wait(&p->ready, &p->lock);
-		if (p->head == p->tail) {
+		if (p->hi_head != p->hi_tail) {
+			job = p->hi_queue[p->hi_head++ % HI_QUEUE_CAP];
+		} else if (p->head != p->tail) {
+			job = p->queue[p->head++ % QUEUE_CAP];
+		} else {
 			pthread_mutex_unlock(&p->lock);
 			return NULL;
 		}
-		job = p->queue[p->head++ % QUEUE_CAP];
 		p->busy++;
 		pthread_mutex_unlock(&p->lock);
 
@@ -760,7 +900,7 @@ static void on_burst(void *ctx, const struct elrs_burst *b)
 	const int64_t gem_tol = (int64_t)(0.0008 * p->cfg.fs);
 	int partner_ch = elrs_gemini_ch(b->channel);
 
-	elrs_detect_dc(p->det, &job.dc_i, &job.dc_q);
+	elrs_detect_dc2(p->det, &job.dc_i, &job.dc_q, &job.dc1_i, &job.dc1_q);
 	atomic_fetch_add(&p->n_bursts, 1);
 
 	/* Deduplicate simultaneous Gemini TX pairs (identical bursts on ch and (ch+40)%80) once
@@ -784,6 +924,8 @@ static void on_burst(void *ctx, const struct elrs_burst *b)
 				q->b = *b;
 				q->dc_i = job.dc_i;
 				q->dc_q = job.dc_q;
+				q->dc1_i = job.dc1_i;
+				q->dc1_q = job.dc1_q;
 			}
 		}
 		pthread_mutex_unlock(&p->lock);
@@ -793,6 +935,18 @@ static void on_burst(void *ctx, const struct elrs_burst *b)
 	}
 
 	pthread_mutex_lock(&p->lock);
+	unsigned int qlen = p->tail - p->head;
+	if (!p->view.final && p->cfg.shed_s > 0.0 &&
+	    atomic_load_explicit(&p->proto_mode, memory_order_relaxed) == ELRS_PROTO_ELRS &&
+	    b->channel != ELRS_SYNC_CH && b->channel != ELRS_SYNC_CH_V3 &&
+	    ((qlen >= 64u && b->hint == ELRS_HINT_FLRC) || qlen >= 128u)) {
+		pthread_mutex_unlock(&p->lock);
+		if (!elrs_proto_match_locked(p->proto, b->channel, b->first, NULL, NULL, NULL, NULL)) {
+			atomic_fetch_add(&p->n_bursts_shed, 1);
+			return;
+		}
+		pthread_mutex_lock(&p->lock);
+	}
 	if (p->tail - p->head >= QUEUE_CAP) {
 		p->head++;
 		atomic_fetch_add(&p->n_bursts_dropped, 1);
@@ -815,13 +969,14 @@ static void on_burst(void *ctx, const struct elrs_burst *b)
 static void *detector_main(void *arg)
 {
 	struct elrs_pipe *p = arg;
+	const int slice_samples = elrs_ring_slice_samples(&p->view);
 	const uint64_t stride = (uint64_t)elrs_detect_stride(p->det);
 	const uint64_t safe_keep = p->view.n_slices > p->view.slots + 64
 				       ? (uint64_t)(p->view.n_slices - p->view.slots - 64)
 				       : 0;
-	const uint64_t sync_win_slices = (uint64_t)llround(SYNC_SCAN_WIN_S * p->cfg.fs / (double)ELRS_SLICE_SAMPLES);
-	const uint64_t sync_step_slices = (uint64_t)llround(SYNC_SCAN_PERIOD_S * p->cfg.fs / (double)ELRS_SLICE_SAMPLES);
-	const uint64_t weak_step_slices = (uint64_t)llround(WEAK_HOP_CHECK_S * p->cfg.fs / (double)ELRS_SLICE_SAMPLES);
+	const uint64_t sync_win_slices = (uint64_t)llround(SYNC_SCAN_WIN_S * p->cfg.fs / (double)slice_samples);
+	const uint64_t sync_step_slices = (uint64_t)llround(SYNC_SCAN_PERIOD_S * p->cfg.fs / (double)slice_samples);
+	const uint64_t weak_step_slices = (uint64_t)llround(WEAK_HOP_CHECK_S * p->cfg.fs / (double)slice_samples);
 	uint64_t seq = atomic_load(&p->from_seq);
 	uint64_t start_seq = seq;
 
@@ -831,6 +986,9 @@ static void *detector_main(void *arg)
 	uint64_t next_sync_seq = seq + sync_win_slices;
 	uint64_t next_weak_seq = seq + (weak_step_slices > 0 ? weak_step_slices : 1);
 	int sync_toggle = 0;
+	int sync_scans_queued = 0;
+	int disc_probe_armed = 0;
+	struct elrs_disc_probe_req cur_disc_probe = { 0 };
 
 	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -10);
 	while (!atomic_load_explicit(&p->stopping, memory_order_relaxed)) {
@@ -857,6 +1015,8 @@ static void *detector_main(void *arg)
 					jump = seq + stride;
 				atomic_fetch_add(&p->n_slices_gap, jump - seq);
 				elrs_detect_slice(p->det, seq, NULL);
+				elrs_detect_cancel_hop_probe(p->det);
+				disc_probe_armed = 0;
 				seq = jump;
 				next_sync_seq = seq + sync_win_slices;
 				next_weak_seq = seq + (weak_step_slices > 0 ? weak_step_slices : 1);
@@ -878,19 +1038,63 @@ static void *detector_main(void *arg)
 			seq += stride;
 			atomic_store_explicit(&p->next_seq, seq < limit ? seq : limit, memory_order_relaxed);
 
-			/* Duty-cycled coherent LoRa scan on sync channels 40 (v4) & 41 (v3) to catch
-			 * distant below-noise-floor (-5 to -10 dB SNR) transmitters invisible to FFT power. */
+			/* Poll completed live weak-link post-SYNC hop probe and enqueue top-3 channels. */
+			if (disc_probe_armed) {
+				int top_ch[ELRS_HOP_PROBE_TOP];
+				int n_top = 0;
+				int64_t pf = 0, pl = 0;
+
+				if (elrs_detect_poll_hop_probe(p->det, top_ch, &n_top, &pf, &pl)) {
+					disc_probe_armed = 0;
+					int64_t pre_s = (int64_t)llround(1.0e-3 * p->cfg.fs);
+					int64_t post_s = (int64_t)llround(1.5e-3 * p->cfg.fs);
+					int64_t min_s = (int64_t)start_seq * slice_samples;
+					int64_t f_s = pf > min_s + pre_s ? pf - pre_s : min_s;
+					int64_t l_s = pl + post_s;
+					float dci = 0.0f, dcq = 0.0f, dc1i = 0.0f, dc1q = 0.0f;
+
+					elrs_detect_dc2(p->det, &dci, &dcq, &dc1i, &dc1q);
+					for (int ti = 0; ti < n_top; ti++) {
+						struct elrs_job pjob = {
+							.b = {
+								.channel = top_ch[ti],
+								.alt = -1,
+								.hint = ELRS_HINT_LORA,
+								.first = f_s,
+								.last = l_s,
+								.floor = elrs_detect_floor(p->det, top_ch[ti]),
+							},
+							.dc_i = dci,
+							.dc_q = dcq,
+							.dc1_i = dc1i,
+							.dc1_q = dc1q,
+							.is_tlm_win = 1,
+							.tlm_rate_id = cur_disc_probe.rate_id,
+							.iq_mode = cur_disc_probe.iq_mode,
+						};
+
+						enqueue_hi_job(p, &pjob);
+					}
+				}
+			}
+
+			/* Non-starved coprime coherent LoRa scan on usable sync channels 40 (v4) & 41 (v3)
+			 * to catch distant below-noise-floor (-5 to -13 dB SNR) transmitters invisible to FFT. */
 			if (sync_win_slices > 0 && seq >= next_sync_seq) {
 				if (!p->view.final && p->rc)
-					rc_clf_expire(p->rc, (double)seq * (double)ELRS_SLICE_SAMPLES / p->cfg.fs * 1e6);
-				int ch = (sync_toggle++ & 1) ? ELRS_SYNC_CH_V3 : ELRS_SYNC_CH;
+					rc_clf_expire(p->rc, (double)seq * (double)slice_samples / p->cfg.fs * 1e6);
+				int ch0 = (sync_toggle++ & 1) ? ELRS_SYNC_CH_V3 : ELRS_SYNC_CH;
+				int ch1 = (ch0 == ELRS_SYNC_CH) ? ELRS_SYNC_CH_V3 : ELRS_SYNC_CH;
+				int ch = elrs_detect_channel_usable(p->det, ch0) ? ch0
+					 : elrs_detect_channel_usable(p->det, ch1) ? ch1
+										   : -1;
 
 				next_sync_seq = seq + sync_step_slices;
-				if (fabs(elrs_channel_hz(ch) - p->cfg.lo_hz) + 0.5e6 <= 0.45 * p->cfg.fs) {
+				if (ch >= 0) {
 					pthread_mutex_lock(&p->lock);
-					unsigned int qlen = p->tail - p->head;
+					unsigned int hi_qlen = p->hi_tail - p->hi_head;
 					pthread_mutex_unlock(&p->lock);
-					if (qlen < SYNC_SCAN_MAX_QUEUE) {
+					if (hi_qlen < SYNC_SCAN_MAX_HI_QUEUE) {
 						uint64_t s0 = seq > sync_win_slices ? seq - sync_win_slices : start_seq;
 
 						if (s0 < start_seq)
@@ -900,37 +1104,51 @@ static void *detector_main(void *arg)
 								.channel = ch,
 								.alt = -1,
 								.hint = ELRS_HINT_LORA,
-								.first = (int64_t)s0 * ELRS_SLICE_SAMPLES,
-								.last = (int64_t)seq * ELRS_SLICE_SAMPLES,
+								.first = (int64_t)s0 * slice_samples,
+								.last = (int64_t)seq * slice_samples,
 								.floor = elrs_detect_floor(p->det, ch),
 							},
 							.is_sync_scan = 1,
+							.iq_mode = ELRS_IQ_AUTO,
 						};
 
-						elrs_detect_dc(p->det, &sjob.dc_i, &sjob.dc_q);
-						enqueue_job(p, &sjob);
+						elrs_detect_dc2(p->det, &sjob.dc_i, &sjob.dc_q,
+								&sjob.dc1_i, &sjob.dc1_q);
+						enqueue_hi_job(p, &sjob);
+						sync_scans_queued++;
 					}
 				}
 			}
 
-			/* Targeted hop-window tracking for weak locked LoRa links (SNR < 5 dB). */
+			/* Targeted hop-window tracking for weak locked & post-SYNC discovering LoRa links. */
 			if (weak_step_slices > 0 && seq >= next_weak_seq) {
+				int64_t now_s = (int64_t)seq * slice_samples;
+
 				next_weak_seq = seq + weak_step_slices;
+				if (!disc_probe_armed && !p->view.final &&
+				    elrs_proto_next_disc_probe(p->proto, now_s, 0, 1, &cur_disc_probe)) {
+					elrs_detect_arm_hop_probe(p->det, cur_disc_probe.first_sample,
+								  cur_disc_probe.last_sample,
+								  cur_disc_probe.ch_mask_lo,
+								  cur_disc_probe.ch_mask_hi,
+								  cur_disc_probe.max_snr_lin);
+					disc_probe_armed = 1;
+				}
 				pthread_mutex_lock(&p->lock);
-				unsigned int qlen = p->tail - p->head;
+				unsigned int hi_qlen = p->hi_tail - p->hi_head;
 				pthread_mutex_unlock(&p->lock);
-				if (qlen < 16) {
+				if (hi_qlen < 16) {
 					struct elrs_tlm_req wreqs[4];
-					int nw = elrs_proto_due_weak_hops(p->proto, (int64_t)seq * ELRS_SLICE_SAMPLES,
+					int nw = elrs_proto_due_weak_hops(p->proto, now_s,
 									  atomic_load(&p->mode) == ELRS_MODE_TLM,
 									  wreqs, 4);
 
 					for (int wi = 0; wi < nw; wi++) {
 						int ch = wreqs[wi].channel;
 
-						if (fabs(elrs_channel_hz(ch) - p->cfg.lo_hz) + 0.5e6 > 0.45 * p->cfg.fs)
+						if (!elrs_detect_channel_usable(p->det, ch))
 							continue;
-						int64_t min_s = (int64_t)start_seq * ELRS_SLICE_SAMPLES;
+						int64_t min_s = (int64_t)start_seq * slice_samples;
 						int64_t f_s = wreqs[wi].first_sample > min_s ? wreqs[wi].first_sample
 											     : min_s;
 						struct elrs_job wjob = {
@@ -944,10 +1162,12 @@ static void *detector_main(void *arg)
 							},
 							.is_tlm_win = 1,
 							.tlm_rate_id = wreqs[wi].rate_id,
+							.iq_mode = wreqs[wi].iq_mode,
 						};
 
-						elrs_detect_dc(p->det, &wjob.dc_i, &wjob.dc_q);
-						enqueue_job(p, &wjob);
+						elrs_detect_dc2(p->det, &wjob.dc_i, &wjob.dc_q,
+								&wjob.dc1_i, &wjob.dc1_q);
+						enqueue_hi_job(p, &wjob);
 					}
 				}
 			}
@@ -957,15 +1177,97 @@ static void *detector_main(void *arg)
 	if (!atomic_load(&p->stopping))
 		elrs_detect_slice(p->det, seq, NULL);
 	/* In offline replay (view.final), detector_main scans faster than worker lock completion:
-	 * drain queued bursts once so any newly-locked weak/fading LoRa link gets its scheduled hops. */
+	 * 1. If the recording was shorter than sync_win_slices so no periodic sync_scan fired yet,
+	 *    enqueue a final coherent scan on usable sync channels (40/41) covering the recording.
+	 * 2. Drain initial bursts + sync_scans so any weak SYNC link enters LINK_DISCOVERING.
+	 * 3. Run post-SYNC weak-hop acquisition passes so cold-start negative-SNR links lock!
+	 * 4. Run weak-hop tracking for any locked weak/fading LoRa links across the recording. */
 	if (p->view.final && !atomic_load(&p->stopping) && weak_step_slices > 0) {
+		int64_t end_s = (int64_t)seq * slice_samples;
+		int64_t step_s = (int64_t)weak_step_slices * slice_samples;
+		int64_t min_s = (int64_t)start_seq * slice_samples;
+		int64_t pre_s = (int64_t)llround(1.0e-3 * p->cfg.fs);
+		int64_t post_s = (int64_t)llround(1.5e-3 * p->cfg.fs);
+
+		if (sync_win_slices > 0 && sync_scans_queued == 0 && seq > start_seq) {
+			static const int sync_chs[2] = { ELRS_SYNC_CH, ELRS_SYNC_CH_V3 };
+			uint64_t s0 = seq > sync_win_slices ? seq - sync_win_slices : start_seq;
+
+			if (s0 < start_seq)
+				s0 = start_seq;
+			for (int ci = 0; ci < 2; ci++) {
+				int ch = sync_chs[ci];
+
+				if (!elrs_detect_channel_usable(p->det, ch))
+					continue;
+				struct elrs_job sjob = {
+					.b = {
+						.channel = ch,
+						.alt = -1,
+						.hint = ELRS_HINT_LORA,
+						.first = (int64_t)s0 * slice_samples,
+						.last = end_s,
+						.floor = elrs_detect_floor(p->det, ch),
+					},
+					.is_sync_scan = 1,
+					.iq_mode = ELRS_IQ_AUTO,
+				};
+
+				elrs_detect_dc2(p->det, &sjob.dc_i, &sjob.dc_q, &sjob.dc1_i, &sjob.dc1_q);
+				enqueue_hi_job(p, &sjob);
+			}
+		}
+
+		for (int iter = 0; iter < 12 && !atomic_load(&p->stopping); iter++) {
+			pthread_mutex_lock(&p->lock);
+			while ((p->head != p->tail || p->hi_head != p->hi_tail || p->busy > 0) &&
+			       !atomic_load(&p->stopping))
+				pthread_cond_wait(&p->idle, &p->lock);
+			pthread_mutex_unlock(&p->lock);
+
+			struct elrs_disc_probe_req dreq = { 0 };
+
+			if (!elrs_proto_next_disc_probe(p->proto, min_s, end_s, 0, &dreq))
+				break;
+			int top_ch[ELRS_HOP_PROBE_TOP];
+			int n_top = elrs_detect_scan_hop_window(p->det, &p->view, dreq.first_sample, dreq.last_sample,
+								dreq.ch_mask_lo, dreq.ch_mask_hi, dreq.max_snr_lin,
+								top_ch);
+			int64_t f_s = dreq.first_sample > min_s + pre_s ? dreq.first_sample - pre_s : min_s;
+			int64_t l_s = dreq.last_sample + post_s;
+			float dci = 0.0f, dcq = 0.0f, dc1i = 0.0f, dc1q = 0.0f;
+
+			if (l_s > end_s)
+				l_s = end_s;
+			elrs_detect_dc2(p->det, &dci, &dcq, &dc1i, &dc1q);
+			for (int ti = 0; ti < n_top; ti++) {
+				struct elrs_job pjob = {
+					.b = {
+						.channel = top_ch[ti],
+						.alt = -1,
+						.hint = ELRS_HINT_LORA,
+						.first = f_s,
+						.last = l_s,
+						.floor = elrs_detect_floor(p->det, top_ch[ti]),
+					},
+					.dc_i = dci,
+					.dc_q = dcq,
+					.dc1_i = dc1i,
+					.dc1_q = dc1q,
+					.is_tlm_win = 1,
+					.tlm_rate_id = dreq.rate_id,
+					.iq_mode = dreq.iq_mode,
+				};
+
+				enqueue_hi_job(p, &pjob);
+			}
+		}
+
 		pthread_mutex_lock(&p->lock);
-		while ((p->head != p->tail || p->busy > 0) && !atomic_load(&p->stopping))
+		while ((p->head != p->tail || p->hi_head != p->hi_tail || p->busy > 0) &&
+		       !atomic_load(&p->stopping))
 			pthread_cond_wait(&p->idle, &p->lock);
 		pthread_mutex_unlock(&p->lock);
-		int64_t end_s = (int64_t)seq * ELRS_SLICE_SAMPLES;
-		int64_t step_s = (int64_t)weak_step_slices * ELRS_SLICE_SAMPLES;
-		int64_t min_s = (int64_t)start_seq * ELRS_SLICE_SAMPLES;
 
 		for (int64_t ws = min_s + step_s; ws <= end_s && !atomic_load(&p->stopping); ws += step_s) {
 			struct elrs_tlm_req wreqs[4];
@@ -975,7 +1277,7 @@ static void *detector_main(void *arg)
 			for (int wi = 0; wi < nw; wi++) {
 				int ch = wreqs[wi].channel;
 
-				if (fabs(elrs_channel_hz(ch) - p->cfg.lo_hz) + 0.5e6 > 0.45 * p->cfg.fs)
+				if (!elrs_detect_channel_usable(p->det, ch))
 					continue;
 				int64_t f_s = wreqs[wi].first_sample > min_s ? wreqs[wi].first_sample : min_s;
 				struct elrs_job wjob = {
@@ -989,10 +1291,11 @@ static void *detector_main(void *arg)
 					},
 					.is_tlm_win = 1,
 					.tlm_rate_id = wreqs[wi].rate_id,
+					.iq_mode = wreqs[wi].iq_mode,
 				};
 
-				elrs_detect_dc(p->det, &wjob.dc_i, &wjob.dc_q);
-				enqueue_job(p, &wjob);
+				elrs_detect_dc2(p->det, &wjob.dc_i, &wjob.dc_q, &wjob.dc1_i, &wjob.dc1_q);
+				enqueue_hi_job(p, &wjob);
 			}
 		}
 	}
@@ -1009,7 +1312,7 @@ struct elrs_pipe *elrs_pipe_new(const struct elrs_pipe_cfg *cfg, const struct el
 	struct elrs_pipe *p = calloc(1, sizeof(*p));
 	struct elrs_detect_cfg dcfg = {
 		.fs = cfg->fs, .lo_hz = cfg->lo_hz, .open_db = cfg->open_db, .strong_db = cfg->strong_db,
-		.filter_mhz = cfg->filter_mhz
+		.filter_mhz = cfg->filter_mhz, .dual_rx = (view && view->dual_rx) ? 1 : 0,
 	};
 
 	if (!p)
@@ -1033,10 +1336,14 @@ struct elrs_pipe *elrs_pipe_new(const struct elrs_pipe_cfg *cfg, const struct el
 		elrs_pipe_free(p);
 		return NULL;
 	}
-	if (cfg->proto_mode == ELRS_PROTO_MESHTASTIC)
-		elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS, MESH_QUIET_LOOKS);
-	else if (cfg->proto_mode == ELRS_PROTO_BOTH)
-		elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS, 2);
+	{
+		int div = p->view.dual_rx ? 2 : 1;
+
+		if (cfg->proto_mode == ELRS_PROTO_MESHTASTIC)
+			elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS / div, MESH_QUIET_LOOKS / div);
+		else if (cfg->proto_mode == ELRS_PROTO_BOTH)
+			elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS / div, 2);
+	}
 	for (int i = 0; i < cfg->workers; i++) {
 		struct elrs_worker *w = &p->workers[i];
 
@@ -1046,7 +1353,9 @@ struct elrs_pipe *elrs_pipe_new(const struct elrs_pipe_cfg *cfg, const struct el
 		w->lora = elrs_lora_new(&cfg->li);
 		w->flrc = elrs_flrc_new(&cfg->li);
 		w->buf = malloc(WORK_BUF_SAMPLES * sizeof(cf));
-		if (!w->ddc || !w->lora || !w->flrc || !w->buf) {
+		if (p->view.dual_rx)
+			w->buf1 = malloc(WORK_BUF_SAMPLES * sizeof(cf));
+		if (!w->ddc || !w->lora || !w->flrc || !w->buf || (p->view.dual_rx && !w->buf1)) {
 			elrs_pipe_free(p);
 			return NULL;
 		}
@@ -1067,6 +1376,7 @@ void elrs_pipe_free(struct elrs_pipe *p)
 			elrs_flrc_free(p->workers[i].flrc);
 			mesh_rx_free(p->workers[i].mesh);
 			free(p->workers[i].buf);
+			free(p->workers[i].buf1);
 			free(p->workers[i].mesh_buf);
 		}
 		free(p->workers);
@@ -1090,6 +1400,7 @@ static void halt_workers(struct elrs_pipe *p, int workers, int join_detector)
 		pthread_join(p->detector, NULL);
 	pthread_mutex_lock(&p->lock);
 	p->head = p->tail;
+	p->hi_head = p->hi_tail;
 	pthread_cond_broadcast(&p->ready);
 	pthread_mutex_unlock(&p->lock);
 	for (int i = 0; i < workers; i++)
@@ -1103,6 +1414,7 @@ int elrs_pipe_start(struct elrs_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 		return -1;
 	pthread_mutex_lock(&p->lock);
 	p->head = p->tail = 0;
+	p->hi_head = p->hi_tail = 0;
 	p->busy = 0;
 	pthread_mutex_unlock(&p->lock);
 	memset(p->recent, 0, sizeof(p->recent));
@@ -1163,7 +1475,7 @@ void elrs_pipe_drain(struct elrs_pipe *p, uint64_t upto_seq)
 		atomic_store(&p->drain_upto, upto_seq);
 	pthread_join(p->detector, NULL);
 	pthread_mutex_lock(&p->lock);
-	while (p->head != p->tail || p->busy > 0)
+	while (p->head != p->tail || p->hi_head != p->hi_tail || p->busy > 0)
 		pthread_cond_wait(&p->idle, &p->lock);
 	atomic_store(&p->stopping, 1);
 	pthread_cond_broadcast(&p->ready);
@@ -1191,6 +1503,9 @@ void elrs_pipe_stats(struct elrs_pipe *p, struct elrs_pipe_stats *out)
 	out->flrc_pkts = atomic_load(&p->n_flrc_pkts);
 	out->tlm_windows = atomic_load(&p->n_tlm_windows);
 	out->sync_scans = atomic_load(&p->n_sync_scans);
+	out->ddc_fast = atomic_load(&p->n_ddc_fast);
+	out->ddc_mrc = atomic_load(&p->n_ddc_mrc);
+	out->dual_rx = p->view.dual_rx ? 1 : 0;
 	out->converted = atomic_load(&p->n_converted);
 	out->located = atomic_load(&p->n_located);
 	out->clock_sets = atomic_load(&p->n_clock_sets);
@@ -1211,7 +1526,7 @@ void elrs_pipe_stats(struct elrs_pipe *p, struct elrs_pipe_stats *out)
 			  &out->crsf_frames, &out->mavlink_frames, &out->active_links);
 	out->rc_classified_links = p->rc ? rc_clf_active_count(p->rc) : 0;
 	pthread_mutex_lock(&p->lock);
-	out->queued = (int)(p->tail - p->head);
+	out->queued = (int)((p->tail - p->head) + (p->hi_tail - p->hi_head));
 	pthread_mutex_unlock(&p->lock);
 
 	const float full = 8192.0f * 8192.0f;
@@ -1230,6 +1545,16 @@ int elrs_pipe_take_peak(struct elrs_pipe *p)
 int elrs_pipe_take_clips(struct elrs_pipe *p)
 {
 	return elrs_detect_take_clips(p->det);
+}
+
+int elrs_pipe_take_hot(struct elrs_pipe *p)
+{
+	return elrs_detect_take_hot(p->det);
+}
+
+int elrs_pipe_look_rate_hz(struct elrs_pipe *p)
+{
+	return elrs_detect_look_rate_hz(p->det);
 }
 
 int elrs_pipe_fix(struct elrs_pipe *p, int64_t at, const struct gps_fix *fix)
@@ -1262,7 +1587,7 @@ int elrs_pipe_fix(struct elrs_pipe *p, int64_t at, const struct gps_fix *fix)
 
 int64_t elrs_pipe_newest(struct elrs_pipe *p)
 {
-	return (int64_t)elrs_ring_completed(&p->view) * ELRS_SLICE_SAMPLES;
+	return (int64_t)elrs_ring_completed(&p->view) * elrs_ring_slice_samples(&p->view);
 }
 
 void elrs_pipe_gain(struct elrs_pipe *p, int64_t at, float less_db)
@@ -1296,12 +1621,14 @@ void elrs_pipe_set_proto_mode(struct elrs_pipe *p, int proto_mode)
 	if (proto_mode < ELRS_PROTO_ELRS || proto_mode > ELRS_PROTO_BOTH)
 		return;
 	atomic_store(&p->proto_mode, proto_mode);
+	int div = p->view.dual_rx ? 2 : 1;
+
 	if (proto_mode == ELRS_PROTO_MESHTASTIC)
-		elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS, MESH_QUIET_LOOKS);
+		elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS / div, MESH_QUIET_LOOKS / div);
 	else if (proto_mode == ELRS_PROTO_BOTH)
-		elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS, 2);
+		elrs_detect_set_burst_limits(p->det, MESH_MAX_LOOKS / div, 2);
 	else
-		elrs_detect_set_burst_limits(p->det, 600, 2);
+		elrs_detect_set_burst_limits(p->det, 600 / div, 2);
 }
 
 void elrs_pipe_set_mesh_preset(struct elrs_pipe *p, int preset)

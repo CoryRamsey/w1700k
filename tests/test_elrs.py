@@ -483,6 +483,73 @@ class WidebandScene:
         return Path(path)
 
 
+class DualWidebandScene:
+    """160 Msps dual-RX wideband capture packed in MT7996 128-bit beats:
+    [p0(2k), p0(2k+1), p1(2k), p1(2k+1)], 1024 time samples/slice per path (8192 B/slice)."""
+
+    def __init__(self, seconds, fs=FS_HZ, lo_hz=LO_HZ, noise_rms0=16.0, noise_rms1=16.0, seed=29):
+        slice_samp = SLICE_SAMPLES // 2
+        n_slices = int(np.ceil(seconds * fs / slice_samp))
+        self.n_samples = n_slices * slice_samp
+        self.fs = fs
+        self.lo_hz = lo_hz
+        self.noise_rms0 = noise_rms0
+        self.noise_rms1 = noise_rms1
+        rng = np.random.default_rng(seed)
+        s0 = noise_rms0 / np.sqrt(2.0)
+        s1 = noise_rms1 / np.sqrt(2.0)
+        self.iq0 = (rng.normal(0.0, s0, self.n_samples) +
+                    1j * rng.normal(0.0, s0, self.n_samples)).astype(np.complex64)
+        self.iq1 = (rng.normal(0.0, s1, self.n_samples) +
+                    1j * rng.normal(0.0, s1, self.n_samples)).astype(np.complex64)
+
+    def add(self, wave, wave_fs, channel, at_s, snr0_db=20.0, snr1_db=20.0,
+            phase1_deg=0.0, cfo_hz=0.0):
+        n_out = int(round(len(wave) * self.fs / wave_fs))
+        start = int(round(at_s * self.fs))
+        if start < 0 or start + n_out > self.n_samples:
+            raise ValueError(f'burst at {at_s}s exceeds dual scene length')
+        src_pos = np.arange(n_out, dtype=np.float64) * (wave_fs / self.fs)
+        idx = np.floor(src_pos).astype(np.int64)
+        frac = (src_pos - idx).astype(np.float32)
+        idx1 = np.minimum(idx + 1, len(wave) - 1)
+        up = wave[idx] * (1.0 - frac) + wave[idx1] * frac
+
+        cur_pwr = float(np.mean(np.abs(up) ** 2))
+        off_hz = (elrs_channel_hz(channel) - self.lo_hz) + cfo_hz
+        t = (start + np.arange(n_out, dtype=np.float64)) / self.fs
+        carrier = np.exp(2j * np.pi * off_hz * t).astype(np.complex64)
+        sig = up * carrier
+
+        if snr0_db is not None:
+            in_ch0 = (self.noise_rms0 ** 2) * (937500.0 / self.fs)
+            g0 = np.sqrt(in_ch0 * (10.0 ** (snr0_db / 10.0)) / max(cur_pwr, 1e-12))
+            self.iq0[start:start + n_out] += sig * np.float32(g0)
+        if snr1_db is not None:
+            in_ch1 = (self.noise_rms1 ** 2) * (937500.0 / self.fs)
+            g1 = np.sqrt(in_ch1 * (10.0 ** (snr1_db / 10.0)) / max(cur_pwr, 1e-12))
+            rot = np.complex64(np.exp(1j * np.deg2rad(phase1_deg)))
+            self.iq1[start:start + n_out] += sig * (np.float32(g1) * rot)
+
+    def write(self, path, dc0=24.0 - 15.0j, dc1=-19.0 + 27.0j):
+        x0 = self.iq0 + np.complex64(dc0)
+        x1 = self.iq1 + np.complex64(dc1)
+        vi0 = np.clip(np.round(x0.real), -8192, 8191).astype(np.int32)
+        vq0 = np.clip(np.round(x0.imag), -8192, 8191).astype(np.int32)
+        vi1 = np.clip(np.round(x1.real), -8192, 8191).astype(np.int32)
+        vq1 = np.clip(np.round(x1.imag), -8192, 8191).astype(np.int32)
+        w0 = (((vi0 & 0x3FFF) << 16) | (vq0 & 0x3FFF)).astype('<u4')
+        w1 = (((vi1 & 0x3FFF) << 16) | (vq1 & 0x3FFF)).astype('<u4')
+        n_beats = self.n_samples // 2
+        beats = np.empty((n_beats, 4), dtype='<u4')
+        beats[:, 0] = w0[0::2]
+        beats[:, 1] = w0[1::2]
+        beats[:, 2] = w1[0::2]
+        beats[:, 3] = w1[1::2]
+        beats.tofile(path)
+        return Path(path)
+
+
 # ---- C build helpers for tests ----------------------------------------------------------------
 
 _tmp_dir = None
@@ -609,6 +676,69 @@ int main(int argc, char **argv) {
         raise AssertionError(f'proto_check compile failed:\n{res.stderr}')
     _built['proto_check'] = str(out)
     return _built['proto_check']
+
+
+def build_lora_dual_harness():
+    """Compile a small C test harness for elrs_lora_demod_dual_ex / elrs_lora_demod_ex with ASan/UBSan."""
+    if 'lora_dual_check' in _built:
+        return _built['lora_dual_check']
+    src = _out_dir() / 'lora_dual_check.c'
+    src.write_text(r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "elrs.h"
+
+int main(int argc, char **argv) {
+    if (argc < 5) return 2;
+    int dual = atoi(argv[1]);
+    unsigned int mask = (unsigned int)strtoul(argv[2], NULL, 0);
+    int iq_mode = atoi(argv[3]);
+    FILE *f = fopen(argv[4], "rb");
+    if (!f) return 3;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    int n_cf = (int)(sz / (long)sizeof(cf));
+    cf *buf = malloc((size_t)sz);
+    if (!buf || (long)fread(buf, 1, (size_t)sz, f) != sz) {
+        fclose(f);
+        free(buf);
+        return 4;
+    }
+    fclose(f);
+    struct elrs_lora_rx *rx = elrs_lora_new(NULL);
+    struct elrs_lora_pkt pkts[8];
+    int np;
+    if (dual) {
+        int half = n_cf / 2;
+        np = elrs_lora_demod_dual_ex(rx, buf, buf + half, half, mask, iq_mode, pkts, 8);
+    } else {
+        np = elrs_lora_demod_ex(rx, buf, n_cf, mask, iq_mode, pkts, 8);
+    }
+    printf("%d", np);
+    for (int i = 0; i < np; i++) {
+        printf(" %d:%d:%d:%.2f:", pkts[i].rate_id, pkts[i].iq_invert, pkts[i].fec_uncorr, pkts[i].snr_db);
+        for (int j = 0; j < pkts[i].len; j++)
+            printf("%02x", pkts[i].bytes[j]);
+    }
+    putchar('\n');
+    elrs_lora_free(rx);
+    free(buf);
+    return 0;
+}
+''')
+    out = _out_dir() / 'lora_dual_check'
+    cmd = [*CC, '-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
+           '-fsanitize=undefined,address', '-fno-sanitize-recover=all',
+           f'-I{ELRS / "src"}', f'-I{ROOT / "services/common/src"}',
+           str(src), str(ELRS / 'src/lora.c'), str(ELRS / 'src/proto.c'),
+           '-lm', '-pthread', '-o', str(out)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode:
+        raise AssertionError(f'lora_dual_check compile failed:\n{res.stderr}')
+    _built['lora_dual_check'] = str(out)
+    return _built['lora_dual_check']
 
 
 # ---- Unit tests: FHSS, CRC14 affine solver, 32k/128k seed lock --------------------------------
@@ -1750,6 +1880,309 @@ class ReplayEndToEndTest(unittest.TestCase):
         self.assertEqual(locks_v[0]['seed'], f'{seed:08x}')
         self.assertEqual(locks_v[0]['phase'], phase)
 
+    def test_inverted_iq_lora_v3_and_v4_discovery_lock_and_downlink(self):
+        """Real ExpressLRS transmitters invert LoRa IQ whenever (UID[5] & 1) == 1 (50% of all links).
+        Verify independent complex-conjugated (np.conj) SX1280 LORA_IQ_INVERTED waveforms discover,
+        FHSS-lock with iq_invert=True, and decode inverted-IQ telemetry downlink for both v3 & v4."""
+        # Part A: ELRS 3.x L500 with odd UID[5] (0x47 -> LORA_IQ_INVERTED) + inverted CRSF downlink
+        uid3 = [0xAA, 0xBB, 0x24, 0x68, 0x13, 0x47]
+        self.assertEqual(uid3[5] & 1, 1)
+        seed3 = elrs_uid_seed(uid3, 3)
+        seq3 = elrs_fhss_generate(seed3, version=3)
+        phase3 = 11
+        scene3 = WidebandScene(0.085, seed=1501)
+
+        for i in range(20):
+            ch = seq3[(phase3 + i // 4) % 240]
+            pkt = make_rc_pkt(uid3, 3, i, ch=(600, 420, 210, 790), armed=True)
+            wave_inv = np.conj(lora_modulate(pkt, 'L500'))
+            scene3.add(wave_inv, LORA_FS, ch, 0.004 + i * 0.002, snr_db=20.0)
+
+        # Downlink CRSF FlightMode on hop 5 (inverted IQ as well!)
+        dl_ch = seq3[(phase3 + 5) % 240]
+        fm = crsf_flight_mode('STAB')
+        chunks = [fm[i:i + 5] for i in range(0, len(fm), 5)]
+        t_cur = 0.048
+        for idx, ch_bytes in enumerate(chunks, start=1):
+            scene3.add(np.conj(lora_modulate(make_rc_pkt(uid3, 3, 20 + idx), 'L500')),
+                       LORA_FS, dl_ch, t_cur, snr_db=20.0)
+            scene3.add(np.conj(lora_modulate(make_tlm_data(uid3, 3, 20 + idx, idx, ch_bytes), 'L500')),
+                       LORA_FS, dl_ch, t_cur + 0.00175, snr_db=18.0)
+            t_cur += 0.006
+
+        iq3 = scene3.write(self.tmp / 'inv_v3.iq')
+        st3, ev3 = self.run_replay(iq3, '--mode', 'all')
+        locks3 = [e for e in ev3 if e.get('event') == 'lock']
+        self.assertEqual(len(locks3), 1, f'expected 1 inverted-IQ v3 lock, got {locks3} (stats={st3})')
+        self.assertEqual(locks3[0]['seed'], f'{seed3:08x}')
+        self.assertEqual(locks3[0]['phase'], phase3)
+        self.assertTrue(locks3[0].get('iq_invert'), f'expected iq_invert=True on lock: {locks3[0]}')
+        crsf3 = [e for e in ev3 if e.get('event') == 'crsf' and e.get('crsf_name') == 'FLIGHT_MODE']
+        self.assertEqual(len(crsf3), 1, f'expected inverted-IQ CRSF FlightMode, got {ev3}')
+        self.assertEqual(crsf3[0]['flight_mode'], 'STAB')
+
+        # Part B: ELRS 4.x L150 with odd UID[5] (0x81 -> LORA_IQ_INVERTED) + SYNC on ch 40
+        uid4 = [0x01, 0x02, 0x3C, 0x55, 0x7A, 0x81]
+        seed4 = elrs_uid_seed(uid4, 4)
+        seq4 = elrs_fhss_generate(seed4, version=4)
+        scene4 = WidebandScene(0.140, seed=1502)
+        nonce0 = 15
+        sync4 = make_sync_pkt(uid4, 4, fhss_idx=0, nonce=nonce0, tlm_idx=4, rate_idx=11, gemini=False, ota_proto=0)
+        scene4.add(np.conj(lora_modulate(sync4, 'L150')), LORA_FS, 40, 0.004, snr_db=16.0)
+        for pkt_i in range(1, 16):
+            hop = pkt_i // 4
+            ch = seq4[hop % 240]
+            pkt = make_rc_pkt(uid4, 4, (nonce0 + pkt_i) & 0xFF, armed=True)
+            scene4.add(np.conj(lora_modulate(pkt, 'L150')), LORA_FS, ch, 0.004 + pkt_i * 0.006666, snr_db=16.0)
+
+        iq4 = scene4.write(self.tmp / 'inv_v4.iq')
+        st4, ev4 = self.run_replay(iq4, '--mode', 'all')
+        locks4 = [e for e in ev4 if e.get('event') == 'lock']
+        self.assertEqual(len(locks4), 1, f'expected 1 inverted-IQ v4 lock, got {locks4} (stats={st4})')
+        self.assertEqual(locks4[0]['seed'], f'{seed4:08x}')
+        self.assertEqual(locks4[0]['version'], 4)
+        self.assertTrue(locks4[0].get('iq_invert'), f'expected iq_invert=True on v4 lock: {locks4[0]}')
+
+    def test_cold_start_negative_snr_discovery_to_lock(self):
+        """True cold-start below-noise-floor (-7 dB SNR, bursts == 0 throughout!) ELRS v3 L150
+        with inverted IQ discovers SYNC on ch 41 via periodic sync_scans, acquires hops 1..3 via
+        post-SYNC weak-hop window probing, locks full FHSS seed, and tracks subsequent weak hops."""
+        uid = [0x0A, 0x0B, 0x4E, 0x39, 0xA4, 0x5D]  # odd UID[5] -> inverted IQ too!
+        seed = elrs_uid_seed(uid, 3)
+        seq = elrs_fhss_generate(seed, version=3)
+        # Periodic sync_scans hit ch 40 at [0..48 ms] and ch 41 at [173..221 ms].
+        # Start L150 (26.664 ms/hop) at t0 = 0.180 s so periodic ch 41 scan catches SYNC,
+        # followed by 7 hops (28 packets) through 0.370 s.
+        scene = WidebandScene(0.380, seed=1601)
+        slot_s = 0.006666
+        t0 = 0.180
+        for pkt_i in range(28):
+            hop = pkt_i // 4
+            ch = seq[hop % 240]
+            if pkt_i == 0:
+                pkt = make_sync_pkt(uid, 3, fhss_idx=0, nonce=0, tlm_idx=4, rate_idx=7)
+            else:
+                pkt = make_rc_pkt(uid, 3, pkt_i, ch=(512, 512, 512, 512), armed=True)
+            wave = np.conj(lora_modulate(pkt, 'L150'))
+            scene.add(wave, LORA_FS, ch, t0 + pkt_i * slot_s, snr_db=-7.0)
+
+        iq = scene.write(self.tmp / 'cold_neg_snr.iq')
+        st, ev = self.run_replay(iq, '--mode', 'all')
+        self.assertEqual(st['bursts'], 0, f'expected 0 FFT bursts at -7 dB SNR, got {st}')
+        self.assertGreaterEqual(st['sync_scans'], 2, f'expected periodic sync_scans >= 2, got {st}')
+        locks = [e for e in ev if e.get('event') == 'lock']
+        self.assertEqual(len(locks), 1, f'expected cold-start negative-SNR lock, got {locks} (stats={st})')
+        self.assertEqual(locks[0]['seed'], f'{seed:08x}')
+        self.assertEqual(locks[0]['phase'], 0)
+        self.assertTrue(locks[0].get('iq_invert'))
+        weak_rc = [e for e in ev if e.get('event') == 'packet' and e.get('type') == 'RCDATA'
+                   and e.get('snr_db', 99.0) < 0.0]
+        self.assertGreaterEqual(len(weak_rc), 8, f'expected >= 8 weak RCDATA packets, got {len(weak_rc)}')
+
+    def test_filter_clamped_sync_scans_skipped(self):
+        """When RF filter excludes sync channels 40 & 41 (e.g. lo=2415 MHz, filter=40 MHz),
+        sync_scans must be skipped instead of wasting CPU on filtered-out sync channels."""
+        scene = WidebandScene(0.060, lo_hz=2415e6, seed=1701)
+        iq = scene.write(self.tmp / 'clamped_sync.iq')
+        st, _ = self.run_replay(iq, '--lo', '2415000000', '--filter', '40')
+        self.assertEqual(st['sync_scans'], 0, f'expected 0 sync_scans when ch 40/41 out of passband: {st}')
+
+    def test_flrc_cfo_offset_and_bad_lora_flrc_fallback(self):
+        """FLRC packets with +/-60 kHz crystal CFO decode and lock cleanly (while -400 kHz BLE
+        remains rejected), and an ELRS_HINT_BOTH burst where LoRa produces a corrupt fec_uncorr > 0
+        candidate still falls through to FLRC decode."""
+        for tag, cfo_hz in (('pos60k', 60000.0), ('neg60k', -60000.0)):
+            uid = [0xAA, 0xBB, 0x62, 0x19, 0x4C, 0x28]
+            seed = elrs_uid_seed(uid, 3)
+            seq = elrs_fhss_generate(seed)
+            crc_seed = ((uid[4] << 8) | uid[5]) ^ 3
+            phase = 7
+            scene = WidebandScene(0.032, seed=1801 if cfo_hz > 0 else 1802)
+            for i in range(8):
+                ch = seq[(phase + i // 2) % 240]
+                pkt = make_rc_pkt(uid, 3, i, ch=(610, 390, 500, 770), armed=True)
+                scene.add(flrc_modulate(pkt, seed, crc_seed), FLRC_FS, ch, 0.004 + i * 0.001,
+                          snr_db=20.0, cfo_hz=cfo_hz)
+            iq = scene.write(self.tmp / f'flrc_{tag}.iq')
+            st, ev = self.run_replay(iq, '--mode', 'all')
+            locks = [e for e in ev if e.get('event') == 'lock']
+            self.assertEqual(len(locks), 1, f'FLRC {tag} failed to lock: stats={st}, ev={ev}')
+            self.assertEqual(locks[0]['seed'], f'{seed:08x}')
+            self.assertEqual(locks[0]['phase'], phase)
+
+        # Part B: Bad-LoRa (fec_uncorr == 1) + valid FLRC merged into one ELRS_HINT_BOTH burst (~2.0 ms)
+        # must NOT block FLRC fallback when the LoRa candidate is uncorrectable!
+        uid_b = [0xAA, 0xBB, 0x71, 0x24, 0x35, 0x46]
+        seed_b = elrs_uid_seed(uid_b, 3)
+        crc_b = ((uid_b[4] << 8) | uid_b[5]) ^ 3
+        bad_lora = lora_modulate(make_rc_pkt(uid_b, 3, 0), 'L500').copy()
+        # Shift 1 L500 payload symbol by +1 bin (2 OSR=2 samples -> 1 Gray bit flip -> 1 nibble parity error)
+        # so Hamming(4,6) flags fec_uncorr == 1 (passes lora.c blind filter, must NOT block FLRC fallback!).
+        sym4_off = int(round((18.25 + 4) * 64))
+        bad_lora[sym4_off:sym4_off + 64] = np.roll(bad_lora[sym4_off:sym4_off + 64], 2)
+        good_flrc = flrc_modulate(make_rc_pkt(uid_b, 3, 1, ch=(600, 400, 500, 700), armed=True), seed_b, crc_b)
+
+        fb_scene = WidebandScene(0.015, seed=1803)
+        fb_scene.add(bad_lora, LORA_FS, 18, 0.004, snr_db=22.0)
+        # 1.506 ms L500 + 80 us gap + 0.389 ms FLRC = ~1.98 ms merged ELRS_HINT_BOTH burst
+        fb_scene.add(good_flrc, FLRC_FS, 18, 0.004 + 0.00158, snr_db=22.0)
+        iq_fb = fb_scene.write(self.tmp / 'bad_lora_flrc_fb.iq')
+        st_fb, ev_fb = self.run_replay(iq_fb, '--mode', 'all')
+        self.assertGreaterEqual(st_fb['lora_pkts'], 1, f'expected corrupt LoRa candidate: {st_fb}')
+        self.assertGreaterEqual(st_fb['flrc_pkts'], 1, f'bad LoRa blocked FLRC fallback: {st_fb}')
+        flrc_evs = [e for e in ev_fb if e.get('event') == 'packet' and e.get('modem') == 'flrc']
+        self.assertGreaterEqual(len(flrc_evs), 1, f'expected FLRC packet decoded after bad LoRa: {ev_fb}')
+
+    def test_live_discovery_clutter_shedding_keeps_sync_scans_alive(self):
+        """Under heavy live (!view.final) narrowband 2.4 GHz clutter with 0 locked links,
+        discovery-mode backlog shedding prevents queue overflow (bursts_dropped == 0),
+        keeps sync_scans running via the priority queue, and emits 0 false ELRS locks/packets."""
+        c_code = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "elrs.h"
+
+static _Atomic int g_events = 0;
+static void on_ev(void *ctx, const char *json, size_t len) {
+	(void)ctx;
+	(void)json;
+	(void)len;
+	atomic_fetch_add(&g_events, 1);
+}
+
+static inline uint32_t pack_iq14(int16_t i_val, int16_t q_val) {
+	return ((uint32_t)(i_val & 0x3FFF)) | (((uint32_t)(q_val & 0x3FFF)) << 16);
+}
+
+int main(void) {
+	const uint32_t n_slices = 16384;
+	uint8_t *ring = calloc(n_slices, ELRS_SLICE_BYTES);
+	uint32_t *ctrl = calloc(n_slices, sizeof(uint32_t));
+	assert(ring != NULL && ctrl != NULL);
+	uint64_t completed = 0;
+
+	/* Pre-fill ring with dense narrowband non-ELRS CW/tone bursts across 20 channels so
+	 * detect.c fires thousands of clutter bursts/sec while peak/hot stay well-behaved. */
+	for (uint32_t s = 0; s < n_slices; s++) {
+		ctrl[s] = (uint32_t)ELRS_SLICE_BYTES << 16;
+		uint32_t *w = (uint32_t *)(ring + (size_t)s * ELRS_SLICE_BYTES);
+		int active = ((s % 24) < 10);
+		double freq = 2.0 * 3.14159265358979323846 * (double)((s / 24) % 19 + 5) * 1.0e6 / 160.0e6;
+		for (int k = 0; k < ELRS_SLICE_SAMPLES; k++) {
+			int16_t iv = 0, qv = 0;
+			if (active) {
+				double ph = freq * (double)((uint64_t)s * ELRS_SLICE_SAMPLES + (uint64_t)k);
+				iv = (int16_t)(900.0 * cos(ph));
+				qv = (int16_t)(900.0 * sin(ph));
+			} else {
+				/* deterministic pseudo-noise floor */
+				uint32_t h = (s * 2654435761u) ^ ((uint32_t)k * 2246822519u);
+				iv = (int16_t)(((int)(h & 31) - 16));
+				qv = (int16_t)(((int)((h >> 8) & 31) - 16));
+			}
+			w[k] = pack_iq14(iv, qv);
+		}
+	}
+
+	struct elrs_ring_view view = {
+		.slices = ring,
+		.ctrl = ctrl,
+		.n_slices = n_slices,
+		.slots = 64,
+		.completed = &completed,
+		.final = 0,
+	};
+	struct elrs_pipe_cfg cfg = {
+		.fs = 160e6,
+		.lo_hz = 2437.9e6,
+		.filter_mhz = 160,
+		.workers = 1,
+		.mode = ELRS_MODE_TLM,
+		.proto_mode = ELRS_PROTO_ELRS,
+		.have_noise = 1,
+		.noise_dbm = -95.0f,
+		.open_db = 5.5f,
+		.strong_db = 12.0f,
+		.shed_s = 0.4,
+		.drop_s = 1.0,
+	};
+
+	struct elrs_pipe *p = elrs_pipe_new(&cfg, &view, on_ev, NULL);
+	assert(p != NULL);
+	assert(elrs_pipe_look_rate_hz(p) > 15000);
+	assert(elrs_pipe_start(p, 0, 1000000000ull) == 0);
+
+	/* Stream ~600 ms of live slices (46875 slices at 160 Msps = 12.8 us/slice) in bursts
+	 * fast enough to pressure the single worker and trigger discovery-mode shedding + sync_scans. */
+	uint64_t produced = 0;
+	for (int step = 0; step < 60; step++) {
+		produced += 800; /* ~10.24 ms per step */
+		__atomic_store_n(&completed, produced, __ATOMIC_RELEASE);
+		usleep(4000);
+	}
+	/* Allow sync_scans to execute before stopping. */
+	usleep(120000);
+	elrs_pipe_stop(p);
+
+	struct elrs_pipe_stats st;
+	elrs_pipe_stats(p, &st);
+	(void)elrs_pipe_take_hot(p);
+	printf("STATS bursts=%llu shed=%llu dropped=%llu sync=%llu pkts=%llu locked=%llu ev=%d\n",
+	       (unsigned long long)st.bursts, (unsigned long long)st.bursts_shed,
+	       (unsigned long long)st.bursts_dropped, (unsigned long long)st.sync_scans,
+	       (unsigned long long)st.packets, (unsigned long long)st.links_locked,
+	       atomic_load(&g_events));
+
+	assert(st.bursts > 50);
+	assert(st.bursts_dropped == 0);
+	assert(st.sync_scans >= 1);
+	assert(st.packets == 0);
+	assert(st.links_locked == 0);
+	assert(atomic_load(&g_events) == 0);
+
+	elrs_pipe_free(p);
+	free(ctrl);
+	free(ring);
+	puts("LIVE_CLUTTER_SHED_OK");
+	return 0;
+}
+'''
+        src = self.tmp / 'live_clutter.c'
+        exe = self.tmp / 'live_clutter'
+        src.write_text(c_code)
+        elrs_src = ELRS / 'src'
+        common_src = ROOT / 'services/common/src'
+        minmea_dir = ROOT / 'services/common/third_party/minmea'
+        cmd = [
+            *CC, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread',
+            '-I', str(elrs_src), '-I', str(common_src), '-I', str(minmea_dir), '-I', str(ROOT / 'include'),
+            str(src),
+            str(elrs_src / 'elrs_pipe.c'),
+            str(elrs_src / 'detect.c'),
+            str(elrs_src / 'ddc.c'),
+            str(elrs_src / 'lora.c'),
+            str(elrs_src / 'flrc.c'),
+            str(elrs_src / 'proto.c'),
+            str(elrs_src / 'meshtastic.c'),
+            str(elrs_src / 'rc_classifier.c'),
+            str(common_src / 'viterbi.c'),
+            str(common_src / 'gps.c'),
+            str(common_src / 'aoa.c'),
+            str(minmea_dir / 'minmea.c'),
+            '-lm', '-o', str(exe),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, f'compile failed:\n{r.stderr}')
+        rr = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(rr.returncode, 0, f'live clutter harness failed:\n{rr.stdout}\n{rr.stderr}')
+        self.assertIn('LIVE_CLUTTER_SHED_OK', rr.stdout)
+
 
 # ---- Source & CLI hardening tests (mirroring tests/test_sniffer_parts.py) ---------------------
 
@@ -1979,13 +2412,21 @@ class UnitCoexistenceTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         args = res.stdout.splitlines()
         for flag, val in (('--port', '57013'), ('--rate', '160'), ('--lo', '2437.9e6'),
-                          ('--filter', '320'), ('--workers', '3'),
+                          ('--filter', '160'), ('--workers', '3'),
                           ('--gain', 'auto'), ('--mode', 'tlm'), ('--noise-dbm', '-95')):
             self.assertEqual(args[args.index(flag) + 1], val, flag)
+        self.assertIn('--dual-rx', args)
         main_src = (ELRS / 'src/main.c').read_text()
         for w in args:
             if w.startswith('--'):
                 self.assertIn(f'"{w}"', main_src, w)
+        # ELRS_DUAL_RX=0 switches cleanly to --single-rx
+        conf = self.tmp / 'elrs.conf'
+        conf.write_text(conf.read_text().replace('ELRS_DUAL_RX=1', 'ELRS_DUAL_RX=0'))
+        res0 = self.script('args')
+        self.assertEqual(res0.returncode, 0, res0.stderr)
+        self.assertIn('--single-rx', res0.stdout.splitlines())
+        self.assertNotIn('--dual-rx', res0.stdout.splitlines())
 
     def test_start_stops_wifi_sniffer_and_stop_clears_own_state_only(self):
         res = self.script('start')
@@ -2078,6 +2519,192 @@ class UnitCoexistenceTest(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+
+
+@NEEDS_BOTH
+class DualRxMrcTest(unittest.TestCase):
+    """Dual-RX 128-bit beat unpack + post-dechirp coherent LoRa MRC (+3 dB down to -13 dB) + FLRC MRC."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='w1700k-elrs-dual-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _run_lora_harness(self, dual, mask, iq_mode, arr0, arr1=None):
+        bin_path = build_lora_dual_harness()
+        p = self.tmp / 'bb.cf32'
+        if dual:
+            np.concatenate([arr0.astype(np.complex64), arr1.astype(np.complex64)]).tofile(p)
+        else:
+            arr0.astype(np.complex64).tofile(p)
+        res = subprocess.run([bin_path, '1' if dual else '0', str(mask), str(iq_mode), str(p)],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        toks = res.stdout.strip().split()
+        npkts = int(toks[0])
+        out = []
+        for t in toks[1:1 + npkts]:
+            rid, inv, uncorr, snr, hx = t.split(':')
+            out.append((int(rid), int(inv), int(uncorr), float(snr), bytes.fromhex(hx)))
+        return out
+
+    def test_lora_post_dechirp_mrc_all_phases_inverted_and_dead_antenna(self):
+        """Post-dechirp LoRa MRC delivers ~+3 dB at 0/90/135/180 deg, inverted IQ, and 0 dB loss on dead RX1."""
+        uid = [0x11, 0x22, 0x33, 0x44, 0xA5, 0x5A]
+        pkt = make_sync_pkt(uid, 4, fhss_idx=0, nonce=0, tlm_idx=4, rate_idx=13)
+        wave = lora_modulate(pkt, 'L50')  # SF8 CR4/8
+        pad = np.zeros(512 * 8, dtype=np.complex64)
+        base = np.concatenate([pad, wave, pad])
+        sig_pwr = float(np.mean(np.abs(wave) ** 2))
+
+        # 1. Negative per-chip SNR (-13.0 dB per antenna) across 0, 90, 135, 180 deg:
+        #    180 deg would CANCEL completely without phase alignment; MRC must decode cleanly + gain ~+2.5..3 dB!
+        rng = np.random.default_rng(701)
+        snr_db = -13.0
+        noise_var = sig_pwr * (10.0 ** (-snr_db / 10.0))
+        nsig = np.sqrt(noise_var / 2.0)
+        n_trials = 10
+        for phase_deg in (0.0, 90.0, 135.0, 180.0):
+            rot = np.complex64(np.exp(1j * np.deg2rad(phase_deg)))
+            s_ok, d_ok = 0, 0
+            s_snrs, d_snrs = [], []
+            for _ in range(n_trials):
+                n0 = (rng.normal(0, nsig, len(base)) + 1j * rng.normal(0, nsig, len(base))).astype(np.complex64)
+                n1 = (rng.normal(0, nsig, len(base)) + 1j * rng.normal(0, nsig, len(base))).astype(np.complex64)
+                x0 = base + n0
+                x1 = base * rot + n1
+                r_s = self._run_lora_harness(False, 1 << 9, 1, x0)
+                r_d = self._run_lora_harness(True, 1 << 9, 1, x0, x1)
+                if any(u == 0 and b == pkt for _, _, u, _, b in r_s):
+                    s_ok += 1
+                    s_snrs.append(r_s[0][3])
+                if any(u == 0 and b == pkt for _, _, u, _, b in r_d):
+                    d_ok += 1
+                    d_snrs.append(r_d[0][3])
+            self.assertGreaterEqual(d_ok, 9, f'phase={phase_deg}: dual MRC decoded only {d_ok}/{n_trials} at {snr_db} dB')
+            self.assertGreaterEqual(d_ok, s_ok, f'phase={phase_deg}: dual MRC ({d_ok}) < single-RX ({s_ok})')
+            if s_snrs and d_snrs:
+                gain_db = float(np.mean(d_snrs) - np.mean(s_snrs))
+                self.assertGreater(gain_db, 2.5, f'phase={phase_deg}: expected >2.5 dB MRC gain, got {gain_db:.2f} dB')
+
+        # 2. Inverted-IQ dual-RX at 135 deg & 180 deg (ELRS_IQ_AUTO = 0)
+        inv_base = np.conj(base)
+        for phase_deg in (135.0, 180.0):
+            rot = np.complex64(np.exp(1j * np.deg2rad(phase_deg)))
+            n0 = (rng.normal(0, nsig, len(inv_base)) + 1j * rng.normal(0, nsig, len(inv_base))).astype(np.complex64)
+            n1 = (rng.normal(0, nsig, len(inv_base)) + 1j * rng.normal(0, nsig, len(inv_base))).astype(np.complex64)
+            r_inv = self._run_lora_harness(True, 1 << 9, 0, inv_base + n0, inv_base * rot + n1)
+            self.assertTrue(any(inv == 1 and u == 0 and b == pkt for _, inv, u, _, b in r_inv),
+                            f'inv-IQ dual-RX phase={phase_deg} failed: {r_inv}')
+
+        # 3. Dead/disconnected second antenna (RX0 = -10.5 dB, RX1 = pure AWGN): must lose <= 0.5 dB!
+        nv_dead = sig_pwr * (10.0 ** (10.5 / 10.0))
+        sd_dead = np.sqrt(nv_dead / 2.0)
+        s_dead_ok, d_dead_ok = 0, 0
+        s_dead_snrs, d_dead_snrs = [], []
+        for _ in range(10):
+            n0 = (rng.normal(0, sd_dead, len(base)) + 1j * rng.normal(0, sd_dead, len(base))).astype(np.complex64)
+            n1 = (rng.normal(0, sd_dead, len(base)) + 1j * rng.normal(0, sd_dead, len(base))).astype(np.complex64)
+            x0 = base + n0
+            r_s = self._run_lora_harness(False, 1 << 9, 1, x0)
+            r_d = self._run_lora_harness(True, 1 << 9, 1, x0, n1)
+            if any(u == 0 and b == pkt for _, _, u, _, b in r_s):
+                s_dead_ok += 1
+                s_dead_snrs.append(r_s[0][3])
+            if any(u == 0 and b == pkt for _, _, u, _, b in r_d):
+                d_dead_ok += 1
+                d_dead_snrs.append(r_d[0][3])
+        self.assertGreaterEqual(d_dead_ok, s_dead_ok - 1)
+        self.assertGreaterEqual(d_dead_ok, 9)
+        loss_db = float(np.mean(s_dead_snrs) - np.mean(d_dead_snrs))
+        self.assertLess(loss_db, 0.5, f'dead RX1 caused {loss_db:.2f} dB SNR loss (expected < 0.5 dB)')
+
+        # 4. Pure AWGN: 0 false positives across all SFs
+        z0 = (rng.normal(0, 1.0, 40000) + 1j * rng.normal(0, 1.0, 40000)).astype(np.complex64)
+        z1 = (rng.normal(0, 1.0, 40000) + 1j * rng.normal(0, 1.0, 40000)).astype(np.complex64)
+        self.assertEqual(self._run_lora_harness(True, 0, 0, z0, z1), [])
+
+    def test_dual_rx_wideband_negative_snr_cold_start_and_flrc_mrc(self):
+        """160 Msps --replay --dual-rx locks -10 dB cold-start inv-IQ L150 (135 deg), +7 dB FLRC (180 deg), and sheds strong bursts to fast path."""
+        elrsd = build_elrsd()
+
+        # A. Cold-start inverted-IQ L150 at -10 dB per antenna (below -8 dB single-RX floor!), phase=135 deg
+        uid = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]
+        seed = elrs_uid_seed(uid, 4)
+        seq = elrs_fhss_generate(seed, 4)
+        scene = DualWidebandScene(0.24, seed=401)
+        dt = RATES['L150']['interval_us'] * 1e-6
+        nonce0 = 16  # aligned with L150 fhss_interval=4 (hops when nonce % 4 == 0)
+        for i in range(30):
+            hop = i // 4
+            ch = seq[hop % 240]
+            pkt = (make_sync_pkt(uid, 4, fhss_idx=0, nonce=nonce0, tlm_idx=4, rate_idx=11)
+                   if i == 0 else make_rc_pkt(uid, 4, (nonce0 + i) & 0xFF))
+            w = np.conj(lora_modulate(pkt, 'L150'))
+            scene.add(w, LORA_FS, ch, 0.008 + i * dt, snr0_db=-10.0, snr1_db=-10.0, phase1_deg=135.0)
+        iq_l150 = scene.write(self.tmp / 'dual_l150_neg10.iq')
+        ev_l150 = self.tmp / 'dual_l150_neg10.jsonl'
+        res = subprocess.run([elrsd, '--replay', str(iq_l150), '--dual-rx', '--mode', 'all',
+                              '--workers', '2', '--write', str(ev_l150)],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertTrue(summary['dual_rx'])
+        self.assertGreater(summary['ddc_mrc'], 0)
+        self.assertGreaterEqual(summary['links_locked'], 1, f'dual-RX -10 dB L150 did not lock: {summary}')
+        evs = [json.loads(ln) for ln in ev_l150.read_text().splitlines() if ln.strip()]
+        self.assertTrue(any(e.get('event') == 'lock' and e.get('seed') == f'{seed:08x}' for e in evs), evs[:5])
+
+        # B. Weak FLRC F1000 at +7 dB per antenna (below +9 dB single-RX lock floor!), phase=180 deg
+        uid_f = [0x01, 0x02, 0x03, 0x04, 0x55, 0xAA]
+        seed_f = elrs_uid_seed(uid_f, 3)
+        crc_seed_f = ((uid_f[4] << 8) | uid_f[5]) ^ 3
+        seq_f = elrs_fhss_generate(seed_f, 3)
+        scene_f = DualWidebandScene(0.06, seed=402)
+        for i in range(16):
+            ch = seq_f[(i // 2) % 240]
+            pkt = make_rc_pkt(uid_f, 3, i)
+            wf = flrc_modulate(pkt, seed_f, crc_seed_f)
+            scene_f.add(wf, FLRC_FS, ch, 0.004 + i * 0.002, snr0_db=7.0, snr1_db=7.0, phase1_deg=180.0)
+        iq_flrc = scene_f.write(self.tmp / 'dual_flrc_7db.iq')
+        ev_flrc = self.tmp / 'dual_flrc_7db.jsonl'
+        res_f = subprocess.run([elrsd, '--replay', str(iq_flrc), '--dual-rx', '--mode', 'all',
+                                '--workers', '2', '--write', str(ev_flrc)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(res_f.returncode, 0, res_f.stderr)
+        sum_f = json.loads(res_f.stdout)
+        self.assertTrue(sum_f['dual_rx'])
+        self.assertGreater(sum_f['ddc_mrc'], 0)
+        self.assertGreaterEqual(sum_f['links_locked'], 1, f'dual-RX +7 dB 180-deg FLRC did not lock: {sum_f}')
+
+        # C. Strong FLRC burst (+24 dB) engages single-path fast DDC (`ddc_fast > 0`) + still locks
+        scene_hi = DualWidebandScene(0.05, seed=403)
+        for i in range(12):
+            ch = seq_f[(i // 2) % 240]
+            wf = flrc_modulate(make_rc_pkt(uid_f, 3, i), seed_f, crc_seed_f)
+            scene_hi.add(wf, FLRC_FS, ch, 0.004 + i * 0.002, snr0_db=24.0, snr1_db=24.0, phase1_deg=90.0)
+        iq_hi = scene_hi.write(self.tmp / 'dual_flrc_hi.iq')
+        res_hi = subprocess.run([elrsd, '--replay', str(iq_hi), '--dual-rx', '--mode', 'all', '--workers', '2'],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(res_hi.returncode, 0, res_hi.stderr)
+        sum_hi = json.loads(res_hi.stdout)
+        self.assertGreater(sum_hi['ddc_fast'], 0, f'expected strong bursts to use ddc_fast: {sum_hi}')
+        self.assertGreaterEqual(sum_hi['links_locked'], 1)
+
+        # D. Pure AWGN dual-RX: 0 false positives; and --dual-rx --ci16 rejected explicitly
+        iq_awgn = DualWidebandScene(0.15, seed=404).write(self.tmp / 'dual_awgn.iq')
+        res_n = subprocess.run([elrsd, '--replay', str(iq_awgn), '--dual-rx', '--mode', 'all', '--workers', '2'],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(res_n.returncode, 0, res_n.stderr)
+        sum_n = json.loads(res_n.stdout)
+        self.assertEqual(sum_n['lora_pkts'], 0, sum_n)
+        self.assertEqual(sum_n['flrc_pkts'], 0, sum_n)
+        self.assertEqual(sum_n['packets'], 0, sum_n)
+        self.assertEqual(sum_n['links_locked'], 0, sum_n)
+
+        res_bad = subprocess.run([elrsd, '--replay', str(iq_awgn), '--dual-rx', '--ci16'],
+                                 capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn('--ci16', res_bad.stderr)
 
 
 if __name__ == '__main__':
