@@ -26,6 +26,7 @@
 
 #define QUEUE_CAP 4096
 #define HI_QUEUE_CAP 64
+#define FLRC_MISS_CAP 16
 #define FIXES_CAP 64
 #define THREAD_STACK_BYTES (1u << 20)
 #define WORK_BUF_SAMPLES 98304		/* ~60.5 ms at 1.625 Msps, ~37.8 ms at 2.6 Msps */
@@ -44,6 +45,7 @@ struct elrs_job {
 	float dc1_i, dc1_q;
 	int is_tlm_win;			/* 1: targeted follow-up telemetry or weak-hop window */
 	int is_sync_scan;		/* 1: duty-cycled coherent below-noise-floor sync channel scan */
+	int is_flrc_retry;		/* 1: one-shot FLRC retry after a new FLRC sync word is discovered */
 	int is_gemini_pair;		/* 1: had simultaneous partner on (ch+40)%80 (uplink Gemini TX) */
 	int tlm_rate_id;
 	int iq_mode;			/* ELRS_IQ_AUTO / NORMAL / INVERTED */
@@ -95,6 +97,9 @@ struct elrs_pipe {
 	unsigned int head, tail;
 	struct elrs_job hi_queue[HI_QUEUE_CAP];
 	unsigned int hi_head, hi_tail;
+	struct elrs_job flrc_missed[FLRC_MISS_CAP];
+	unsigned int flrc_missed_head, flrc_missed_tail;
+	uint32_t flrc_sync_gen;
 	pthread_mutex_t lock;
 	pthread_cond_t ready, idle;
 	int busy;
@@ -363,7 +368,7 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	int auto_shed = (behind > p->cfg.shed_s);
 	int locked_has_lora = 0, locked_has_flrc = 0, any_locked = 0, locked_iq_mode = ELRS_IQ_AUTO;
 	unsigned int locked_lora_mask = 0;
-	int on_locked = want_elrs && (!job->is_tlm_win && !job->is_sync_scan) &&
+	int on_locked = want_elrs && (!job->is_tlm_win && !job->is_sync_scan && !job->is_flrc_retry) &&
 			elrs_proto_match_locked_ex(p->proto, job->b.channel, job->b.first,
 						   &locked_has_lora, &locked_has_flrc,
 						   &locked_lora_mask, &locked_iq_mode, &any_locked);
@@ -374,8 +379,8 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	 * Preserve replay determinism (!view.final), sync channels 40/41, sync scans, and targeted
 	 * weak/TLM windows, while shedding low-priority short BLE/Wi-Fi clutter under lag so
 	 * external-antenna nodes never saturate CPU or drop bursts. */
-	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && !any_locked && !is_sync_ch &&
-	    !p->view.final && p->cfg.shed_s > 0.0) {
+	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && !job->is_flrc_retry &&
+	    !any_locked && !is_sync_ch && !p->view.final && p->cfg.shed_s > 0.0) {
 		if ((behind > 0.040 && (job->b.hint == ELRS_HINT_FLRC || dur_us < 1100.0)) ||
 		    behind > 0.080 || auto_shed) {
 			atomic_fetch_add(&p->n_bursts_shed, 1);
@@ -390,8 +395,8 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	 *   - always keep sync channels 40/41 (instant discovery of any new ELRS link)
 	 *   - shed 100% of non-locked non-sync clutter when lag > 50 ms
 	 *   - shed 75% (keep 1-in-4 for blind RC-only discovery) when lag > 15 ms, freeing 1+ core. */
-	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && any_locked && !on_locked &&
-	    !is_sync_ch) {
+	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && !job->is_flrc_retry &&
+	    any_locked && !on_locked && !is_sync_ch) {
 		int shed_clutter = 0;
 
 		if (auto_shed)
@@ -409,13 +414,13 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 			return;
 		}
 	}
-	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && job->is_gemini_pair && p->cfg.shed_s > 0.0 &&
-	    behind > 1.5 * p->cfg.shed_s && !user_tlm) {
+	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && !job->is_flrc_retry &&
+	    job->is_gemini_pair && p->cfg.shed_s > 0.0 && behind > 1.5 * p->cfg.shed_s && !user_tlm) {
 		atomic_fetch_add(&p->n_bursts_shed, 1);
 		return;
 	}
-	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && user_tlm &&
-	    !elrs_proto_should_decode_ex(p->proto, job->b.channel, job->b.first, 1, job->is_gemini_pair)) {
+	if (want_elrs && !want_mesh && !job->is_tlm_win && !job->is_sync_scan && !job->is_flrc_retry &&
+	    user_tlm && !elrs_proto_should_decode_ex(p->proto, job->b.channel, job->b.first, 1, job->is_gemini_pair)) {
 		atomic_fetch_add(&p->n_bursts_shed, 1);
 		return;
 	}
@@ -428,6 +433,9 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	if (!want_elrs) {
 		try_lora = 0;
 		try_flrc = 0;
+	} else if (job->is_flrc_retry) {
+		try_flrc = 1;
+		try_lora = 0;
 	} else if (job->is_sync_scan) {
 		try_lora = 1;
 		try_flrc = 0;
@@ -563,28 +571,88 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 		}
 		if (n > 0) {
 			uint32_t known[64];
-			int n_known = elrs_proto_known_flrc_syncs(p->proto, known, 64);
-			struct elrs_flrc_pkt pkts[MAX_PKTS_PER_BURST];
-			int np = elrs_flrc_demod(w->flrc, w->buf, n, known, n_known, pkts, MAX_PKTS_PER_BURST);
+			uint32_t sync_gen = 0;
+			int in_place_retries = 0;
 
-			for (int i = 0; i < np; i++) {
-				struct elrs_rx_meta m;
-				struct elrs_tlm_req treq = { 0 };
-				int64_t s0 = out_start + (int64_t)llround((double)pkts[i].sample_offset *
-									  (p->cfg.fs / ELRS_FLRC_FS_HZ));
-				int64_t s1 = out_start + (int64_t)llround((double)pkts[i].end_offset *
-									  (p->cfg.fs / ELRS_FLRC_FS_HZ));
+			for (;;) {
+				int n_known = elrs_proto_known_flrc_syncs_gen(p->proto, known, 64, &sync_gen);
+				struct elrs_flrc_pkt pkts[MAX_PKTS_PER_BURST];
+				int np = elrs_flrc_demod(w->flrc, w->buf, n, known, n_known, pkts, MAX_PKTS_PER_BURST);
 
-				fill_meta(p, &job->b, s0, s1,
-					  pkts[i].is_gfsk ? ELRS_RATE_DK500 : ELRS_RATE_F1000,
-					  pkts[i].power, pkts[i].snr_db, pkts[i].cfo_hz, &m);
-				atomic_fetch_add(&p->n_flrc_pkts, 1);
-				elrs_proto_feed_flrc(p->proto, &pkts[i], &m, &treq);
-				if (treq.valid && i + 1 == np && treq.last_sample > job->b.last)
-					maybe_schedule_tlm(p, job, &treq);
-				got_any = 1;
-				if (pkts[i].crc_ok)
-					got_flrc_valid = 1;
+				for (int i = 0; i < np; i++) {
+					struct elrs_rx_meta m;
+					struct elrs_tlm_req treq = { 0 };
+					int64_t s0 = out_start + (int64_t)llround((double)pkts[i].sample_offset *
+										  (p->cfg.fs / ELRS_FLRC_FS_HZ));
+					int64_t s1 = out_start + (int64_t)llround((double)pkts[i].end_offset *
+										  (p->cfg.fs / ELRS_FLRC_FS_HZ));
+
+					fill_meta(p, &job->b, s0, s1,
+						  pkts[i].is_gfsk ? ELRS_RATE_DK500 : ELRS_RATE_F1000,
+						  pkts[i].power, pkts[i].snr_db, pkts[i].cfo_hz, &m);
+					atomic_fetch_add(&p->n_flrc_pkts, 1);
+					elrs_proto_feed_flrc(p->proto, &pkts[i], &m, &treq);
+					if (treq.valid && i + 1 == np && treq.last_sample > job->b.last)
+						maybe_schedule_tlm(p, job, &treq);
+					got_any = 1;
+					if (pkts[i].crc_ok)
+						got_flrc_valid = 1;
+				}
+
+				if (got_flrc_valid) {
+					if (elrs_proto_flrc_sync_gen(p->proto) != sync_gen) {
+						int64_t max_win = (int64_t)llround(0.5 * p->cfg.fs);
+						int enqueued = 0;
+
+						pthread_mutex_lock(&p->lock);
+						uint32_t latest_gen = elrs_proto_flrc_sync_gen(p->proto);
+
+						if (latest_gen != p->flrc_sync_gen) {
+							while (p->flrc_missed_head != p->flrc_missed_tail) {
+								struct elrs_job rjob =
+									p->flrc_missed[p->flrc_missed_head++ % FLRC_MISS_CAP];
+
+								if (llabs(job->b.first - rjob.b.first) > max_win)
+									continue;
+								rjob.is_flrc_retry = 1;
+								rjob.b.hint = ELRS_HINT_FLRC;
+								if (p->hi_tail - p->hi_head < HI_QUEUE_CAP - 8u) {
+									p->hi_queue[p->hi_tail++ % HI_QUEUE_CAP] = rjob;
+									enqueued++;
+								} else if (p->tail - p->head < QUEUE_CAP) {
+									p->queue[p->tail++ % QUEUE_CAP] = rjob;
+									enqueued++;
+								}
+							}
+							p->flrc_sync_gen = latest_gen;
+							if (enqueued > 0)
+								pthread_cond_broadcast(&p->ready);
+						}
+						pthread_mutex_unlock(&p->lock);
+					}
+					break;
+				}
+
+				if (job->is_flrc_retry || job->is_tlm_win || job->is_sync_scan)
+					break;
+
+				/* Linearized miss/retry check (zero lock nesting with proto->lock):
+				 * If a new FLRC sync word was published while demodulating, retry in-place
+				 * on w->buf (zero re-DDC); else park in flrc_missed[] for the discoverer. */
+				int retry_inplace = 0;
+
+				pthread_mutex_lock(&p->lock);
+				if (elrs_proto_flrc_sync_gen(p->proto) != sync_gen && in_place_retries < 2) {
+					retry_inplace = 1;
+				} else {
+					if (p->flrc_missed_tail - p->flrc_missed_head >= FLRC_MISS_CAP)
+						p->flrc_missed_head++;
+					p->flrc_missed[p->flrc_missed_tail++ % FLRC_MISS_CAP] = *job;
+				}
+				pthread_mutex_unlock(&p->lock);
+				if (!retry_inplace)
+					break;
+				in_place_retries++;
 			}
 		}
 	}
@@ -592,7 +660,8 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 	/* Meshtastic 2.4 GHz LoRa demodulation (mode=meshtastic or both, backpressure-gated).
 	 * Note: in `both` mode, skip only if this burst matched a locked ELRS link (`on_locked`),
 	 * since elrs_lora_demod can emit blind SF7 candidates on Meshtastic packets before ELRS CRC checks. */
-	if (want_mesh && !on_locked && !got_flrc_valid && !job->is_tlm_win && !job->is_sync_scan && p->mesh) {
+	if (want_mesh && !on_locked && !got_flrc_valid && !job->is_tlm_win && !job->is_sync_scan &&
+	    !job->is_flrc_retry && p->mesh) {
 		double dur_s = (double)(job->b.last - job->b.first) / p->cfg.fs;
 		enum mesh_preset_id preset = mesh_state_get_preset(p->mesh);
 		int backpressured = !p->view.final && (auto_shed || (want_elrs && behind > 0.15));
@@ -830,7 +899,7 @@ static void work(struct elrs_worker *w, const struct elrs_job *job)
 
 	/* Modern 2.4 GHz SX1280 RC hop-cadence classifier (T2-16):
 	 * Feed non-ELRS, non-Meshtastic bursts (Tracer, Ghost, FrSky ACCESS/Twin, FlySky AFHDS 3). */
-	if (p->rc && !job->is_tlm_win && !job->is_sync_scan && !on_locked &&
+	if (p->rc && !job->is_tlm_win && !job->is_sync_scan && !job->is_flrc_retry && !on_locked &&
 	    !got_flrc_valid && !got_mesh) {
 		int now_locked = elrs_proto_match_locked(p->proto, job->b.channel, job->b.first,
 							 NULL, NULL, NULL, NULL);
@@ -1415,6 +1484,8 @@ int elrs_pipe_start(struct elrs_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 	pthread_mutex_lock(&p->lock);
 	p->head = p->tail = 0;
 	p->hi_head = p->hi_tail = 0;
+	p->flrc_missed_head = p->flrc_missed_tail = 0;
+	p->flrc_sync_gen = elrs_proto_flrc_sync_gen(p->proto);
 	p->busy = 0;
 	pthread_mutex_unlock(&p->lock);
 	memset(p->recent, 0, sizeof(p->recent));
@@ -1676,6 +1747,10 @@ void elrs_pipe_set_priority(struct elrs_pipe *p, uint32_t uid45, int priority)
 void elrs_pipe_clear_links(struct elrs_pipe *p)
 {
 	elrs_proto_clear(p->proto);
+	pthread_mutex_lock(&p->lock);
+	p->flrc_missed_head = p->flrc_missed_tail = 0;
+	p->flrc_sync_gen = elrs_proto_flrc_sync_gen(p->proto);
+	pthread_mutex_unlock(&p->lock);
 	if (p->rc)
 		rc_clf_clear(p->rc);
 }

@@ -12,6 +12,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -358,8 +359,16 @@ int elrs_seed_search(uint8_t uid4, uint8_t uid5, int version, int known_uid4_top
 #define MAX_LINKS 64
 #define MAX_CANDS 128
 #define MAX_HOPS 16
+#define MAX_RAW_HOPS 32
 #define REASM_MAX 288
 #define LINK_EXPIRE_S 15.0
+
+struct elrs_raw_hop {
+	int64_t sample;
+	uint8_t channel;
+	uint8_t is_sync;
+	uint8_t sync_fhss_idx;
+};
 
 enum link_state {
 	LINK_FREE = 0,
@@ -436,14 +445,13 @@ struct elrs_link {
 	uint8_t last_nonce;
 	int has_nonce;
 
-	/* Hop observations before lock */
+	/* Hop observations before lock (chronologically sorted raw_hops for order-independent lock) */
 	struct elrs_hop_obs hops[MAX_HOPS];
 	int n_hops;
-	int search_tried_hops;
-	int has_hop_anchor;
-	int64_t hop_anchor_sample;
-	int64_t last_hop_sample;
-	int hop_anchor_idx;
+	struct elrs_raw_hop raw_hops[MAX_RAW_HOPS];
+	int n_raw_hops;
+	uint32_t raw_hops_seq;
+	uint32_t search_tried_seq;
 	int has_sync_phase;
 	int sync_phase_at_hop0;		/* exact FHSS index of hops[0] when SYNC was seen */
 
@@ -491,6 +499,7 @@ struct elrs_proto {
 	struct disc_cand cands[MAX_CANDS];
 	int cand_next;
 	uint32_t next_gen;
+	_Atomic uint32_t flrc_sync_gen;
 	int64_t latest_sample;
 	uint64_t n_packets, n_locked, n_tlm, n_crsf, n_mavlink;
 };
@@ -1484,16 +1493,301 @@ static struct elrs_link *alloc_link(struct elrs_proto *p, int64_t now_sample)
 	return victim;
 }
 
+static int floor_div_i64(int64_t a, int b)
+{
+	int64_t q = a / b;
+	int64_t r = a % b;
+
+	if (r < 0)
+		q--;
+	return (int)q;
+}
+
+/* Insert an uplink observation into l->raw_hops[] in sorted chronological order.
+ * Enforces 3 s staleness pruning against max(raw_hops[].sample), deduplicates same-channel
+ * and simultaneous Gemini partner (±40) observations, and merges SYNC metadata regardless
+ * of arrival order. */
+static void raw_hops_insert(struct elrs_proto *p, struct elrs_link *l, int channel, int64_t sample,
+			    int is_sync, uint8_t sync_fhss_idx)
+{
+	const struct elrs_rate_info *ri = &elrs_rates[l->rate_id];
+	double interval_us = (double)ri->interval_us;
+	double interval_s = interval_us * 1e-6 * p->fs;
+	double gemini_us = interval_us * 0.35;
+
+	if (gemini_us > 1500.0)
+		gemini_us = 1500.0;
+	int64_t gemini_win = (int64_t)llround(gemini_us * 1e-6 * p->fs);
+	int64_t dedup_win = (int64_t)llround(0.4 * interval_s);
+	int64_t max_stale = (int64_t)llround(3.0 * p->fs);
+
+	if (l->n_raw_hops > 0) {
+		int64_t latest = l->raw_hops[l->n_raw_hops - 1].sample;
+
+		if (sample < latest && (latest - sample) > max_stale)
+			return;
+		if (sample > latest) {
+			int keep = 0;
+
+			while (keep < l->n_raw_hops && (sample - l->raw_hops[keep].sample) > max_stale)
+				keep++;
+			if (keep > 0) {
+				l->n_raw_hops -= keep;
+				if (l->n_raw_hops > 0) {
+					memmove(&l->raw_hops[0], &l->raw_hops[keep],
+						(size_t)l->n_raw_hops * sizeof(l->raw_hops[0]));
+				}
+			}
+		}
+	}
+
+	for (int i = 0; i < l->n_raw_hops; i++) {
+		int64_t dt = llabs(sample - l->raw_hops[i].sample);
+		int ch_i = (int)l->raw_hops[i].channel;
+
+		if (abs(channel - ch_i) == ELRS_SYNC_CH && dt < gemini_win) {
+			if (!l->gemini_mode) {
+				l->gemini_mode = 1;
+				l->raw_hops_seq++;
+			}
+			if (is_sync && sync_fhss_idx < ELRS_FHSS_LEN && !l->raw_hops[i].is_sync) {
+				l->raw_hops[i].is_sync = 1;
+				l->raw_hops[i].sync_fhss_idx = sync_fhss_idx;
+				l->raw_hops_seq++;
+			}
+			return;
+		}
+		if (dt < dedup_win &&
+		    (channel == ch_i || (l->gemini_mode && abs(channel - ch_i) == ELRS_SYNC_CH))) {
+			if (is_sync && sync_fhss_idx < ELRS_FHSS_LEN &&
+			    (!l->raw_hops[i].is_sync || l->raw_hops[i].sync_fhss_idx != sync_fhss_idx)) {
+				l->raw_hops[i].is_sync = 1;
+				l->raw_hops[i].sync_fhss_idx = sync_fhss_idx;
+				l->raw_hops_seq++;
+			}
+			return;
+		}
+	}
+
+	if (l->n_raw_hops >= MAX_RAW_HOPS) {
+		if (sample <= l->raw_hops[0].sample)
+			return;
+		memmove(&l->raw_hops[0], &l->raw_hops[1], (size_t)(MAX_RAW_HOPS - 1) * sizeof(l->raw_hops[0]));
+		l->n_raw_hops--;
+	}
+
+	int pos = l->n_raw_hops;
+
+	while (pos > 0 && l->raw_hops[pos - 1].sample > sample) {
+		l->raw_hops[pos] = l->raw_hops[pos - 1];
+		pos--;
+	}
+	l->raw_hops[pos].sample = sample;
+	l->raw_hops[pos].channel = (uint8_t)channel;
+	l->raw_hops[pos].is_sync = (uint8_t)((is_sync && sync_fhss_idx < ELRS_FHSS_LEN) ? 1 : 0);
+	l->raw_hops[pos].sync_fhss_idx = (is_sync && sync_fhss_idx < ELRS_FHSS_LEN) ? sync_fhss_idx : 0;
+	l->n_raw_hops++;
+	l->raw_hops_seq++;
+}
+
+/* Infer F500 (2000 us same-channel interval) vs F1000/D500/D250 (1000 us) across all sorted
+ * raw_hops[] pairs, independent of packet arrival order or channel interleaving. */
+static int flrc_infer_rate_from_raw(const struct elrs_proto *p, const struct elrs_link *l)
+{
+	int saw_f1000 = 0;
+	int saw_f500 = 0;
+
+	for (int i = 0; i < l->n_raw_hops; i++) {
+		for (int j = i + 1; j < l->n_raw_hops; j++) {
+			double dt_us = (double)(l->raw_hops[j].sample - l->raw_hops[i].sample) / p->fs * 1e6;
+
+			if (dt_us > 2500.0)
+				break;
+			int same_ch = (l->raw_hops[i].channel == l->raw_hops[j].channel) ||
+				      (l->gemini_mode &&
+				       (l->raw_hops[i].channel % ELRS_SYNC_CH) ==
+				       (l->raw_hops[j].channel % ELRS_SYNC_CH));
+
+			if (!same_ch)
+				continue;
+			if (dt_us >= 700.0 && dt_us <= 1300.0)
+				saw_f1000 = 1;
+			else if (dt_us >= 1700.0 && dt_us <= 2300.0)
+				saw_f500 = 1;
+		}
+	}
+	return saw_f1000 ? ELRS_RATE_F1000 : (saw_f500 ? ELRS_RATE_F500 : -1);
+}
+
+struct hop_cand {
+	struct elrs_hop_obs hops[MAX_HOPS];
+	int n_hops;
+	int distinct;
+	int aligned_transitions;
+	int64_t base_sample;
+	int has_sync_phase;
+	int sync_phase;
+};
+
+/* Reconstruct conflict-free (hops[], base_sample, sync_phase_at_hop0) for candidate slot phase
+ * `slot_phase` (0 .. hop_interval - 1) of `raw[0..n_raw-1]`. Returns 1 if conflict-free, 0 on conflict. */
+static int build_hops_for_slot_phase(const struct elrs_proto *p, const struct elrs_raw_hop *raw, int n_raw,
+				     int rate_id, int gemini, int slot_phase, struct hop_cand *out)
+{
+	const struct elrs_rate_info *ri = &elrs_rates[rate_id];
+	double interval_s = (double)ri->interval_us * 1e-6 * p->fs;
+	int H = ri->hop_interval;
+
+	if (n_raw <= 0 || interval_s <= 0.0 || H <= 0)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	int64_t t0 = raw[0].sample;
+
+	out->base_sample = t0 - (int64_t)llround((double)slot_phase * interval_s);
+	int64_t prev_slot = 0;
+	uint8_t prev_ch = 0;
+
+	for (int k = 0; k < n_raw; k++) {
+		int64_t slot_k = llround((double)(raw[k].sample - t0) / interval_s) + (int64_t)slot_phase;
+		int hdelta = floor_div_i64(slot_k, H);
+		uint8_t ch = raw[k].channel;
+		int found = -1;
+
+		for (int i = 0; i < out->n_hops; i++) {
+			if (out->hops[i].hop_delta == hdelta) {
+				found = i;
+				break;
+			}
+		}
+		if (found >= 0) {
+			uint8_t ech = out->hops[found].channel;
+			int same = (ech == ch) || (gemini && (ech % ELRS_SYNC_CH) == (ch % ELRS_SYNC_CH));
+
+			if (!same)
+				return 0;
+		} else if (out->n_hops < MAX_HOPS) {
+			out->hops[out->n_hops].hop_delta = hdelta;
+			out->hops[out->n_hops].channel = ch;
+			out->n_hops++;
+			if (k > 0) {
+				int same_prev = (ch == prev_ch) ||
+						(gemini && (ch % ELRS_SYNC_CH) == (prev_ch % ELRS_SYNC_CH));
+				int mod = (int)(slot_k % H);
+
+				if (mod < 0)
+					mod += H;
+				if (!same_prev && mod == 0) {
+					out->aligned_transitions += (slot_k - prev_slot == 1) ? 4 : 1;
+				}
+			}
+		}
+		if (raw[k].is_sync && raw[k].sync_fhss_idx < ELRS_FHSS_LEN) {
+			int p0 = ((int)raw[k].sync_fhss_idx - hdelta) % ELRS_FHSS_LEN;
+
+			if (p0 < 0)
+				p0 += ELRS_FHSS_LEN;
+			out->has_sync_phase = 1;
+			out->sync_phase = p0;
+		}
+		prev_slot = slot_k;
+		prev_ch = ch;
+	}
+
+	int distinct = 0;
+
+	for (int i = 0; i < out->n_hops; i++) {
+		int seen = 0;
+
+		for (int j = 0; j < i; j++) {
+			if (out->hops[j].channel == out->hops[i].channel ||
+			    (gemini && (out->hops[j].channel % ELRS_SYNC_CH) ==
+				       (out->hops[i].channel % ELRS_SYNC_CH))) {
+				seen = 1;
+				break;
+			}
+		}
+		if (!seen)
+			distinct++;
+	}
+	out->distinct = distinct;
+	return 1;
+}
+
+static int hop_cands_equal(const struct hop_cand *a, const struct hop_cand *b, int gemini)
+{
+	if (a->n_hops != b->n_hops || a->has_sync_phase != b->has_sync_phase ||
+	    (a->has_sync_phase && a->sync_phase != b->sync_phase))
+		return 0;
+	for (int i = 0; i < a->n_hops; i++) {
+		if (a->hops[i].hop_delta != b->hops[i].hop_delta)
+			return 0;
+		if (a->hops[i].channel != b->hops[i].channel &&
+		    !(gemini && (a->hops[i].channel % ELRS_SYNC_CH) == (b->hops[i].channel % ELRS_SYNC_CH)))
+			return 0;
+	}
+	return 1;
+}
+
+/* Collect deduplicated conflict-free hop candidates across slot phases 0..H-1, ordered with
+ * best slot-0 transition alignment first (preferring slot_phase=0 on ties). */
+static int collect_hop_cands(const struct elrs_proto *p, const struct elrs_raw_hop *raw, int n_raw,
+			     int rate_id, int gemini, struct hop_cand out[4])
+{
+	int H = elrs_rates[rate_id].hop_interval;
+	int n_out = 0;
+
+	if (H > 4)
+		H = 4;
+	for (int s = 0; s < H; s++) {
+		struct hop_cand c;
+
+		if (!build_hops_for_slot_phase(p, raw, n_raw, rate_id, gemini, s, &c))
+			continue;
+		int dup = -1;
+
+		for (int i = 0; i < n_out; i++) {
+			if (hop_cands_equal(&out[i], &c, gemini)) {
+				dup = i;
+				break;
+			}
+		}
+		if (dup >= 0) {
+			if (c.aligned_transitions > out[dup].aligned_transitions)
+				out[dup] = c;
+		} else {
+			out[n_out++] = c;
+		}
+	}
+	/* Stable sort descending by aligned_transitions so best-aligned candidate is out[0]. */
+	for (int i = 1; i < n_out; i++) {
+		struct hop_cand key = out[i];
+		int j = i - 1;
+
+		while (j >= 0 && out[j].aligned_transitions < key.aligned_transitions) {
+			out[j + 1] = out[j];
+			j--;
+		}
+		out[j + 1] = key;
+	}
+	return n_out;
+}
+
+static void apply_hop_cand(struct elrs_link *l, const struct hop_cand *c)
+{
+	l->n_hops = c->n_hops;
+	if (c->n_hops > 0)
+		memcpy(l->hops, c->hops, (size_t)c->n_hops * sizeof(c->hops[0]));
+	l->base_sample = c->base_sample;
+	l->has_sync_phase = c->has_sync_phase;
+	l->sync_phase_at_hop0 = c->sync_phase;
+}
+
 /* Returns 1 if `l` is still valid upon return, 0 if invalidated while p->lock was dropped for seed search. */
 static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int channel, int64_t sample,
 			       const struct elrs_rx_meta *m)
 {
 	const struct elrs_rate_info *ri = &elrs_rates[l->rate_id];
 	double hop_samples = (double)ri->interval_us * (double)ri->hop_interval * 1e-6 * p->fs;
-	double gemini_us = (double)ri->interval_us * 0.35;
-	if (gemini_us > 1500.0)
-		gemini_us = 1500.0;
-	double gemini_win = gemini_us * 1e-6 * p->fs;	/* simultaneous Gemini partner window (< 0.35 * interval) */
 
 	if (l->state == LINK_LOCKED) {
 		/* Verify decoded packet's observed channel against predicted FHSS slot (±1 hop for
@@ -1539,9 +1833,9 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 			if (l->lock_fhss_consec_miss >= 8 || (l->lock_fhss_cnt >= 16 && misses >= 13)) {
 				l->state = LINK_DISCOVERING;
 				l->n_hops = 0;
-				l->has_hop_anchor = 0;
+				l->n_raw_hops = 0;
 				l->has_sync_phase = 0;
-				l->search_tried_hops = 0;
+				l->search_tried_seq = 0;
 				l->lock_fhss_win = 0;
 				l->lock_fhss_cnt = 0;
 				l->lock_fhss_consec_miss = 0;
@@ -1550,236 +1844,173 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 		return 1;
 	}
 
-	if (l->n_hops == 0) {
-		l->base_sample = sample;
-		l->last_hop_sample = sample;
-		l->hops[0].hop_delta = 0;
-		l->hops[0].channel = (uint8_t)channel;
-		l->n_hops = 1;
+	raw_hops_insert(p, l, channel, sample, 0, 0);
+	if (l->n_raw_hops <= 0)
 		return 1;
-	}
 
-	/* Detect Gemini dual-channel TX: simultaneous partner channel (ch +/- 40) within gemini_win.
-	 * Note: once hop_anchor is established, do NOT suppress a new hop whose channel happens to be
-	 * prev_ch +/- 40 (1-in-79 chance on consecutive hops); hdelta deduplication below handles same-hop! */
-	int prev_ch = (int)l->hops[l->n_hops - 1].channel;
-	double dt_last = fabs((double)(sample - l->last_hop_sample));
-
-	if (abs(channel - prev_ch) == ELRS_SYNC_CH &&
-	    (dt_last < gemini_win || (l->gemini_mode && !l->has_hop_anchor && dt_last < 1.5 * hop_samples))) {
-		if (!l->gemini_mode) {
-			l->gemini_mode = 1;
-			/* If the previous entry was a false hop transition caused by the other Gemini
-			 * channel arriving before gemini_mode was known, roll it back cleanly. */
-			if (l->n_hops >= 2 &&
-			    (l->hops[l->n_hops - 1].channel % ELRS_SYNC_CH) ==
-			    (l->hops[l->n_hops - 2].channel % ELRS_SYNC_CH)) {
-				l->n_hops--;
-				if (l->n_hops == 1) {
-					l->has_hop_anchor = 0;
-					l->base_sample = sample;
-				}
-			}
-		}
-		if (sample > l->last_hop_sample)
-			l->last_hop_sample = sample;
-		return 1;
-	}
-
-	/* Handle out-of-order worker arrival before the first hop transition is anchored. */
-	if (l->n_hops == 1 && !l->has_hop_anchor && sample < l->base_sample) {
-		int same_first = (channel == (int)l->hops[0].channel) ||
-				 (abs(channel - (int)l->hops[0].channel) == ELRS_SYNC_CH &&
-				  (double)(l->base_sample - sample) < 1.5 * hop_samples);
-
-		if (same_first) {
-			if (abs(channel - (int)l->hops[0].channel) == ELRS_SYNC_CH)
-				l->gemini_mode = 1;
-			l->base_sample = sample;
-			return 1;
-		}
-		int64_t later_sample = l->base_sample;
-		int later_ch = (int)l->hops[0].channel;
-
-		l->base_sample = sample;
-		l->hops[0].channel = (uint8_t)channel;
-		sample = later_sample;
-		channel = later_ch;
-	}
-
-	/* Before hop_anchor is established, ignore subsequent packets belonging to hop 0.
-	 * Once hop_anchor is known, exact hdelta computation + deduplication below handles both
-	 * same-hop repeats and consecutive hops whose channels happen to differ by 40 in Gemini mode. */
-	if (!l->has_hop_anchor) {
-		int same_prev = (channel == prev_ch) ||
-				(l->gemini_mode && (channel % ELRS_SYNC_CH) == (prev_ch % ELRS_SYNC_CH));
-		if (same_prev && dt_last < 1.5 * hop_samples) {
-			if (sample > l->last_hop_sample)
-				l->last_hop_sample = sample;
-			return 1;
-		}
-	}
-
-	int hdelta;
-
-	if (!l->has_hop_anchor) {
-		/* First channel transition: this packet is packet 0 of the new hop!
-		 * Use ceil((dt - 0.15*H) / H) so both mid-hop discovery (dt = 0.25..0.75 H) and
-		 * hop-start discovery (dt = 1.0 H ± jitter) yield jump = 1. */
-		double dt = (double)(sample - l->base_sample);
-		int jump = (int)ceil((dt - 0.15 * hop_samples) / hop_samples);
-
-		if (jump < 1)
-			jump = 1;
-		hdelta = jump;
-		l->has_hop_anchor = 1;
-		l->hop_anchor_sample = sample;
-		l->hop_anchor_idx = hdelta;
-		/* Adjust base_sample back to true hop-0 start for locked-mode slot prediction. */
-		l->base_sample = sample - (int64_t)llround((double)hdelta * hop_samples);
-	} else {
-		/* If an earlier packet of the anchor hop arrives out-of-order from a parallel worker,
-		 * slide hop_anchor_sample earlier so the anchor stays pinned to slot 0/1 of that hop! */
-		if (l->n_hops >= 2 && sample < l->hop_anchor_sample &&
-		    (double)(l->hop_anchor_sample - sample) < 0.9 * hop_samples) {
-			int a_ch = (int)l->hops[1].channel;
-
-			if (channel == a_ch || (l->gemini_mode && abs(channel - a_ch) == ELRS_SYNC_CH)) {
-				l->hop_anchor_sample = sample;
-				l->base_sample = sample - (int64_t)llround((double)l->hop_anchor_idx * hop_samples);
-				return 1;
-			}
-		}
-		/* hop_anchor_sample is packet 0 of hop_anchor_idx, so packets in hop h fall in
-		 * [h, h + 1) hop intervals from anchor; floor(x + 0.15) stays accurate even if
-		 * packet 0 of a later hop is missed and we observe packet 3 of 4. */
-		hdelta = l->hop_anchor_idx +
-			 (int)floor((double)(sample - l->hop_anchor_sample) / hop_samples + 0.15);
-	}
-	if (sample > l->last_hop_sample)
-		l->last_hop_sample = sample;
-
-	/* Ignore duplicate observation on the same hop (or Gemini partner on same hop).
-	 * If a DIFFERENT non-Gemini channel lands on an existing hdelta, hop_anchor_sample was
-	 * anchored late (e.g. slot 3 on L500 under worker jitter); reset and re-anchor cleanly! */
-	for (int i = 0; i < l->n_hops; i++) {
-		if (l->hops[i].hop_delta == hdelta) {
-			if (l->hops[i].channel == (uint8_t)channel)
-				return 1;
-			if (abs((int)l->hops[i].channel - channel) == ELRS_SYNC_CH) {
-				l->gemini_mode = 1;
-				return 1;
-			}
-			l->n_hops = 1;
-			l->has_hop_anchor = 0;
-			l->has_sync_phase = 0;
-			l->search_tried_hops = 0;
-			l->base_sample = sample;
-			l->last_hop_sample = sample;
-			l->hops[0].hop_delta = 0;
-			l->hops[0].channel = (uint8_t)channel;
-			l->state = LINK_DISCOVERING;
-			return 1;
-		}
-	}
-	if (l->n_hops < MAX_HOPS) {
-		l->hops[l->n_hops].hop_delta = hdelta;
-		l->hops[l->n_hops].channel = (uint8_t)channel;
-		l->n_hops++;
-	}
-
-	/* If we already have the exact seed (from FLRC sync word), require >= 4 distinct channels
-	 * matching fhss_seq before locking phase (prevents random 2-hop false locks on clutter). */
+	/* If we already have the exact seed (from FLRC sync word), infer F1000 vs F500
+	 * non-destructively across all sorted raw_hops[] and require >= 4 distinct channels
+	 * matching a unique (rate_id, phase) before locking. */
 	if (l->has_seed) {
-		int distinct = 0;
-		int gem = l->gemini_mode;
+		int inferred = (!l->rate_confirmed && l->modem == ELRS_MODEM_FLRC)
+				   ? flrc_infer_rate_from_raw(p, l)
+				   : -1;
+		if (inferred >= 0 && inferred != l->rate_id)
+			l->rate_id = inferred;
 
-		for (int i = 0; i < l->n_hops; i++) {
-			int seen = 0;
+		int cand_rates[2];
+		int n_cand_rates = 0;
 
-			for (int j = 0; j < i; j++) {
-				if (l->hops[j].channel == l->hops[i].channel ||
-				    (gem && (l->hops[j].channel % ELRS_SYNC_CH) == (l->hops[i].channel % ELRS_SYNC_CH))) {
-					seen = 1;
-					break;
-				}
-			}
-			if (!seen)
-				distinct++;
+		cand_rates[n_cand_rates++] = l->rate_id;
+		if (!l->rate_confirmed && l->modem == ELRS_MODEM_FLRC && inferred < 0) {
+			cand_rates[n_cand_rates++] =
+				(l->rate_id == ELRS_RATE_F1000) ? ELRS_RATE_F500 : ELRS_RATE_F1000;
 		}
-		if (l->n_hops < 4 || distinct < 4)
-			return 1;
+
+		struct hop_cand cur_cands[4];
+		int n_cur = collect_hop_cands(p, l->raw_hops, l->n_raw_hops, l->rate_id, l->gemini_mode, cur_cands);
+
+		if (n_cur > 0) {
+			apply_hop_cand(l, &cur_cands[0]);
+		} else {
+			l->n_hops = 1;
+			l->hops[0].hop_delta = 0;
+			l->hops[0].channel = l->raw_hops[0].channel;
+			l->base_sample = l->raw_hops[0].sample;
+		}
 
 		elrs_fhss_generate_ver(l->seed, l->version, l->fhss_seq);
-		int matches = 0, best_p = 0;
+		int gem = l->gemini_mode;
+		int n_sols = 0;
+		int sol_rate = l->rate_id, sol_phase = 0, sol_align = -1;
+		struct hop_cand sol_cand;
+		int any_eligible = 0;
 
-		for (int blk = 0; blk < 3; blk++) {
-			int base = blk * ELRS_BLOCK_LEN;
+		memset(&sol_cand, 0, sizeof(sol_cand));
+		for (int r_i = 0; r_i < n_cand_rates; r_i++) {
+			int rid = cand_rates[r_i];
+			int H = elrs_rates[rid].hop_interval;
 
-			for (int k = 0; k < ELRS_BLOCK_LEN; k++) {
-				uint8_t sc = gem ? (uint8_t)(l->fhss_seq[base + k] % ELRS_SYNC_CH)
-						 : l->fhss_seq[base + k];
-				uint8_t oc = gem ? (uint8_t)(l->hops[0].channel % ELRS_SYNC_CH)
-						 : l->hops[0].channel;
+			for (int s = 0; s < H; s++) {
+				struct hop_cand hc;
 
-				if (sc != oc)
+				if (!build_hops_for_slot_phase(p, l->raw_hops, l->n_raw_hops, rid, gem, s, &hc))
 					continue;
-				int p0 = base + k;
-				int ok = 1;
+				if (hc.n_hops < 4 || hc.distinct < 4)
+					continue;
+				any_eligible = 1;
+				for (int blk = 0; blk < 3; blk++) {
+					int base = blk * ELRS_BLOCK_LEN;
 
-				for (int i = 0; i < l->n_hops; i++) {
-					int idx = (p0 + l->hops[i].hop_delta) % ELRS_FHSS_LEN;
+					for (int k = 0; k < ELRS_BLOCK_LEN; k++) {
+						uint8_t sc = gem ? (uint8_t)(l->fhss_seq[base + k] % ELRS_SYNC_CH)
+								 : l->fhss_seq[base + k];
+						uint8_t oc = gem ? (uint8_t)(hc.hops[0].channel % ELRS_SYNC_CH)
+								 : hc.hops[0].channel;
 
-					if (idx < 0)
-						idx += ELRS_FHSS_LEN;
-					uint8_t c_seq = gem ? (uint8_t)(l->fhss_seq[idx] % ELRS_SYNC_CH)
-							    : l->fhss_seq[idx];
-					uint8_t c_obs = gem ? (uint8_t)(l->hops[i].channel % ELRS_SYNC_CH)
-							    : l->hops[i].channel;
+						if (sc != oc)
+							continue;
+						int p0 = base + k;
+						int ok = 1;
 
-					if (c_seq != c_obs) {
-						ok = 0;
-						break;
+						for (int i = 0; i < hc.n_hops; i++) {
+							int idx = (p0 + hc.hops[i].hop_delta) % ELRS_FHSS_LEN;
+
+							if (idx < 0)
+								idx += ELRS_FHSS_LEN;
+							uint8_t c_seq = gem ? (uint8_t)(l->fhss_seq[idx] % ELRS_SYNC_CH)
+									    : l->fhss_seq[idx];
+							uint8_t c_obs = gem ? (uint8_t)(hc.hops[i].channel % ELRS_SYNC_CH)
+									    : hc.hops[i].channel;
+
+							if (c_seq != c_obs) {
+								ok = 0;
+								break;
+							}
+						}
+						if (ok) {
+							if (n_sols > 0 && rid == sol_rate && p0 == sol_phase) {
+								if (hc.aligned_transitions > sol_align) {
+									sol_align = hc.aligned_transitions;
+									sol_cand = hc;
+								}
+							} else {
+								if (n_sols == 0) {
+									sol_rate = rid;
+									sol_phase = p0;
+									sol_align = hc.aligned_transitions;
+									sol_cand = hc;
+								}
+								n_sols++;
+							}
+						}
 					}
-				}
-				if (ok) {
-					best_p = p0;
-					matches++;
 				}
 			}
 		}
-		if (matches == 1) {
-			l->fhss_phase = best_p;
+
+		if (n_sols == 1) {
+			l->rate_id = sol_rate;
+			apply_hop_cand(l, &sol_cand);
+			l->fhss_phase = sol_phase;
 			l->state = LINK_LOCKED;
 			l->lock_fhss_win = 0;
 			l->lock_fhss_cnt = 0;
 			l->lock_fhss_consec_miss = 0;
 			p->n_locked++;
 			emit_lock_event(p, l, m);
-		} else if (matches == 0 && l->n_hops >= 6) {
-			/* Initial hop anchor may have been misaligned; reset and retry on fresh hops. */
-			l->n_hops = 0;
-			l->has_hop_anchor = 0;
-			l->has_sync_phase = 0;
-			l->search_tried_hops = 0;
+		} else if (n_sols == 0 && (any_eligible || n_cur == 0) && l->n_raw_hops >= 12) {
+			/* Drop oldest raw observation so an early outlier/TX-reboot never wedges discovery. */
+			memmove(&l->raw_hops[0], &l->raw_hops[1],
+				(size_t)(l->n_raw_hops - 1) * sizeof(l->raw_hops[0]));
+			l->n_raw_hops--;
 			l->state = LINK_DISCOVERING;
 		}
 		return 1;
 	}
 
-	/* Need enough distinct hop observations to avoid random false-positive locks:
-	 *   has_uid3 (128 seeds):             3 hops
-	 *   has_uid4_top2 (32k seeds):        4 hops (5 in blind Gemini without SYNC phase)
-	 *   unknown top2 (128k seeds):        5 hops (6 in Gemini) */
-	int need = l->has_uid3
-		       ? 3
-		       : (l->has_uid4_top2
-			      ? ((l->gemini_mode && !l->has_sync_phase) ? 5 : 4)
-			      : (l->gemini_mode ? 6 : 5));
+	/* LoRa / GFSK seed search loop: order-independent slot-phase reconstruction, atomic
+	 * base_sample+phase commit, and automatic re-check if new packets arrived while unlocked. */
+	for (int iter = 0; iter < 4 && l->state != LINK_LOCKED; iter++) {
+		if (l->searching)
+			return 1;
 
-	if (!l->searching && l->n_hops >= need && l->n_hops > l->search_tried_hops) {
+		struct hop_cand cands[4];
+		int n_cands = collect_hop_cands(p, l->raw_hops, l->n_raw_hops, l->rate_id, l->gemini_mode, cands);
+
+		while (n_cands == 0 && l->n_raw_hops > 1) {
+			memmove(&l->raw_hops[0], &l->raw_hops[1],
+				(size_t)(l->n_raw_hops - 1) * sizeof(l->raw_hops[0]));
+			l->n_raw_hops--;
+			n_cands = collect_hop_cands(p, l->raw_hops, l->n_raw_hops, l->rate_id, l->gemini_mode, cands);
+		}
+		if (n_cands == 0)
+			return 1;
+		apply_hop_cand(l, &cands[0]);
+
+		/* Need enough distinct hop observations to avoid random false-positive locks:
+		 *   has_uid3 (128 seeds):             3 hops
+		 *   has_uid4_top2 (32k seeds):        4 hops (5 in blind Gemini without SYNC phase)
+		 *   unknown top2 (128k seeds):        5 hops (6 in Gemini) */
+		int need = l->has_uid3
+			       ? 3
+			       : (l->has_uid4_top2
+				      ? ((l->gemini_mode && !l->has_sync_phase) ? 5 : 4)
+				      : (l->gemini_mode ? 6 : 5));
+		int have_enough = 0;
+
+		for (int ci = 0; ci < n_cands; ci++) {
+			if (cands[ci].n_hops >= need) {
+				have_enough = 1;
+				break;
+			}
+		}
+		if (!have_enough || l->raw_hops_seq == l->search_tried_seq)
+			return 1;
+
 		int link_idx = (int)(l - p->links);
 		uint32_t gen = l->gen;
+		uint32_t snap_seq = l->raw_hops_seq;
 		uint8_t uid4 = l->uid4;
 		uint8_t search_uid5 = l->has_uid5_tx ? l->uid5_tx : l->uid5;
 		int version = l->version;
@@ -1787,27 +2018,52 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 		int has_uid3 = l->has_uid3;
 		uint8_t uid3 = l->uid3;
 		int gemini = l->gemini_mode;
-		int fixed_phase = l->has_sync_phase ? l->sync_phase_at_hop0 : -1;
-		struct elrs_hop_obs hops[MAX_HOPS];
-		int n_hops = l->n_hops;
 		uint32_t seed = 0;
 		int phase = 0;
+		int found = 0;
+		int win_ci = 0;
 
-		memcpy(hops, l->hops, (size_t)n_hops * sizeof(hops[0]));
 		l->state = LINK_SEED_SEARCH;
-		l->search_tried_hops = n_hops;
+		l->search_tried_seq = snap_seq;
 		l->searching = 1;
 
-		/* Release p->lock during 32k/128k seed search so other workers continue uninterrupted. */
+		/* Release p->lock during 32k/128k seed search so other workers continue uninterrupted.
+		 * Pass 1 tests every eligible candidate at its primary phase (exact SYNC phase if known,
+		 * else free phase -1), requiring a unique (seed, phase) across all candidates.
+		 * Pass 2 runs free-phase (-1) fallback for SYNC candidates only if Pass 1 found 0 matches. */
 		pthread_mutex_unlock(&p->lock);
-		int found = seed_search_internal(uid4, search_uid5, version, has_uid4_top2,
-						 has_uid3, uid3, gemini, fixed_phase,
-						 hops, n_hops, &seed, &phase);
-		if (found == 0 && fixed_phase >= 0) {
-			/* Fallback to free phase search in case SYNC fhss_idx was off by 1 hop. */
-			found = seed_search_internal(uid4, search_uid5, version, has_uid4_top2,
-						     has_uid3, uid3, gemini, -1,
-						     hops, n_hops, &seed, &phase);
+		for (int pass = 0; pass < 2 && found == 0; pass++) {
+			for (int ci = 0; ci < n_cands; ci++) {
+				if (cands[ci].n_hops < need)
+					continue;
+				if (pass == 1 && !cands[ci].has_sync_phase)
+					continue;
+				int fixed_phase = (pass == 0 && cands[ci].has_sync_phase)
+							  ? cands[ci].sync_phase
+							  : -1;
+				uint32_t c_seed = 0;
+				int c_phase = 0;
+				int f = seed_search_internal(uid4, search_uid5, version, has_uid4_top2,
+							     has_uid3, uid3, gemini, fixed_phase,
+							     cands[ci].hops, cands[ci].n_hops,
+							     &c_seed, &c_phase);
+
+				if (f >= 2) {
+					found = 2;
+					break;
+				}
+				if (f == 1) {
+					if (found == 0) {
+						seed = c_seed;
+						phase = c_phase;
+						win_ci = ci;
+						found = 1;
+					} else if (c_seed != seed || c_phase != phase) {
+						found = 2;
+						break;
+					}
+				}
+			}
 		}
 		pthread_mutex_lock(&p->lock);
 
@@ -1823,6 +2079,7 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 			l->uid3 = (uint8_t)((seed >> 16) & 0xFFu);
 			l->has_uid3 = 1;
 			elrs_fhss_generate_ver(seed, l->version, l->fhss_seq);
+			apply_hop_cand(l, &cands[win_ci]);
 			l->fhss_phase = phase;
 			l->state = LINK_LOCKED;
 			l->lock_fhss_win = 0;
@@ -1830,14 +2087,22 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 			l->lock_fhss_consec_miss = 0;
 			p->n_locked++;
 			emit_lock_event(p, l, m);
-		} else if (found == 0 && l->n_hops >= need + 2) {
-			/* Initial hop anchor may have been misaligned; clear and retry promptly on fresh hops. */
-			l->n_hops = 0;
-			l->has_hop_anchor = 0;
-			l->has_sync_phase = 0;
-			l->search_tried_hops = 0;
-			l->state = LINK_DISCOVERING;
+			return 1;
 		}
+		if (l->state != LINK_LOCKED)
+			l->state = LINK_DISCOVERING;
+		if (l->state != LINK_LOCKED && l->raw_hops_seq != snap_seq) {
+			/* New packets arrived while unlocked; re-evaluate immediately. */
+			continue;
+		}
+		if (found == 0 && l->n_hops >= need + 2 && l->n_raw_hops > 1) {
+			/* Drop oldest raw observation so an early outlier never stalls discovery. */
+			memmove(&l->raw_hops[0], &l->raw_hops[1],
+				(size_t)(l->n_raw_hops - 1) * sizeof(l->raw_hops[0]));
+			l->n_raw_hops--;
+			l->raw_hops_seq++;
+		}
+		break;
 	}
 	return 1;
 }
@@ -1944,21 +2209,8 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 				l->last_nonce = sync_nonce;
 				l->has_nonce = 1;
 			}
-			if (fhss_idx < ELRS_FHSS_LEN && l->n_hops > 0 &&
-			    (!l->has_sync_phase || m->sample >= l->last_tx_sample)) {
-				const struct elrs_rate_info *sri = &elrs_rates[l->rate_id];
-				double hop_s = (double)sri->interval_us * (double)sri->hop_interval * 1e-6 * p->fs;
-				int cur_delta = (l->has_hop_anchor && hop_s > 0.0)
-							? (l->hop_anchor_idx +
-							   (int)llround((double)(m->sample - l->hop_anchor_sample) / hop_s))
-							: l->hops[l->n_hops - 1].hop_delta;
-				int p0 = ((int)fhss_idx - cur_delta) % ELRS_FHSS_LEN;
-
-				if (p0 < 0)
-					p0 += ELRS_FHSS_LEN;
-				l->has_sync_phase = 1;
-				l->sync_phase_at_hop0 = p0;
-			}
+			if (fhss_idx < ELRS_FHSS_LEN && l->state != LINK_LOCKED)
+				raw_hops_insert(p, l, m->channel, m->sample, 1, fhss_idx);
 			if (l->version == 3) {
 				uint8_t meta = bytes[3];
 				int sw_enc = (meta >> 7) & 1;
@@ -1971,10 +2223,8 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 					if (l->modem != ELRS_MODEM_LORA && sync_rate != l->rate_id) {
 						l->rate_id = sync_rate;
 						if (l->state != LINK_LOCKED) {
-							l->n_hops = 0;
-							l->has_hop_anchor = 0;
-							l->has_sync_phase = 0;
-							l->search_tried_hops = 0;
+							l->raw_hops_seq++;
+							l->search_tried_seq = 0;
 						}
 					}
 				}
@@ -2003,10 +2253,8 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 					if (l->modem != ELRS_MODEM_LORA && sync_rate != l->rate_id) {
 						l->rate_id = sync_rate;
 						if (l->state != LINK_LOCKED) {
-							l->n_hops = 0;
-							l->has_hop_anchor = 0;
-							l->has_sync_phase = 0;
-							l->search_tried_hops = 0;
+							l->raw_hops_seq++;
+							l->search_tried_seq = 0;
 						}
 					}
 				}
@@ -2026,9 +2274,9 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 					 (unsigned)rf_enum, l->gemini_mode ? "true" : "false",
 					 l->ota_protocol == 1 ? "mavlink" : "crsf", bytes[5], bytes[6]);
 			}
-			/* Re-attempt lock immediately now that SYNC gave uid4/uid3. */
+			/* Re-attempt lock immediately now that SYNC gave uid4/uid3/phase/rate. */
 			if (l->state != LINK_LOCKED) {
-				l->search_tried_hops = 0;
+				l->search_tried_seq = 0;
 				if (!record_hop_and_lock(p, l, m->channel, m->sample, m))
 					return;
 			}
@@ -2367,14 +2615,13 @@ static void feed_lora_locked(struct elrs_proto *p, const struct elrs_lora_pkt *p
 			l->gemini_mode = c->gemini;
 			l->tlm_denom = ri->default_tlm;
 			/* Seed hop history with the first candidate observation (only if uplink). */
-			if ((c->bytes[0] & 0x03u) != 3u) {
-				l->base_sample = c->sample;
-				l->last_hop_sample = c->sample;
-				l->hops[0].hop_delta = 0;
-				l->hops[0].channel = (uint8_t)c->channel;
-				l->n_hops = 1;
-			}
+			int cand_ch = c->channel;
+			int64_t cand_sample = c->sample;
+			int cand_ul = ((c->bytes[0] & 0x03u) != 3u);
+
 			c->used = 0;
+			if (cand_ul && !record_hop_and_lock(p, l, cand_ch, cand_sample, m))
+				return;
 			int is_dl = (ptype == 3);
 			process_link_packet(p, l, pkt->bytes, pkt->len, m, is_dl, 0, 0, tlm_req);
 			return;
@@ -2612,6 +2859,8 @@ void elrs_proto_feed_flrc(struct elrs_proto *p, const struct elrs_flrc_pkt *pkt,
 				  ? (uint16_t)((((uint16_t)l->uid4 << 8) | l->uid5) ^ (4u << 8)) & ELRS_CRC14_MASK
 				  : (uint16_t)((((uint16_t)l->uid4 << 8) | l->uid5) ^ 3u) & ELRS_CRC14_MASK;
 		l->tlm_denom = elrs_rates[l->rate_id].default_tlm;
+		if (l->version_confirmed)
+			atomic_fetch_add_explicit(&p->flrc_sync_gen, 1, memory_order_release);
 	} else {
 		if (!l->flrc_sync_word)
 			l->flrc_sync_word = pkt->sync_word;
@@ -2627,21 +2876,7 @@ void elrs_proto_feed_flrc(struct elrs_proto *p, const struct elrs_flrc_pkt *pkt,
 				l->crc_init = (uint16_t)((((uint16_t)l->uid4 << 8) | l->uid5) ^ (4u << 8)) & ELRS_CRC14_MASK;
 			}
 			l->version_confirmed = 1;
-		}
-	}
-
-	/* Distinguish F500 (2000 us inter-packet on same channel) from F1000/D500/D250 (1000 us)
-	 * even before a SYNC packet arrives. Reset hop anchor so base_sample re-locks cleanly. */
-	if (!l->rate_confirmed && l->rate_id == ELRS_RATE_F1000 && l->last_tx_sample > 0 &&
-	    m->channel == l->last_tx_channel) {
-		double dt_us = (double)(m->sample - l->last_tx_sample) / p->fs * 1e6;
-
-		if (dt_us >= 1700.0 && dt_us <= 2300.0) {
-			l->rate_id = ELRS_RATE_F500;
-			l->state = LINK_DISCOVERING;
-			l->n_hops = 0;
-			l->has_hop_anchor = 0;
-			l->search_tried_hops = 0;
+			atomic_fetch_add_explicit(&p->flrc_sync_gen, 1, memory_order_release);
 		}
 	}
 
@@ -2876,11 +3111,13 @@ int elrs_proto_match_locked(struct elrs_proto *p, int channel, int64_t sample,
 					  out_lora_mask, NULL, out_any_locked);
 }
 
-int elrs_proto_known_flrc_syncs(struct elrs_proto *p, uint32_t *dst, int max_dst)
+int elrs_proto_known_flrc_syncs_gen(struct elrs_proto *p, uint32_t *dst, int max_dst, uint32_t *out_gen)
 {
 	int n = 0;
 
 	pthread_mutex_lock(&p->lock);
+	if (out_gen)
+		*out_gen = atomic_load_explicit(&p->flrc_sync_gen, memory_order_acquire);
 	for (int i = 0; i < MAX_LINKS && n < max_dst; i++) {
 		if (p->links[i].state != LINK_FREE && p->links[i].modem == ELRS_MODEM_FLRC &&
 		    p->links[i].has_seed && p->links[i].version_confirmed)
@@ -2888,6 +3125,16 @@ int elrs_proto_known_flrc_syncs(struct elrs_proto *p, uint32_t *dst, int max_dst
 	}
 	pthread_mutex_unlock(&p->lock);
 	return n;
+}
+
+int elrs_proto_known_flrc_syncs(struct elrs_proto *p, uint32_t *dst, int max_dst)
+{
+	return elrs_proto_known_flrc_syncs_gen(p, dst, max_dst, NULL);
+}
+
+uint32_t elrs_proto_flrc_sync_gen(const struct elrs_proto *p)
+{
+	return atomic_load_explicit(&p->flrc_sync_gen, memory_order_acquire);
 }
 
 int elrs_proto_due_weak_hops(struct elrs_proto *p, int64_t now_sample, int tlm_only,
