@@ -734,7 +734,7 @@
       "description": "Zero-C++ upstream-compatible SoapyRemote v0x000400 RPC & high-throughput UDP/TCP IQ streaming daemon (:55132) with kernel export.c CS12/CS16 offload and AArch64 NEON + sendmmsg fast-path.",
       "category": "sdr",
       "required": false,
-      "default_selected": false,
+      "default_selected": true,
       "radio_owner": true,
       "opt_in": false,
       "status": "implemented",
@@ -765,19 +765,21 @@
     {
       "id": "minimal",
       "name": "Minimal Core & SDR",
-      "description": "Base OS, Control Hub, Network Supervisor, and Wideband SDR UDP IQ streamer only. Maximum SquashFS headroom and OTA rollback margin.",
-      "packages": ["base", "hub", "netd", "sdr"]
+      "description": "Base OS, Control Hub, Network Supervisor, and all 3 RX SDR tiers (libiio/DDC, SoapyRemote, Wideband UDP). Maximum SquashFS headroom and OTA rollback margin.",
+      "packages": ["base", "hub", "netd", "sdr", "ddcd", "soapyremote"]
     },
     {
       "id": "default",
       "name": "Default Receive-Only Suite",
-      "description": "All standard receive-only on-unit services without opt-in TX; matches historical W1700K default build.",
+      "description": "All standard receive-only on-unit services and all 3 RX SDR tiers without opt-in TX.",
       "packages": [
         "base",
         "hub",
         "netd",
         "mesh",
         "sdr",
+        "ddcd",
+        "soapyremote",
         "sniffer",
         "sigwatch",
         "gps",
@@ -787,19 +789,20 @@
         "droneid",
         "spectrum",
         "radar",
-        "ddcd",
         "fpvd"
       ]
     },
     {
       "id": "counter-uas",
       "name": "Counter-UAS & Surveillance",
-      "description": "DroneID, ExpressLRS, Wi-Fi Sniffer, SigWatch counter-surveillance, GNSS/jamming viewer, and Spectrum Analyzer.",
+      "description": "DroneID, ExpressLRS, Wi-Fi Sniffer, SigWatch counter-surveillance, GNSS/jamming viewer, Spectrum Analyzer, and all 3 RX SDR tiers.",
       "packages": [
         "base",
         "hub",
         "netd",
         "sdr",
+        "ddcd",
+        "soapyremote",
         "sniffer",
         "sigwatch",
         "gps",
@@ -811,12 +814,14 @@
     {
       "id": "ism-esb",
       "name": "2.4 GHz ISM & ESB Video",
-      "description": "Wideband 2.4 GHz BLE + IEEE 802.15.4 ISM sniffer, nRF24/ESB/XN297 sniffer, ESB Video monitor, Spectrum Analyzer, and GNSS viewer.",
+      "description": "Wideband 2.4 GHz BLE + IEEE 802.15.4 ISM sniffer, nRF24/ESB/XN297 sniffer, ESB Video monitor, Spectrum Analyzer, GNSS viewer, and all 3 RX SDR tiers.",
       "packages": [
         "base",
         "hub",
         "netd",
         "sdr",
+        "ddcd",
+        "soapyremote",
         "ism",
         "esb",
         "esb-video",
@@ -827,29 +832,32 @@
     {
       "id": "rf-survey",
       "name": "RF Survey & Sensing",
-      "description": "Tri-band Wi-Fi Sniffer, SigWatch, Spectrum Analyzer, Micro-Doppler Radar, and GNSS viewer.",
+      "description": "Tri-band Wi-Fi Sniffer, SigWatch, Spectrum Analyzer, Micro-Doppler Radar, GNSS viewer, and all 3 RX SDR tiers.",
       "packages": [
         "base",
         "hub",
         "netd",
         "sdr",
+        "ddcd",
+        "soapyremote",
         "sniffer",
         "sigwatch",
         "gps",
         "spectrum",
-        "radar",
-        "ddcd"
+        "radar"
       ]
     },
     {
       "id": "fpv",
       "name": "FPV Analog & Digital HD Suite",
-      "description": "Analog 5.8/2.4 GHz FPV receiver (fpvd), OpenIPC / WFB-ng 5.8 GHz HD FPV player (wfb + sniffer), ExpressLRS, DroneID, Spectrum Analyzer, and GNSS viewer.",
+      "description": "Analog 5.8/2.4 GHz FPV receiver (fpvd), OpenIPC / WFB-ng 5.8 GHz HD FPV player (wfb + sniffer), ExpressLRS, DroneID, Spectrum Analyzer, GNSS viewer, and all 3 RX SDR tiers.",
       "packages": [
         "base",
         "hub",
         "netd",
         "sdr",
+        "ddcd",
+        "soapyremote",
         "sniffer",
         "fpvd",
         "wfb",
@@ -862,12 +870,14 @@
     {
       "id": "audio",
       "name": "BLE Audio / Auracast & Wireless Audio Suite",
-      "description": "Live Bluetooth LE Audio / Auracast BIS + LC3 receiver (auracast), Wideband Spectrum Analyzer (with FM/AM audio demod), Enhanced ShockBurst, and GNSS viewer.",
+      "description": "Live Bluetooth LE Audio / Auracast BIS + LC3 receiver (auracast), Wideband Spectrum Analyzer (with FM/AM audio demod), Enhanced ShockBurst, GNSS viewer, and all 3 RX SDR tiers.",
       "packages": [
         "base",
         "hub",
         "netd",
         "sdr",
+        "ddcd",
+        "soapyremote",
         "auracast",
         "spectrum",
         "esb",
@@ -877,7 +887,7 @@
     {
       "id": "netops",
       "name": "Network Tap & Passive Recon Suite",
-      "description": "Inline 1G/10G L2 Network Tap & LAN Recon (tap), Multi-Unit Mesh, Tri-Band Wi-Fi Sniffer, SigWatch, Wideband SDR, and GNSS viewer.",
+      "description": "Inline 1G/10G L2 Network Tap & LAN Recon (tap), Multi-Unit Mesh, Tri-Band Wi-Fi Sniffer, SigWatch, GNSS viewer, and all 3 RX SDR tiers.",
       "packages": [
         "base",
         "hub",
@@ -886,6 +896,8 @@
         "tap",
         "wireguard",
         "sdr",
+        "ddcd",
+        "soapyremote",
         "sniffer",
         "sigwatch",
         "gps"

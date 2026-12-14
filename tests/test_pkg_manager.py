@@ -82,9 +82,20 @@ class ManifestValidationTest(unittest.TestCase):
 
     def test_all_builtin_profiles_fit_under_hard_cap_with_zero_conflicts(self):
         mf = pm.load_manifest()
+        rx_sdr_pkgs = {p.id for p in mf.packages.values() if p.category == 'sdr'}
+        self.assertEqual(rx_sdr_pkgs, {'sdr', 'ddcd', 'soapyremote'})
+        default_sel = pm.resolve_selection(manifest=mf)
+        self.assertTrue(rx_sdr_pkgs.issubset(set(default_sel.resolved)))
+        self.assertNotIn('tx', default_sel.resolved)
         for prof in pm.list_profiles(mf):
             res = pm.resolve_selection(profile=prof.id, manifest=mf)
             self.assertTrue(res.ok, f'{prof.id}: conflicts {res.conflicts}')
+            self.assertTrue(
+                rx_sdr_pkgs.issubset(set(res.resolved)),
+                f'{prof.id}: missing RX SDR packages {rx_sdr_pkgs - set(res.resolved)}',
+            )
+            if prof.id != 'full':
+                self.assertNotIn('tx', res.resolved, f'{prof.id} must not pull in opt-in tx')
             rep = pm.estimate_squashfs_budget(res.resolved, manifest=mf)
             self.assertTrue(
                 rep.within_cap,
@@ -596,6 +607,10 @@ class CLIIntegrationTest(unittest.TestCase):
             (fake_root / 'services/hub/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
             (fake_root / 'services/netd/build/unit').mkdir(parents=True)
             (fake_root / 'services/netd/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (fake_root / 'services/ddc/build/unit').mkdir(parents=True)
+            (fake_root / 'services/ddc/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (fake_root / 'services/soapyremote/build/unit').mkdir(parents=True)
+            (fake_root / 'services/soapyremote/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
 
             def fake_call(cmd, **_kwargs):
                 fw_calls.append(cmd)
@@ -604,6 +619,10 @@ class CLIIntegrationTest(unittest.TestCase):
                     (fake_root / 'services/hub/build/unit/w1700k-sdrd').write_bytes(b'ELF2')
                 elif Path(cmd[1]).parent.name == 'netd':
                     (fake_root / 'services/netd/build/unit/w1700k-netd').write_bytes(b'ELF3')
+                elif Path(cmd[1]).parent.name == 'ddc':
+                    (fake_root / 'services/ddc/build/unit/w1700k-ddcd').write_bytes(b'ELF4')
+                elif Path(cmd[1]).parent.name == 'soapyremote':
+                    (fake_root / 'services/soapyremote/build/unit/w1700k-soapyremoted').write_bytes(b'ELF5')
 
             with mock.patch.object(sd_mod, 'ROOT', fake_root), \
                     mock.patch.object(sd_mod.subprocess, 'check_call', side_effect=fake_call):
@@ -694,10 +713,10 @@ class CLIIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(r_bud.returncode, 0, r_bud.stderr)
         bud_data = json.loads(r_bud.stdout)
-        self.assertEqual(bud_data['selection']['resolved'], ['base', 'hub', 'netd', 'sdr'])
+        self.assertEqual(bud_data['selection']['resolved'], ['base', 'hub', 'netd', 'sdr', 'ddcd', 'soapyremote'])
         self.assertFalse(bud_data['selection']['requires_tx'])
 
-        # cmd_build with --profile minimal builds only firmware + hub + netd
+        # cmd_build with --profile minimal builds firmware + hub + netd + ddc + soapyremote
         called = []
         with tempfile.TemporaryDirectory() as td:
             fake_root = Path(td)
@@ -707,6 +726,10 @@ class CLIIntegrationTest(unittest.TestCase):
             (fake_root / 'services/hub/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
             (fake_root / 'services/netd/build/unit').mkdir(parents=True)
             (fake_root / 'services/netd/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (fake_root / 'services/ddc/build/unit').mkdir(parents=True)
+            (fake_root / 'services/ddc/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+            (fake_root / 'services/soapyremote/build/unit').mkdir(parents=True)
+            (fake_root / 'services/soapyremote/build.py').write_text('#!/usr/bin/env python3\n', encoding='utf-8')
 
             def fake_check_call(cmd, **_kwargs):
                 called.append(cmd)
@@ -715,12 +738,25 @@ class CLIIntegrationTest(unittest.TestCase):
                     (fake_root / 'services/hub/build/unit/w1700k-sdrd').write_bytes(b'ELF2')
                 elif Path(cmd[1]).name == 'build.py' and Path(cmd[1]).parent.name == 'netd':
                     (fake_root / 'services/netd/build/unit/w1700k-netd').write_bytes(b'ELF3')
+                elif Path(cmd[1]).name == 'build.py' and Path(cmd[1]).parent.name == 'ddc':
+                    (fake_root / 'services/ddc/build/unit/w1700k-ddcd').write_bytes(b'ELF4')
+                elif Path(cmd[1]).name == 'build.py' and Path(cmd[1]).parent.name == 'soapyremote':
+                    (fake_root / 'services/soapyremote/build/unit/w1700k-soapyremoted').write_bytes(b'ELF5')
 
             with mock.patch.object(sd_mod, 'ROOT', fake_root), \
                     mock.patch.object(sd_mod.subprocess, 'check_call', side_effect=fake_check_call):
                 sd_mod.cmd_build([], with_tx=False, profile='minimal', native=True)
             scripts = [Path(c[1]).relative_to(fake_root).as_posix() for c in called]
-            self.assertEqual(scripts, ['firmware/build.py', 'services/hub/build.py', 'services/netd/build.py'])
+            self.assertEqual(
+                scripts,
+                [
+                    'firmware/build.py',
+                    'services/hub/build.py',
+                    'services/netd/build.py',
+                    'services/ddc/build.py',
+                    'services/soapyremote/build.py',
+                ],
+            )
 
     @unittest.skipUnless(os.name == 'posix', 'fake sqtools use POSIX shell scripts')
     def test_sandbox_deploy_pack_with_prune_unselected_keeps_all_safety_gates(self):
@@ -807,7 +843,7 @@ class CLIIntegrationTest(unittest.TestCase):
             # Stamp written and inittab pruned
             stamp = json.loads((unit_dir / 'etc/w1700k/packages.json').read_text(encoding='utf-8'))
             self.assertEqual(stamp['profile'], 'minimal')
-            self.assertEqual(stamp['packages'], ['base', 'hub', 'netd', 'sdr'])
+            self.assertEqual(stamp['packages'], ['base', 'hub', 'netd', 'sdr', 'ddcd', 'soapyremote'])
             self.assertFalse(stamp['with_tx'])
             inittab = (unit_dir / 'etc/inittab').read_text(encoding='utf-8')
             self.assertIn('w1700k-netd', inittab)
