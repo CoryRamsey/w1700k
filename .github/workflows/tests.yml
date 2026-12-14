@@ -5,19 +5,19 @@
 # is opened. A pull request from a fork runs it here as well; one from a branch of this repository
 # does not, since the push to that branch already has.
 #
-# Structure (all jobs run in parallel, finishing in ~6-8 minutes wall-clock):
+# Structure (build once, share artifacts + apt cache across shards, ~7-8 minutes wall-clock):
 #   1. hygiene     — Fast static checks: include/hw macro uniqueness, POSIX `sh -n` syntax on all
 #                    overlay/init scripts, Python bytecode compile check, and core invariant tests.
-#   2. build-gates — Strict `gcc -Os -Wall -Wextra -Werror` build across all 21 services + host
-#                    programs + RX/TX firmware (catches `-Wformat-truncation` and Buildroot GCC
-#                    warnings that clang/zig miss), PLUS static AArch64 musl unit cross-compilation
-#                    of all 21 services via `zig cc -target aarch64-linux-musl -mcpu=cortex_a53`
-#                    and SquashFS package budget validation.
+#   2. build-gates — Warms the shared apt `.deb` cache once, runs strict `gcc -Os -Wall -Wextra -Werror`
+#                    across all 21 services + RX/TX firmware + host programs, builds the default host
+#                    binaries once and uploads them as a shared artifact, and cross-compiles all 21
+#                    static AArch64 musl unit services via `zig cc -target aarch64-linux-musl -mcpu=cortex_a53`.
 #   3. tui         — Full Textual Pilot UI test suite (`tests/test_w1700k_tui.py`) with Textual
 #                    installed via `uv` (0 skips).
-#   4. tests       — Full host + emulated AArch64 unit (`qemu-aarch64`) + Wireshark (`tshark`) +
-#                    `uv`/`ziglang`/`scipy` test suite across Python 3.10 and Python 3.14, sharded
-#                    4 ways so every test that needs no unit and no full Buildroot image runs fast.
+#   4. tests       — Depends on `build-gates`: restores the shared apt `.deb` cache (0 MB mirror
+#                    re-downloads) and prebuilt host/firmware artifact, then runs the full host +
+#                    emulated AArch64 (`qemu-aarch64`) + Wireshark (`tshark`) + `uv`/`ziglang`/`scipy`
+#                    test suite across Python 3.10 and Python 3.14, sharded 4 ways.
 #
 # Third-party actions are pinned by commit SHA (a tag can move; a commit cannot), and Python test
 # packages (`pyserial`, `numpy`) are pinned by version and SHA-256 hash in `.github/requirements.txt`.
@@ -34,6 +34,15 @@ permissions:
 concurrency:
   group: tests-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  APT_PACKAGES: >-
+    build-essential clang lld llvm pkg-config file
+    libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev
+    gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user tshark
+  HOST_SERVICES: >-
+    sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb
+    auracast tap wireguard ism soapyremote hub netd mesh
 
 jobs:
   hygiene:
@@ -77,10 +86,10 @@ jobs:
             tests/test_tools.py
 
   build-gates:
-    name: Strict GCC -Os -Werror and AArch64 musl cross-compile
+    name: Build once, strict GCC -Os -Werror, and AArch64 musl cross-compile
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -90,27 +99,65 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
-      - name: Install build toolchains
+      - name: Cache apt packages once for all test shards
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/apt-deb-cache
+          key: apt-debs-ubuntu-24.04-${{ hashFiles('.github/workflows/tests.yml') }}
+          restore-keys: |
+            apt-debs-ubuntu-24.04-
+
+      - name: Install build and test toolchains (warming shared apt cache)
         run: |
-          # Remove flaky third-party apt repos that can return 403/503 on ubuntu-24.04 runners.
+          set -euo pipefail
+          # Remove flaky third-party apt repos and docker-clean hook so downloaded .debs stay cached.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo rm -f /etc/apt/apt.conf.d/docker-clean
+          mkdir -p "$HOME/apt-deb-cache/partial"
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
+          echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo debconf-set-selections
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-            build-essential clang lld llvm pkg-config file \
-            libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev
+            -o Dir::Cache::Archives="$HOME/apt-deb-cache" \
+            -o APT::Keep-Downloaded-Packages=true \
+            $APT_PACKAGES
+          sudo rm -rf "$HOME/apt-deb-cache/lock" "$HOME/apt-deb-cache/partial"
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/apt-deb-cache"
 
-      - name: Build RX and TX firmware and host programs
+      - name: Build TX and RX firmware and host programs
         run: |
-          python3 build.py --native --without-tx firmware
           python3 build.py --native --with-tx firmware
+          python3 build.py --native --without-tx firmware
           CC=gcc CXX=g++ python3 build.py --native host
 
       - name: Strict GCC -Os -Wall -Wextra -Werror check across all services
         run: |
-          CC=gcc CFLAGS="-Os -Wall -Wextra -Werror" python3 build.py --native \
-            sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb auracast tap wireguard ism soapyremote hub netd mesh
+          CC=gcc CFLAGS="-Os -Wall -Wextra -Werror" python3 build.py --native $HOST_SERVICES
           CC=gcc CFLAGS="-Os -Wall -Wextra -Werror" python3 build.py --native --with-tx tx
+
+      - name: Build default host service binaries once for all test shards
+        run: |
+          python3 build.py --native $HOST_SERVICES
+          python3 build.py --native --with-tx tx
+
+      - name: Pack shared firmware and host build artifacts
+        run: |
+          set -euo pipefail
+          tar -cf ci-build-artifacts.tar \
+            firmware/build \
+            host/stream/build \
+            host/spectrum/build \
+            host/recv/build \
+            host/soapy/build \
+            services/*/build/host
+          ls -lh ci-build-artifacts.tar
+
+      - name: Upload shared build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ci-build-artifacts
+          path: ci-build-artifacts.tar
+          retention-days: 1
 
       - name: Static AArch64 musl cross-compile of all unit services (zig cc)
         run: |
@@ -175,6 +222,7 @@ jobs:
 
   tests:
     name: Test suite (Python ${{ matrix.python }}, shard ${{ matrix.shard }}/4)
+    needs: [build-gates]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -193,22 +241,36 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
-      - name: Install what the tests build and verify with
+      - name: Restore shared apt package cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/apt-deb-cache
+          key: apt-debs-ubuntu-24.04-${{ hashFiles('.github/workflows/tests.yml') }}
+          restore-keys: |
+            apt-debs-ubuntu-24.04-
+
+      - name: Install test dependencies from cached apt archives
         run: |
+          set -euo pipefail
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          mkdir -p "$HOME/apt-deb-cache/partial"
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
           echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo debconf-set-selections
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-            build-essential clang lld llvm pkg-config \
-            libfftw3-dev libsoapysdr-dev zlib1g-dev libssl-dev \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user tshark
+            -o Dir::Cache::Archives="$HOME/apt-deb-cache" \
+            $APT_PACKAGES
           python3 -m pip install --timeout 60 --require-hashes -r .github/requirements.txt
 
-      - name: Build the firmware, host programs, and host services
+      - name: Download shared firmware and host build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ci-build-artifacts
+
+      - name: Extract shared build artifacts
         run: |
-          python3 build.py --native firmware host sniffer sigwatch gps elrs esb esb-video droneid spectrum radar ddc fpv wfb auracast tap wireguard ism soapyremote hub netd mesh
-          python3 build.py --native --with-tx tx
+          tar --touch -xf ci-build-artifacts.tar
+          rm -f ci-build-artifacts.tar
 
       - name: Run shard ${{ matrix.shard }}/4 of the test suite
         id: check
