@@ -39,6 +39,17 @@
 #define SIGMA_PHASE  0.004   /* Base L1/E1/B1I carrier phase std dev (m) */
 #define MAX_BASE_M   100000.0 /* Sanity cap: 100 km max local mesh baseline */
 
+#define CNR_REF_DBHZ        40.0    /* SIGMA-epsilon C/N0 anchor (outdoors >= 40 dB-Hz -> 1.0x) */
+#define CNR_DEFICIT_MAX_C   26.0    /* Max code C/N0 deficit (20x sigma / 400x variance) */
+#define CNR_DEFICIT_MAX_P   20.0    /* Max phase C/N0 deficit (10x sigma / 100x variance) */
+#define PIVOT_STICKY_MIN_CNR 26.0   /* Minimum eff_cnr (dB-Hz) for sticky pivot retention */
+#define PIVOT_HYST_MARGIN   4.0     /* Challenger score margin required to unseat sticky pivot */
+#define LOCK_MS_MAX         600000u /* Cap normalized MSM4/MSM7 lock duration at 10 min */
+#define IRLS_K0             2.5     /* Huber / IGG-III inlier standardized residual threshold */
+#define IRLS_K1             8.0     /* IGG-III gross-outlier cutoff */
+#define IRLS_W_MIN_HUBER    1e-3    /* Minimum convex Huber weight (strictly positive -> SPD) */
+#define IRLS_W_MIN_IGG      1e-4    /* Minimum IGG-III weight (strictly positive -> SPD) */
+
 /* ---- Unified Satellite Indexing ---- */
 
 int rtk_sat_index(uint8_t sys, uint8_t prn)
@@ -713,6 +724,29 @@ static double sys_lambda_m(uint8_t sys)
 	return LAMBDA_L1;
 }
 
+/* Convert RTCM3 DF402 (MSM4 4-bit) or DF407 (MSM7 10-bit) lock time indicator to ms */
+static uint32_t msm_lock_ms(uint16_t ind, int is_msm7)
+{
+	if (!is_msm7) {
+		if (ind == 0u)
+			return 0u;
+		if (ind > 15u)
+			ind = 15u;
+		uint32_t ms = 32u << (uint32_t)(ind - 1u);
+
+		return (ms > LOCK_MS_MAX) ? LOCK_MS_MAX : ms;
+	}
+	if (ind < 64u)
+		return (uint32_t)ind;
+	uint32_t k = (uint32_t)(ind - 32u) / 32u;
+
+	if (k >= 14u)
+		return LOCK_MS_MAX;
+	uint32_t ms = ((uint32_t)ind - 32u * k) << k;
+
+	return (ms > LOCK_MS_MAX) ? LOCK_MS_MAX : ms;
+}
+
 static int decode_rtcm_msm(struct rtk_solver *s, struct rtcm_bits *b,
 			   int mtype, uint8_t sys, int is_base, uint64_t now_ms)
 {
@@ -892,6 +926,7 @@ static int decode_rtcm_msm(struct rtk_solver *s, struct rtcm_bits *b,
 			o->sat_idx = (uint8_t)sat_idx;
 			o->sig_id = sig_id;
 			o->lock_ind = lock_ind[c];
+			o->lock_ms = msm_lock_ms(lock_ind[c], is_msm7);
 			o->half_cyc = half_cyc[c];
 			o->cnr_dbhz = cnr[c];
 			o->lambda_m = lambda_m;
@@ -1267,6 +1302,11 @@ struct rtk_match {
 	double pr_b, pr_r;
 	double cp_b, cp_r;
 	uint16_t lock_b, lock_r;
+	uint32_t lock_ms_b, lock_ms_r;
+	double cnr_b, cnr_r;
+	double cnr_min;
+	double eff_cnr;
+	double piv_score;
 	double sat_ecef_r[3];
 	double dts_r;
 	double sat_ecef_b[3];
@@ -1277,7 +1317,27 @@ struct rtk_match {
 	double sig_phase;
 };
 
-/* ---- Per-Constellation Weighted Least-Squares Code DD (DGPS) ---- */
+static double match_eff_cnr(double cnr_b, double cnr_r)
+{
+	if (cnr_b > 0.0 && cnr_r > 0.0)
+		return fmin(cnr_b, cnr_r);
+	if (cnr_r > 0.0)
+		return cnr_r;
+	if (cnr_b > 0.0)
+		return cnr_b;
+	return CNR_REF_DBHZ;
+}
+
+static double match_piv_score(double eff_cnr, double el_rad, int has_cp,
+			      uint32_t lock_ms_b, uint32_t lock_ms_r)
+{
+	uint32_t lock_ms = (lock_ms_b < lock_ms_r) ? lock_ms_b : lock_ms_r;
+	double lock_bonus = has_cp ? fmin(log2(1.0 + (double)lock_ms * 1e-3), 4.0) : 0.0;
+
+	return eff_cnr + 10.0 * sin(el_rad) + lock_bonus;
+}
+
+/* ---- Per-Constellation Robust IRLS Code DD (DGPS) ---- */
 
 static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, int nm,
 			  const int piv[RTK_NSYS], double b_out[3], double *rms_out)
@@ -1292,101 +1352,172 @@ static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, 
 		r_b[i] = rb - CLIGHT * m[i].dts_b;
 	}
 
-	/* Group non-pivot satellites by constellation (skipping singletons with piv[c] < 0) */
-	int blk_idx[RTK_NSYS][RTK_MAX_FILTER_SV];
-	int blk_n[RTK_NSYS] = { 0, 0, 0 };
-	double inv_d[RTK_NSYS][RTK_MAX_FILTER_SV];
-	double sm_alpha[RTK_NSYS] = { 0.0, 0.0, 0.0 };
+	/* Group all satellites by constellation with piv[c] at k = 0 (skipping singletons).
+	 * Using pivot-anchored SD Schur-complement form is algebraically identical to exact
+	 * Sherman-Morrison DD, manifestly PSD, and gives every SV (including the pivot) an
+	 * independent clock-removed residual and Huber/IGG-III weight. */
+	int grp_idx[RTK_NSYS][RTK_MAX_FILTER_SV];
+	int grp_n[RTK_NSYS] = { 0, 0, 0 };
+	double base_inv_v[RTK_NSYS][RTK_MAX_FILTER_SV];
+	double sig_sd[RTK_NSYS][RTK_MAX_FILTER_SV];
+	double h_w[RTK_NSYS][RTK_MAX_FILTER_SV];
 	int n_dd = 0;
 
 	for (int c = 0; c < RTK_NSYS; c++) {
 		if (piv[c] < 0)
 			continue;
-		double sum_inv_d = 0.0;
+		int pi = piv[c];
+		double sp = m[pi].sig_code;
+
+		grp_idx[c][0] = pi;
+		base_inv_v[c][0] = 1.0 / (2.0 * sp * sp);
+		sig_sd[c][0] = sqrt(2.0) * sp;
+		h_w[c][0] = 1.0;
+		grp_n[c] = 1;
 
 		for (int i = 0; i < nm; i++) {
-			if (m[i].sys != (uint8_t)c || i == piv[c])
+			if (m[i].sys != (uint8_t)c || i == pi)
 				continue;
-			int k = blk_n[c]++;
+			int k = grp_n[c]++;
 			double sc = m[i].sig_code;
 
-			blk_idx[c][k] = i;
-			inv_d[c][k] = 1.0 / (2.0 * sc * sc);
-			sum_inv_d += inv_d[c][k];
+			grp_idx[c][k] = i;
+			base_inv_v[c][k] = 1.0 / (2.0 * sc * sc);
+			sig_sd[c][k] = sqrt(2.0) * sc;
+			h_w[c][k] = 1.0;
 		}
-		if (blk_n[c] > 0) {
-			double cp = 2.0 * m[piv[c]].sig_code * m[piv[c]].sig_code;
-
-			sm_alpha[c] = cp / (1.0 + cp * sum_inv_d);
-			n_dd += blk_n[c];
-		}
+		if (grp_n[c] >= 2)
+			n_dd += grp_n[c] - 1;
+		else
+			grp_n[c] = 0;
 	}
 	if (n_dd < 3)
 		return -1;
 
+	const int use_irls = (n_dd >= 4);
+	int stage = 0; /* 0: unweighted linearization, 1: convex Huber (3 iters), 2: IGG-III */
+	int stage0_it = 0;
+	int stage1_it = 0;
 	double b[3] = { 0.0, 0.0, 0.0 };
-	double rms = 0.0;
 
-	for (int it = 0; it < 6; it++) {
+	for (int it = 0; it < 12; it++) {
 		double rcv[3] = { base_ecef[0] + b[0], base_ecef[1] + b[1], base_ecef[2] + b[2] };
-		double N[9] = { 0 };
-		double g[3] = { 0 };
-		double sum_v2 = 0.0;
+		double dd_res[RTK_NSYS][RTK_MAX_FILTER_SV];
+		double dh[RTK_NSYS][RTK_MAX_FILTER_SV][3];
+		double max_r = 0.0;
 
-		/* Exact block-diagonal Sherman-Morrison R^{-1} applied independently per constellation */
 		for (int c = 0; c < RTK_NSYS; c++) {
-			int nc = blk_n[c];
+			int nc = grp_n[c];
 
-			if (nc <= 0)
+			if (nc < 2)
 				continue;
-			int pi = piv[c];
-			double los_p[3];
-			double gd_rp = geodist(m[pi].sat_ecef_r, rcv, los_p);
-
-			if (gd_rp < 0.0)
-				return -1;
-			double r_rp = gd_rp - CLIGHT * m[pi].dts_r;
-			double Hc[RTK_MAX_FILTER_SV][3];
-			double vc[RTK_MAX_FILTER_SV];
-			double sum_inv_v = 0.0;
-			double sum_inv_h[3] = { 0.0, 0.0, 0.0 };
+			double sd_res0 = 0.0;
+			double los0[3] = { 0.0, 0.0, 0.0 };
+			double sum_w = 0.0;
+			double sum_wv = 0.0;
 
 			for (int k = 0; k < nc; k++) {
-				int si = blk_idx[c][k];
+				int si = grp_idx[c][k];
 				double los_i[3];
 				double gd_ri = geodist(m[si].sat_ecef_r, rcv, los_i);
 
 				if (gd_ri < 0.0)
 					return -1;
 				double r_ri = gd_ri - CLIGHT * m[si].dts_r;
-				double dd_obs = (m[si].pr_r - m[si].pr_b) - (m[pi].pr_r - m[pi].pr_b);
-				double dd_pred = (r_ri - r_b[si]) - (r_rp - r_b[pi]);
+				double sd_res = (m[si].pr_r - m[si].pr_b) - (r_ri - r_b[si]);
 
-				vc[k] = dd_obs - dd_pred;
-				sum_v2 += vc[k] * vc[k];
-				Hc[k][0] = -(los_i[0] - los_p[0]);
-				Hc[k][1] = -(los_i[1] - los_p[1]);
-				Hc[k][2] = -(los_i[2] - los_p[2]);
-				sum_inv_v += inv_d[c][k] * vc[k];
-				sum_inv_h[0] += inv_d[c][k] * Hc[k][0];
-				sum_inv_h[1] += inv_d[c][k] * Hc[k][1];
-				sum_inv_h[2] += inv_d[c][k] * Hc[k][2];
+				if (k == 0) {
+					sd_res0 = sd_res;
+					los0[0] = los_i[0];
+					los0[1] = los_i[1];
+					los0[2] = los_i[2];
+					dd_res[c][0] = 0.0;
+					dh[c][0][0] = 0.0;
+					dh[c][0][1] = 0.0;
+					dh[c][0][2] = 0.0;
+				} else {
+					dd_res[c][k] = sd_res - sd_res0;
+					dh[c][k][0] = -(los_i[0] - los0[0]);
+					dh[c][k][1] = -(los_i[1] - los0[1]);
+					dh[c][k][2] = -(los_i[2] - los0[2]);
+				}
+				double wk = h_w[c][k] * base_inv_v[c][k];
+
+				sum_w += wk;
+				sum_wv += wk * dd_res[c][k];
 			}
+			double mean_v = sum_wv / sum_w;
+
 			for (int k = 0; k < nc; k++) {
-				double wv = inv_d[c][k] * (vc[k] - sm_alpha[c] * sum_inv_v);
-				double wh[3] = {
-					inv_d[c][k] * (Hc[k][0] - sm_alpha[c] * sum_inv_h[0]),
-					inv_d[c][k] * (Hc[k][1] - sm_alpha[c] * sum_inv_h[1]),
-					inv_d[c][k] * (Hc[k][2] - sm_alpha[c] * sum_inv_h[2]),
-				};
-				for (int r = 0; r < 3; r++) {
-					g[r] += Hc[k][r] * wv;
-					for (int col = 0; col < 3; col++)
-						N[r * 3 + col] += Hc[k][r] * wh[col];
+				double ek = dd_res[c][k] - mean_v;
+				double r = fabs(ek) / sig_sd[c][k];
+
+				if (r > max_r)
+					max_r = r;
+				if (use_irls && stage == 1) {
+					h_w[c][k] = (r <= IRLS_K0)
+						    ? 1.0
+						    : fmax(IRLS_W_MIN_HUBER, IRLS_K0 / r);
+				} else if (use_irls && stage >= 2) {
+					if (r <= IRLS_K0) {
+						h_w[c][k] = 1.0;
+					} else if (r < IRLS_K1) {
+						double t = (IRLS_K1 - r) / (IRLS_K1 - IRLS_K0);
+
+						h_w[c][k] = fmax(IRLS_W_MIN_IGG,
+								 (IRLS_K0 / r) * t * t);
+					} else {
+						h_w[c][k] = IRLS_W_MIN_IGG;
+					}
 				}
 			}
 		}
-		rms = sqrt(sum_v2 / (double)n_dd);
+
+		/* Recompute constellation Schur-complement means & normal equations with updated h_w */
+		double N[9] = { 0 };
+		double g[3] = { 0 };
+
+		for (int c = 0; c < RTK_NSYS; c++) {
+			int nc = grp_n[c];
+
+			if (nc < 2)
+				continue;
+			double sum_w = 0.0;
+			double sum_wv = 0.0;
+			double sum_wh[3] = { 0.0, 0.0, 0.0 };
+
+			for (int k = 0; k < nc; k++) {
+				double wk = h_w[c][k] * base_inv_v[c][k];
+
+				sum_w += wk;
+				sum_wv += wk * dd_res[c][k];
+				sum_wh[0] += wk * dh[c][k][0];
+				sum_wh[1] += wk * dh[c][k][1];
+				sum_wh[2] += wk * dh[c][k][2];
+			}
+			double mean_v = sum_wv / sum_w;
+			double mean_h[3] = {
+				sum_wh[0] / sum_w,
+				sum_wh[1] / sum_w,
+				sum_wh[2] / sum_w,
+			};
+
+			for (int k = 0; k < nc; k++) {
+				double wk = h_w[c][k] * base_inv_v[c][k];
+				double ek = dd_res[c][k] - mean_v;
+				double hk[3] = {
+					dh[c][k][0] - mean_h[0],
+					dh[c][k][1] - mean_h[1],
+					dh[c][k][2] - mean_h[2],
+				};
+
+				for (int r = 0; r < 3; r++) {
+					g[r] += wk * hk[r] * ek;
+					for (int col = 0; col < 3; col++)
+						N[r * 3 + col] += wk * hk[r] * hk[col];
+				}
+			}
+		}
 
 		/* Tiny Tikhonov regularization for numerical safety */
 		N[0] += 1e-8;
@@ -1403,13 +1534,100 @@ static int solve_dgps_wls(const double base_ecef[3], const struct rtk_match *m, 
 		b[0] += dx[0];
 		b[1] += dx[1];
 		b[2] += dx[2];
-		if (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2] < 1e-8)
-			break;
+
+		double dx2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+
+		if (!use_irls) {
+			if (dx2 < 1e-8)
+				break;
+		} else if (stage == 0) {
+			stage0_it++;
+			if (dx2 < 1e-8 && max_r <= IRLS_K0)
+				break;
+			if (dx2 < 50.0 * 50.0 || stage0_it >= 2) {
+				stage = 1;
+				stage1_it = 0;
+			}
+		} else if (stage == 1) {
+			stage1_it++;
+			if (dx2 < 1e-8 && max_r <= IRLS_K0)
+				break;
+			if (stage1_it >= 3)
+				stage = 2;
+		} else {
+			if (dx2 < 1e-8)
+				break;
+		}
 	}
 
+	/* Evaluate post-fit WLS-weighted RMS (DD meter scale) and effective inlier DD count at final b */
+	double rcv_fin[3] = { base_ecef[0] + b[0], base_ecef[1] + b[1], base_ecef[2] + b[2] };
+	double sum_w_all = 0.0;
+	double sum_w_e2 = 0.0;
+	double sum_unw_e2 = 0.0;
+	int cnt_unw = 0;
+	int inlier_dd = 0;
+
+	for (int c = 0; c < RTK_NSYS; c++) {
+		int nc = grp_n[c];
+
+		if (nc < 2)
+			continue;
+		double dd_res[RTK_MAX_FILTER_SV];
+		double sd_res0 = 0.0;
+		double sum_w = 0.0, sum_wv = 0.0;
+		double sum_uw = 0.0, sum_uwv = 0.0;
+
+		for (int k = 0; k < nc; k++) {
+			int si = grp_idx[c][k];
+			double gd_ri = geodist(m[si].sat_ecef_r, rcv_fin, NULL);
+
+			if (gd_ri < 0.0)
+				return -1;
+			double r_ri = gd_ri - CLIGHT * m[si].dts_r;
+			double sd_res = (m[si].pr_r - m[si].pr_b) - (r_ri - r_b[si]);
+
+			if (k == 0) {
+				sd_res0 = sd_res;
+				dd_res[0] = 0.0;
+			} else {
+				dd_res[k] = sd_res - sd_res0;
+			}
+			double wk = h_w[c][k] * base_inv_v[c][k];
+			double uwk = base_inv_v[c][k];
+
+			sum_w += wk;
+			sum_wv += wk * dd_res[k];
+			sum_uw += uwk;
+			sum_uwv += uwk * dd_res[k];
+		}
+		double mean_v = sum_wv / sum_w;
+		double mean_uv = sum_uwv / sum_uw;
+		int inliers_c = 0;
+
+		for (int k = 0; k < nc; k++) {
+			double wk = h_w[c][k] * base_inv_v[c][k];
+			double ek = dd_res[k] - mean_v;
+			double euk = dd_res[k] - mean_uv;
+
+			sum_w_all += wk;
+			sum_w_e2 += wk * ek * ek;
+			sum_unw_e2 += euk * euk;
+			cnt_unw++;
+			if (h_w[c][k] >= 0.05)
+				inliers_c++;
+		}
+		if (inliers_c >= 2)
+			inlier_dd += inliers_c - 1;
+	}
+
+	double rms = (sum_w_all > 0.0) ? sqrt(2.0 * sum_w_e2 / sum_w_all) : 999.0;
+	double unw_rms = (cnt_unw > 0) ? sqrt(2.0 * sum_unw_e2 / (double)cnt_unw) : 999.0;
 	double bnorm = sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
 
 	if (!isfinite(bnorm) || bnorm > MAX_BASE_M || !isfinite(rms) || rms > 25.0)
+		return -1;
+	if (use_irls && inlier_dd < 3 && unw_rms > 25.0)
 		return -1;
 
 	memcpy(b_out, b, sizeof(b));
@@ -1444,6 +1662,12 @@ static void kf_save_snap(const struct rtk_solver *s, struct rtk_kf_snap *sn)
 	memcpy(sn->prev_lock_r, s->prev_lock_r, sizeof(sn->prev_lock_r));
 	memcpy(sn->prev_tow, s->prev_tow, sizeof(sn->prev_tow));
 	memcpy(sn->prev_l_minus_p, s->prev_l_minus_p, sizeof(sn->prev_l_minus_p));
+	memcpy(sn->prev_piv_valid, s->prev_piv_valid, sizeof(sn->prev_piv_valid));
+	memcpy(sn->prev_piv_sat, s->prev_piv_sat, sizeof(sn->prev_piv_sat));
+	memcpy(sn->prev_ppiv_valid, s->prev_ppiv_valid, sizeof(sn->prev_ppiv_valid));
+	memcpy(sn->prev_ppiv_sat, s->prev_ppiv_sat, sizeof(sn->prev_ppiv_sat));
+	sn->prev_piv_have_tow = s->prev_piv_have_tow;
+	sn->prev_piv_tow = s->prev_piv_tow;
 	sn->cycle_slips = s->sol.cycle_slips;
 }
 
@@ -1461,7 +1685,70 @@ static void kf_restore_snap(struct rtk_solver *s, const struct rtk_kf_snap *sn)
 	memcpy(s->prev_lock_r, sn->prev_lock_r, sizeof(s->prev_lock_r));
 	memcpy(s->prev_tow, sn->prev_tow, sizeof(s->prev_tow));
 	memcpy(s->prev_l_minus_p, sn->prev_l_minus_p, sizeof(s->prev_l_minus_p));
+	memcpy(s->prev_piv_valid, sn->prev_piv_valid, sizeof(s->prev_piv_valid));
+	memcpy(s->prev_piv_sat, sn->prev_piv_sat, sizeof(s->prev_piv_sat));
+	memcpy(s->prev_ppiv_valid, sn->prev_ppiv_valid, sizeof(s->prev_ppiv_valid));
+	memcpy(s->prev_ppiv_sat, sn->prev_ppiv_sat, sizeof(s->prev_ppiv_sat));
+	s->prev_piv_have_tow = sn->prev_piv_have_tow;
+	s->prev_piv_tow = sn->prev_piv_tow;
 	s->sol.cycle_slips = sn->cycle_slips;
+}
+
+/* Read-only cycle-slip check shared by sticky pivot selection and EKF ambiguity propagation */
+static int sv_has_slip(const struct rtk_match *mi, double rover_tow,
+		       const uint8_t *prev_valid, const uint16_t *prev_lock_b,
+		       const uint16_t *prev_lock_r, const double *prev_tow,
+		       const double *prev_l_minus_p)
+{
+	uint8_t sidx = mi->sat_idx;
+
+	if (!mi->has_cp || !prev_valid[sidx])
+		return 0;
+	double dt_sv = fabs(wrap_gps_dt(rover_tow - prev_tow[sidx]));
+	double l_minus_p = (mi->cp_r - mi->cp_b) -
+			   (mi->pr_r - mi->pr_b) / mi->lambda_m;
+
+	if (dt_sv > 5.0 ||
+	    mi->lock_b < prev_lock_b[sidx] ||
+	    mi->lock_r < prev_lock_r[sidx] ||
+	    fabs(l_minus_p - prev_l_minus_p[sidx]) > 8.0)
+		return 1;
+	return 0;
+}
+
+static int select_const_pivot(const struct rtk_match *m, int nm, uint8_t sys,
+			      int require_cp, int allow_sticky,
+			      uint8_t prev_valid, uint8_t prev_sat,
+			      double rover_tow,
+			      const uint8_t *sv_prev_valid,
+			      const uint16_t *sv_prev_lock_b,
+			      const uint16_t *sv_prev_lock_r,
+			      const double *sv_prev_tow,
+			      const double *sv_prev_l_minus_p)
+{
+	int best_idx = -1;
+	double best_score = -1e9;
+	int sticky_idx = -1;
+
+	for (int i = 0; i < nm; i++) {
+		if (m[i].sys != sys)
+			continue;
+		if (require_cp && !m[i].has_cp)
+			continue;
+		if (m[i].piv_score > best_score) {
+			best_score = m[i].piv_score;
+			best_idx = i;
+		}
+		if (allow_sticky && prev_valid && m[i].sat_idx == prev_sat)
+			sticky_idx = i;
+	}
+	if (sticky_idx >= 0 && sticky_idx != best_idx &&
+	    m[sticky_idx].eff_cnr >= PIVOT_STICKY_MIN_CNR &&
+	    !sv_has_slip(&m[sticky_idx], rover_tow, sv_prev_valid,
+			 sv_prev_lock_b, sv_prev_lock_r, sv_prev_tow, sv_prev_l_minus_p) &&
+	    best_score <= m[sticky_idx].piv_score + PIVOT_HYST_MARGIN)
+		return sticky_idx;
+	return best_idx;
 }
 
 /* Joseph-form multi-constellation EKF measurement update (separate stack frame from LAMBDA).
@@ -1796,25 +2083,30 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 			continue;
 
 		int has_cp = (ro->has_cp && bo->has_cp && !ro->half_cyc && !bo->half_cyc) ? 1 : 0;
+		double cnr_b = (double)bo->cnr_dbhz;
+		double cnr_r = (double)ro->cnr_dbhz;
+		double cnr_min = (cnr_b > 0.0 && cnr_r > 0.0) ? fmin(cnr_b, cnr_r) : 0.0;
+		double eff_cnr = match_eff_cnr(cnr_b, cnr_r);
+		double piv_score = match_piv_score(eff_cnr, el, has_cp, bo->lock_ms, ro->lock_ms);
 		int slot = -1;
 
 		if (nm < RTK_MAX_FILTER_SV) {
 			slot = nm++;
 		} else {
-			/* Table full (>24 SVs): replace lowest-elevation entry from a constellation with >=3 SVs */
+			/* Table full (>24 SVs): replace lowest-quality entry from a constellation with >=3 SVs */
 			double worst_score = 1e9;
 
 			for (int k = 0; k < nm; k++) {
 				if (sys_cnt[m[k].sys] < 3)
 					continue;
-				double score = m[k].el_rad + (m[k].has_cp ? 2.0 : 0.0);
+				double score = (m[k].has_cp ? 25.0 : 0.0) + m[k].piv_score;
 
 				if (score < worst_score) {
 					worst_score = score;
 					slot = k;
 				}
 			}
-			double cand_score = el + (has_cp ? 2.0 : 0.0);
+			double cand_score = (has_cp ? 25.0 : 0.0) + piv_score;
 
 			if (slot < 0 || cand_score <= worst_score)
 				continue;
@@ -1837,6 +2129,13 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		dst->cp_r = ro->cp_cyc;
 		dst->lock_b = bo->lock_ind;
 		dst->lock_r = ro->lock_ind;
+		dst->lock_ms_b = bo->lock_ms;
+		dst->lock_ms_r = ro->lock_ms;
+		dst->cnr_b = cnr_b;
+		dst->cnr_r = cnr_r;
+		dst->cnr_min = cnr_min;
+		dst->eff_cnr = eff_cnr;
+		dst->piv_score = piv_score;
 		dst->has_cp = has_cp;
 		memcpy(dst->sat_ecef_r, sat_ecef_r, sizeof(sat_ecef_r));
 		dst->dts_r = dts_r;
@@ -1844,17 +2143,37 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		dst->dts_b = dts_b;
 		dst->el_rad = el;
 		dst->az_rad = az;
-		double sin_el = fmax(sin(el), 0.17);
-		double elev_fac = sqrt(1.0 + 1.0 / (sin_el * sin_el));
-
-		dst->sig_code = SIGMA_CODE * elev_fac;
-		dst->sig_phase = SIGMA_PHASE * elev_fac;
 
 		sys_cnt[ro->sys]++;
 		if (has_cp) {
 			sys_ph_cnt[ro->sys]++;
 			n_phase++;
 		}
+	}
+
+	/* Elevation + SIGMA-epsilon C/N0 measurement weighting (outdoors >= 40 dB-Hz -> 1.0x) */
+	int strong_cnt = 0;
+
+	for (int i = 0; i < nm; i++) {
+		if (m[i].eff_cnr >= 24.0)
+			strong_cnt++;
+	}
+	for (int i = 0; i < nm; i++) {
+		double sin_el = fmax(sin(m[i].el_rad), 0.17);
+		double elev_fac = sqrt(1.0 + 1.0 / (sin_el * sin_el));
+		double cnr_def = (m[i].eff_cnr > 0.0 && m[i].eff_cnr < CNR_REF_DBHZ)
+				 ? (CNR_REF_DBHZ - m[i].eff_cnr)
+				 : 0.0;
+		double def_code = fmin(cnr_def, CNR_DEFICIT_MAX_C);
+		double def_phase = fmin(cnr_def, CNR_DEFICIT_MAX_P);
+		double cnr_fac_code = pow(10.0, def_code / 20.0);
+		double cnr_fac_phase = pow(10.0, def_phase / 20.0);
+
+		if (strong_cnt >= 5 && !m[i].has_cp && m[i].eff_cnr < 22.0)
+			cnr_fac_code *= 2.0;
+
+		m[i].sig_code = SIGMA_CODE * elev_fac * cnr_fac_code;
+		m[i].sig_phase = SIGMA_PHASE * elev_fac * cnr_fac_phase;
 	}
 
 	s->sol.common_sats = nm;
@@ -1865,7 +2184,21 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	s->sol.tow_s = s->rover_obs.tow_s;
 	s->sol.age_s = dt_obs;
 
-	/* Select one highest-elevation pivot per constellation with >= 2 matched SVs */
+	/* Select one composite-scored sticky pivot per constellation with >= 2 matched SVs.
+	 * On same-epoch re-evaluation, read prior sticky & slip state from pre_snap so rollback is exact. */
+	int is_re_eval = (same_rover && s->pre_snap.valid);
+	const uint8_t *ref_piv_valid = is_re_eval ? s->pre_snap.prev_piv_valid : s->prev_piv_valid;
+	const uint8_t *ref_piv_sat = is_re_eval ? s->pre_snap.prev_piv_sat : s->prev_piv_sat;
+	uint8_t ref_piv_have_tow = is_re_eval ? s->pre_snap.prev_piv_have_tow : s->prev_piv_have_tow;
+	double ref_piv_tow = is_re_eval ? s->pre_snap.prev_piv_tow : s->prev_piv_tow;
+	const uint8_t *ref_sv_valid = is_re_eval ? s->pre_snap.prev_valid : s->prev_valid;
+	const uint16_t *ref_sv_lock_b = is_re_eval ? s->pre_snap.prev_lock_b : s->prev_lock_b;
+	const uint16_t *ref_sv_lock_r = is_re_eval ? s->pre_snap.prev_lock_r : s->prev_lock_r;
+	const double *ref_sv_tow = is_re_eval ? s->pre_snap.prev_tow : s->prev_tow;
+	const double *ref_sv_lmp = is_re_eval ? s->pre_snap.prev_l_minus_p : s->prev_l_minus_p;
+	int allow_piv_sticky = (ref_piv_have_tow &&
+				fabs(wrap_gps_dt(s->rover_obs.tow_s - ref_piv_tow)) <= 5.0);
+
 	int piv[RTK_NSYS] = { -1, -1, -1 };
 	int n_dd_code = 0;
 
@@ -1873,53 +2206,56 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		if (sys_cnt[c] < 2)
 			continue;
 		int prefer_cp = (sys_ph_cnt[c] >= 2);
-		double best_el = -1.0;
 
-		for (int i = 0; i < nm; i++) {
-			if (m[i].sys != (uint8_t)c)
-				continue;
-			if (prefer_cp && !m[i].has_cp)
-				continue;
-			if (m[i].el_rad > best_el) {
-				best_el = m[i].el_rad;
-				piv[c] = i;
-			}
-		}
+		piv[c] = select_const_pivot(m, nm, (uint8_t)c, prefer_cp, allow_piv_sticky,
+					    ref_piv_valid[c], ref_piv_sat[c], s->rover_obs.tow_s,
+					    ref_sv_valid, ref_sv_lock_b, ref_sv_lock_r,
+					    ref_sv_tow, ref_sv_lmp);
 		if (piv[c] >= 0)
 			n_dd_code += sys_cnt[c] - 1;
 	}
 	if (n_dd_code < 3)
 		return;
 
-	/* Primary pivot PRN for telemetry: GPS pivot if active, else highest-elevation pivot */
+	/* Primary pivot PRN for telemetry: GPS pivot if active, else highest-score pivot */
 	int primary_piv = piv[RTK_SYS_GPS];
 
 	if (primary_piv < 0) {
-		double best_el = -1.0;
+		double best_sc = -1e9;
 
 		for (int c = 0; c < RTK_NSYS; c++) {
-			if (piv[c] >= 0 && m[piv[c]].el_rad > best_el) {
-				best_el = m[piv[c]].el_rad;
+			if (piv[c] >= 0 && m[piv[c]].piv_score > best_sc) {
+				best_sc = m[piv[c]].piv_score;
 				primary_piv = piv[c];
 			}
 		}
 	}
 
-	/* Step 1: Per-Constellation Weighted Least-Squares Code DD (DGPS) */
+	/* Step 1: Per-Constellation Robust IRLS Code DD (DGPS) */
 	double b_dgps[3], rms_code = 0.0;
 
 	if (solve_dgps_wls(s->base_ecef, m, nm, piv, b_dgps, &rms_code) != 0)
 		return;
 
 	/* Latch solved epoch pair only after WLS succeeds. On same-rover re-evaluation (closer base
-	 * or late ephemeris), roll back to pre-epoch prior so kf_P, epochs_solved, and cycle_slips
-	 * are never double-counted. */
-	int is_re_eval = (same_rover && s->pre_snap.valid);
-
+	 * or late ephemeris), roll back to pre-epoch prior so kf_P, epochs_solved, sticky pivots,
+	 * and cycle_slips are never double-counted. */
 	if (is_re_eval)
 		kf_restore_snap(s, &s->pre_snap);
 	else
 		kf_save_snap(s, &s->pre_snap);
+
+	for (int c = 0; c < RTK_NSYS; c++) {
+		if (piv[c] >= 0) {
+			s->prev_piv_valid[c] = 1;
+			s->prev_piv_sat[c] = m[piv[c]].sat_idx;
+		} else {
+			s->prev_piv_valid[c] = 0;
+			s->prev_piv_sat[c] = 0;
+		}
+	}
+	s->prev_piv_have_tow = 1;
+	s->prev_piv_tow = s->rover_obs.tow_s;
 
 	s->have_solved_pair = 1;
 	s->last_solved_rover_tow = s->rover_obs.tow_s;
@@ -1944,19 +2280,19 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	int dd_sat[RTK_MAX_FILTER_SV];
 	int dd_piv[RTK_MAX_FILTER_SV];
 	int n_dd = 0;
+	int allow_ppiv_sticky = (s->kf_init &&
+				 now_ms <= s->kf_last_ms + RTK_STALE_OBS_MS &&
+				 fabs(wrap_gps_dt(s->rover_obs.tow_s - s->kf_last_tow)) <= 5.0);
 
 	for (int c = 0; c < RTK_NSYS; c++) {
 		if (sys_ph_cnt[c] < 2)
 			continue;
-		int best_m = -1;
-		double best_el = -1.0;
+		int best_m = select_const_pivot(m, nm, (uint8_t)c, 1, allow_ppiv_sticky,
+						s->prev_ppiv_valid[c], s->prev_ppiv_sat[c],
+						s->rover_obs.tow_s, s->prev_valid,
+						s->prev_lock_b, s->prev_lock_r,
+						s->prev_tow, s->prev_l_minus_p);
 
-		for (int i = 0; i < nm; i++) {
-			if (m[i].sys == (uint8_t)c && m[i].has_cp && m[i].el_rad > best_el) {
-				best_el = m[i].el_rad;
-				best_m = i;
-			}
-		}
 		if (best_m < 0)
 			continue;
 		int p_idx = np;
@@ -1974,6 +2310,8 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 	}
 
 	/* Sequential EKF Float-RTK + LAMBDA Fixed-RTK when >= 3 phase double differences exist */
+	int kf_committed = 0;
+
 	if (n_dd >= 3 && np <= RTK_MAX_FILTER_SV) {
 		double dt_kf = 1.0;
 		int time_reset = 0;
@@ -2033,16 +2371,12 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 					   (pm[i].pr_r - pm[i].pr_b) / pm[i].lambda_m;
 			int slip = 0;
 
-			if (oi >= 0 && s->prev_valid[sidx]) {
-				double dt_sv = fabs(wrap_gps_dt(s->rover_obs.tow_s - s->prev_tow[sidx]));
-
-				if (dt_sv > 5.0 ||
-				    pm[i].lock_b < s->prev_lock_b[sidx] ||
-				    pm[i].lock_r < s->prev_lock_r[sidx] ||
-				    fabs(l_minus_p - s->prev_l_minus_p[sidx]) > 8.0) {
-					slip = 1;
-					s->sol.cycle_slips++;
-				}
+			if (oi >= 0 &&
+			    sv_has_slip(&pm[i], s->rover_obs.tow_s, s->prev_valid,
+					s->prev_lock_b, s->prev_lock_r,
+					s->prev_tow, s->prev_l_minus_p)) {
+				slip = 1;
+				s->sol.cycle_slips++;
 			}
 			if (oi < 0 || slip) {
 				old_idx[i] = -1;
@@ -2093,8 +2427,18 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 		    kf_meas_update(s->base_ecef, pm, np, ppiv, dd_sat, dd_piv, n_dd,
 				   r_b, new_x, new_P, upd_x, upd_P) == 0) {
 			/* Commit EKF state */
+			kf_committed = 1;
 			s->kf_init = 1;
 			s->kf_n_sv = np;
+			for (int c = 0; c < RTK_NSYS; c++) {
+				if (ppiv[c] >= 0) {
+					s->prev_ppiv_valid[c] = 1;
+					s->prev_ppiv_sat[c] = pm[ppiv[c]].sat_idx;
+				} else {
+					s->prev_ppiv_valid[c] = 0;
+					s->prev_ppiv_sat[c] = 0;
+				}
+			}
 			for (int i = 0; i < np; i++) {
 				uint8_t sidx = pm[i].sat_idx;
 
@@ -2206,6 +2550,10 @@ static void solve_epoch(struct rtk_solver *s, uint64_t now_ms)
 			}
 		}
 	}
+	if (!kf_committed) {
+		memset(s->prev_ppiv_valid, 0, sizeof(s->prev_ppiv_valid));
+		memset(s->prev_ppiv_sat, 0, sizeof(s->prev_ppiv_sat));
+	}
 
 	/* Populate final solution (strictly finite-checked) */
 	double rover_ecef[3] = {
@@ -2283,6 +2631,12 @@ void rtk_solver_reset_filter(struct rtk_solver *s)
 	memset(s->kf_x, 0, sizeof(s->kf_x));
 	memset(s->kf_P, 0, sizeof(s->kf_P));
 	memset(s->prev_valid, 0, sizeof(s->prev_valid));
+	memset(s->prev_piv_valid, 0, sizeof(s->prev_piv_valid));
+	memset(s->prev_piv_sat, 0, sizeof(s->prev_piv_sat));
+	memset(s->prev_ppiv_valid, 0, sizeof(s->prev_ppiv_valid));
+	memset(s->prev_ppiv_sat, 0, sizeof(s->prev_ppiv_sat));
+	s->prev_piv_have_tow = 0;
+	s->prev_piv_tow = 0.0;
 	memset(&s->pre_snap, 0, sizeof(s->pre_snap));
 	s->have_solved_pair = 0;
 	s->kf_last_ms = 0;

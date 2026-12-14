@@ -90,6 +90,7 @@ struct rtk_sv_obs {
 	uint8_t has_pr;
 	uint8_t has_cp;
 	uint16_t lock_ind;      /* MSM4 (0..15) or MSM7 (0..1023) lock time indicator */
+	uint32_t lock_ms;       /* Normalized lock duration (ms) from DF402/DF407 (capped 600 s) */
 	float cnr_dbhz;         /* C/N0 in dB-Hz */
 	double lambda_m;        /* Carrier wavelength (m): L1/E1 or B1I */
 	double pr_m;            /* Pseudorange (m) */
@@ -125,7 +126,7 @@ struct rtk_solution {
 	int common_gal;         /* Common matched Galileo E1 SVs */
 	int common_bds;         /* Common matched BeiDou B1I SVs */
 	int phase_sats;         /* Common SVs with valid carrier phase */
-	int pivot_prn;          /* Primary pivot PRN (GPS if active, else highest-el pivot) */
+	int pivot_prn;          /* Primary pivot PRN (GPS if active, else highest-score pivot) */
 	double tow_s;           /* Matched rover epoch TOW (s, GPST) */
 	double age_s;           /* |tow_rover - tow_base| (s) */
 
@@ -176,6 +177,12 @@ struct rtk_kf_snap {
 	uint16_t prev_lock_r[RTK_MAX_SAT];
 	double prev_tow[RTK_MAX_SAT];
 	double prev_l_minus_p[RTK_MAX_SAT];
+	uint8_t prev_piv_valid[RTK_NSYS];
+	uint8_t prev_piv_sat[RTK_NSYS];
+	uint8_t prev_ppiv_valid[RTK_NSYS];
+	uint8_t prev_ppiv_sat[RTK_NSYS];
+	uint8_t prev_piv_have_tow;
+	double prev_piv_tow;
 	uint64_t cycle_slips;
 	enum rtk_sol_status last_status;
 };
@@ -226,6 +233,14 @@ struct rtk_solver {
 	uint16_t prev_lock_r[RTK_MAX_SAT];
 	double prev_tow[RTK_MAX_SAT];
 	double prev_l_minus_p[RTK_MAX_SAT];
+
+	/* Per-constellation sticky pivot state (hysteresis across epochs, rolled back on is_re_eval) */
+	uint8_t prev_piv_valid[RTK_NSYS];
+	uint8_t prev_piv_sat[RTK_NSYS];
+	uint8_t prev_ppiv_valid[RTK_NSYS];
+	uint8_t prev_ppiv_sat[RTK_NSYS];
+	uint8_t prev_piv_have_tow;
+	double prev_piv_tow;
 
 	/* Pre-epoch EKF snapshot so same-epoch re-evaluation (late eph) never double-counts covariance */
 	struct rtk_kf_snap pre_snap;
