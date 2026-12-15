@@ -417,6 +417,8 @@ struct elrs_link {
 	int gemini_mode;
 	int iq_invert;			/* LoRa SX1280 IQ polarity: 0 = normal, 1 = inverted */
 	int weak_disc_next_hop;		/* next hop delta to probe for weak LINK_DISCOVERING link */
+	int weak_disc_probes;		/* consecutive live discovery probes without new decoded pkt */
+	int64_t last_disc_probe_sample;	/* capture sample of last live discovery probe */
 	int ota_protocol;		/* 0 = CRSF, 1 = MAVLink */
 	int tlm_denom;			/* 0 = off, else 2..128 */
 	int switch_mode;
@@ -440,8 +442,11 @@ struct elrs_link {
 	int obs_tlm_denom;		/* learned actual DL slot period (2..128) */
 	int dl_grid_hits;
 	int64_t last_dl_sample;
+	float last_dl_snr_db;
 	int64_t dl_probe_until;
 	int64_t last_weak_sched_sample;
+	int weak_hop_misses;		/* consecutive scheduled weak-hop windows without decode */
+	int64_t last_nonce_sample;	/* capture sample when last_nonce was actually observed */
 	uint8_t last_nonce;
 	int has_nonce;
 
@@ -1957,6 +1962,8 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 			l->lock_fhss_win = 0;
 			l->lock_fhss_cnt = 0;
 			l->lock_fhss_consec_miss = 0;
+			l->weak_hop_misses = 0;
+			l->weak_disc_probes = 0;
 			p->n_locked++;
 			emit_lock_event(p, l, m);
 		} else if (n_sols == 0 && (any_eligible || n_cur == 0) && l->n_raw_hops >= 12) {
@@ -2000,7 +2007,7 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 		int have_enough = 0;
 
 		for (int ci = 0; ci < n_cands; ci++) {
-			if (cands[ci].n_hops >= need) {
+			if (cands[ci].n_hops >= need && cands[ci].distinct >= 3) {
 				have_enough = 1;
 				break;
 			}
@@ -2034,7 +2041,7 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 		pthread_mutex_unlock(&p->lock);
 		for (int pass = 0; pass < 2 && found == 0; pass++) {
 			for (int ci = 0; ci < n_cands; ci++) {
-				if (cands[ci].n_hops < need)
+				if (cands[ci].n_hops < need || cands[ci].distinct < 3)
 					continue;
 				if (pass == 1 && !cands[ci].has_sync_phase)
 					continue;
@@ -2085,6 +2092,8 @@ static int record_hop_and_lock(struct elrs_proto *p, struct elrs_link *l, int ch
 			l->lock_fhss_win = 0;
 			l->lock_fhss_cnt = 0;
 			l->lock_fhss_consec_miss = 0;
+			l->weak_hop_misses = 0;
+			l->weak_disc_probes = 0;
 			p->n_locked++;
 			emit_lock_event(p, l, m);
 			return 1;
@@ -2155,12 +2164,15 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 		l->last_channel = m->channel;
 		l->last_rssi_dbm = m->have_dbm ? m->rssi_dbm : m->rssi_dbfs;
 		l->last_snr_db = m->snr_db;
+		l->weak_hop_misses = 0;
+		l->weak_disc_probes = 0;
 	}
 	l->pkt_count++;
 	p->n_packets++;
 
-	if (have_nonce && (m->sample >= l->last_tx_sample || !l->has_nonce)) {
+	if (have_nonce && !is_downlink && (!l->has_nonce || m->sample >= l->last_nonce_sample)) {
 		l->last_nonce = nonce;
+		l->last_nonce_sample = m->sample;
 		l->has_nonce = 1;
 	}
 
@@ -2205,10 +2217,13 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 			uint8_t fhss_idx = bytes[1];
 			uint8_t sync_nonce = bytes[2];
 
-			if (!l->has_nonce || m->sample >= l->last_tx_sample) {
+			if (!l->has_nonce || m->sample >= l->last_nonce_sample) {
 				l->last_nonce = sync_nonce;
+				l->last_nonce_sample = m->sample;
 				l->has_nonce = 1;
 			}
+			nonce = sync_nonce;
+			have_nonce = 1;
 			if (fhss_idx < ELRS_FHSS_LEN && l->state != LINK_LOCKED)
 				raw_hops_insert(p, l, m->channel, m->sample, 1, fhss_idx);
 			if (l->version == 3) {
@@ -2225,6 +2240,28 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 						if (l->state != LINK_LOCKED) {
 							l->raw_hops_seq++;
 							l->search_tried_seq = 0;
+						} else {
+							int ch_ok = fhss_idx < ELRS_FHSS_LEN &&
+								    (l->fhss_seq[fhss_idx] == (uint8_t)m->channel ||
+								     (l->gemini_mode &&
+								      l->fhss_seq[fhss_idx] ==
+									  (uint8_t)elrs_gemini_ch(m->channel)));
+							if (ch_ok) {
+								l->base_sample = m->sample;
+								l->fhss_phase = (int)fhss_idx;
+								l->lock_fhss_win = 0;
+								l->lock_fhss_cnt = 0;
+								l->lock_fhss_consec_miss = 0;
+							} else {
+								l->state = LINK_DISCOVERING;
+								l->n_hops = 0;
+								l->n_raw_hops = 0;
+								l->raw_hops_seq++;
+								l->search_tried_seq = 0;
+							}
+							l->dl_grid_locked = 0;
+							l->obs_tlm_denom = 0;
+							l->dl_grid_hits = 0;
 						}
 					}
 				}
@@ -2248,6 +2285,7 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 				int tlm_idx = (flags >> 4) & 7;
 				int sync_rate = find_rate_by_sync(l->modem, 4, (int)rf_enum);
 
+				l->gemini_mode = (flags >> 3) & 1;
 				if (sync_rate >= 0) {
 					l->rate_confirmed = 1;
 					if (l->modem != ELRS_MODEM_LORA && sync_rate != l->rate_id) {
@@ -2255,12 +2293,33 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 						if (l->state != LINK_LOCKED) {
 							l->raw_hops_seq++;
 							l->search_tried_seq = 0;
+						} else {
+							int ch_ok = fhss_idx < ELRS_FHSS_LEN &&
+								    (l->fhss_seq[fhss_idx] == (uint8_t)m->channel ||
+								     (l->gemini_mode &&
+								      l->fhss_seq[fhss_idx] ==
+									  (uint8_t)elrs_gemini_ch(m->channel)));
+							if (ch_ok) {
+								l->base_sample = m->sample;
+								l->fhss_phase = (int)fhss_idx;
+								l->lock_fhss_win = 0;
+								l->lock_fhss_cnt = 0;
+								l->lock_fhss_consec_miss = 0;
+							} else {
+								l->state = LINK_DISCOVERING;
+								l->n_hops = 0;
+								l->n_raw_hops = 0;
+								l->raw_hops_seq++;
+								l->search_tried_seq = 0;
+							}
+							l->dl_grid_locked = 0;
+							l->obs_tlm_denom = 0;
+							l->dl_grid_hits = 0;
 						}
 					}
 				}
 				l->switch_mode = sw_enc;
 				l->tlm_denom = tlm_ratio_table[tlm_idx];
-				l->gemini_mode = (flags >> 3) & 1;
 				l->ota_protocol = (flags >> 1) & 3;
 				l->uid4 = bytes[5];
 				l->has_uid4_top2 = 1;
@@ -2283,20 +2342,49 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 		}
 
 		/* If this uplink packet falls on a telemetry slot, request a targeted follow-up window
-		 * on the same channel immediately after TX ends (for weak quad telemetry). */
-		if (tlm_req && l->tlm_denom > 0 && l->has_nonce && (l->last_nonce % l->tlm_denom) == 0) {
+		 * on the same channel immediately after TX ends (for weak/missing quad telemetry).
+		 * On ELRS 3.x (have_nonce == 0 on RCDATA), extrapolate cur_nonce from last_nonce_sample
+		 * instead of using frozen last_nonce. Skip redundant forced-MRC windows when strong DL
+		 * is already being decoded directly via FFT bursts. */
+		if (tlm_req && l->tlm_denom > 0 && l->has_nonce) {
 			const struct elrs_rate_info *ri = &elrs_rates[l->rate_id];
-			int64_t toa_s = (int64_t)llround((double)ri->toa_us * 1e-6 * p->fs);
-			int64_t margin_s = (int64_t)llround(400e-6 * p->fs);
+			double slot_s = (double)ri->interval_us * 1e-6 * p->fs;
+			int have_cur_nonce = 0;
+			uint8_t cur_nonce = 0;
 
-			tlm_req->valid = 1;
-			tlm_req->channel = m->channel;
-			tlm_req->rate_id = l->rate_id;
-			tlm_req->iq_mode = l->modem == ELRS_MODEM_LORA
-					       ? (l->iq_invert ? ELRS_IQ_INVERTED : ELRS_IQ_NORMAL)
-					       : ELRS_IQ_AUTO;
-			tlm_req->first_sample = m->end_sample;
-			tlm_req->last_sample = m->end_sample + toa_s + 2 * margin_s;
+			if (have_nonce) {
+				cur_nonce = nonce;
+				have_cur_nonce = 1;
+			} else if (slot_s > 0.0 &&
+				   fabs((double)(m->sample - l->last_nonce_sample) / p->fs) < 2.0) {
+				int64_t delta = llround((double)(m->sample - l->last_nonce_sample) / slot_s);
+
+				cur_nonce = (uint8_t)(((int64_t)l->last_nonce + delta) & 0xFF);
+				have_cur_nonce = 1;
+			}
+			if (have_cur_nonce && (cur_nonce % l->tlm_denom) == 0) {
+				int tlm_period_slots = (l->dl_grid_locked && l->obs_tlm_denom >= 2)
+							   ? l->obs_tlm_denom
+							   : l->tlm_denom;
+				int64_t tlm_period_s = (int64_t)llround((double)tlm_period_slots * slot_s);
+				int need_tlm_win = !l->has_dl ||
+						   l->last_dl_snr_db < 8.0f ||
+						   (m->sample - l->last_dl_sample) > 2 * tlm_period_s;
+
+				if (need_tlm_win) {
+					int64_t toa_s = (int64_t)llround((double)ri->toa_us * 1e-6 * p->fs);
+					int64_t margin_s = (int64_t)llround(400e-6 * p->fs);
+
+					tlm_req->valid = 1;
+					tlm_req->channel = m->channel;
+					tlm_req->rate_id = l->rate_id;
+					tlm_req->iq_mode = l->modem == ELRS_MODEM_LORA
+							       ? (l->iq_invert ? ELRS_IQ_INVERTED : ELRS_IQ_NORMAL)
+							       : ELRS_IQ_AUTO;
+					tlm_req->first_sample = m->end_sample;
+					tlm_req->last_sample = m->end_sample + toa_s + 2 * margin_s;
+				}
+			}
 		}
 	} else {
 		/* Downlink (RX -> TX): LINKSTATS and/or StubbornSender DATA.
@@ -2328,8 +2416,10 @@ static void process_link_packet(struct elrs_proto *p, struct elrs_link *l, const
 					}
 				}
 			}
-			if (!l->has_dl || m->sample > l->last_dl_sample)
+			if (!l->has_dl || m->sample >= l->last_dl_sample) {
 				l->last_dl_sample = m->sample;
+				l->last_dl_snr_db = m->snr_db;
+			}
 			if (!l->has_dl) {
 				l->has_dl = 1;
 				l->dl_probe_until = m->sample + (int64_t)llround(0.35 * p->fs);
@@ -2515,7 +2605,7 @@ static void feed_lora_locked(struct elrs_proto *p, const struct elrs_lora_pkt *p
 				return;
 			}
 			if (l->has_nonce) {
-				double steps = (double)(m->sample - l->last_tx_sample) / p->fs * 1e6 /
+				double steps = (double)(m->sample - l->last_nonce_sample) / p->fs * 1e6 /
 					       (double)ri->interval_us;
 				int exp_steps = (int)llround(steps);
 				uint8_t exp_nonce = (uint8_t)((l->last_nonce + exp_steps) & 0xFF);
@@ -3008,9 +3098,10 @@ int elrs_proto_should_decode_ex(struct elrs_proto *p, int channel, int64_t sampl
 			want = 1;
 			break;
 		}
-		if (l->tlm_denom > 0 && l->has_nonce) {
-			int pkt_delta = (int)llround((double)(sample - l->last_tx_sample) / slot_s);
-			int est_nonce = (l->last_nonce + pkt_delta) & 0xFF;
+		if (l->tlm_denom > 0 && l->has_nonce &&
+		    fabs((double)(sample - l->last_nonce_sample) / p->fs) < 2.0) {
+			int64_t pkt_delta = llround((double)(sample - l->last_nonce_sample) / slot_s);
+			int est_nonce = (int)(((int64_t)l->last_nonce + pkt_delta) & 0xFF);
 
 			if ((est_nonce % l->tlm_denom) == 0) {
 				want = 1;
@@ -3156,7 +3247,13 @@ int elrs_proto_due_weak_hops(struct elrs_proto *p, int64_t now_sample, int tlm_o
 
 		if (silent_s > 3.0)
 			continue;
-		if (l->last_snr_db >= 8.0f && silent_s < 0.08)
+		/* In --mode tlm, intentional UL shedding leaves ~333 ms trickle gaps; raise the
+		 * strong-link silence gate above trickle so strong links never self-DoS weak hops. */
+		double strong_silence_s = tlm_only ? 0.50 : 0.08;
+
+		if (l->last_snr_db >= 8.0f && silent_s < strong_silence_s)
+			continue;
+		if (l->weak_hop_misses >= 24)
 			continue;
 		const struct elrs_rate_info *ri = &elrs_rates[l->rate_id];
 		double slot_s = (double)ri->interval_us * 1e-6 * p->fs;
@@ -3175,6 +3272,13 @@ int elrs_proto_due_weak_hops(struct elrs_proto *p, int64_t now_sample, int tlm_o
 
 		if (h_end > now_sample || h_start <= l->last_weak_sched_sample || h_start <= l->last_sample)
 			continue;
+		/* Stepped backoff on consecutive unanswered weak hops (e.g. TX powered off). */
+		if (l->weak_hop_misses >= 8 && l->last_weak_sched_sample > 0) {
+			double min_gap_s = (l->weak_hop_misses >= 16) ? 0.25 : 0.10;
+
+			if ((double)(h_start - l->last_weak_sched_sample) / p->fs < min_gap_s)
+				continue;
+		}
 		/* In mode=tlm with a locked DL grid, keep windows containing a DL slot plus ~4 Hz trickle. */
 		if (tlm_only && l->dl_grid_locked && l->obs_tlm_denom >= 2 &&
 		    (double)(h_start - l->last_weak_sched_sample) / p->fs < 0.25) {
@@ -3203,6 +3307,7 @@ int elrs_proto_due_weak_hops(struct elrs_proto *p, int64_t now_sample, int tlm_o
 		if (idx < 0)
 			idx += ELRS_FHSS_LEN;
 		l->last_weak_sched_sample = h_start;
+		l->weak_hop_misses++;
 		out[n].valid = 1;
 		out[n].channel = l->fhss_seq[idx];
 		out[n].rate_id = l->rate_id;
@@ -3247,6 +3352,13 @@ int elrs_proto_next_disc_probe(struct elrs_proto *p, int64_t now_sample, int64_t
 			double age_s = (double)(now_sample - l->last_sample) / p->fs;
 
 			if (age_s > 6.0)
+				continue;
+			/* Cap and rate-limit unanswered live discovery probes so a powered-off link
+			 * cannot flood hi_queue with forced-MRC jobs. */
+			if (l->weak_disc_probes >= 16)
+				continue;
+			if (l->last_disc_probe_sample > 0 &&
+			    (double)(now_sample - l->last_disc_probe_sample) / p->fs < 0.10)
 				continue;
 			/* Strong links lock naturally via FFT bursts; only probe weak or stalled links. */
 			if (l->last_snr_db >= 8.0f && (double)(now_sample - l->last_sample) < 1.5 * hop_s)
@@ -3296,6 +3408,10 @@ int elrs_proto_next_disc_probe(struct elrs_proto *p, int64_t now_sample, int64_t
 		if (chosen_h < 0)
 			continue;
 		l->weak_disc_next_hop = chosen_h + 1;
+		if (future_only) {
+			l->weak_disc_probes++;
+			l->last_disc_probe_sample = now_sample;
+		}
 		out->valid = 1;
 		out->rate_id = l->rate_id;
 		out->iq_mode = l->iq_invert ? ELRS_IQ_INVERTED : ELRS_IQ_NORMAL;

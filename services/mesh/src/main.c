@@ -1089,6 +1089,18 @@ static void part_sig_unpartitioned(const char *canon_svc, struct local_part_sig 
 	out->valid = 1;
 	snprintf(out->svc, sizeof(out->svc), "%s", canon_svc);
 	out->slots = 1;
+	if (strcmp(canon_svc, "elrs") == 0) {
+		/* Match fill_elrs_slot(slot=0, count=1) standalone defaults so joining a cluster
+		 * on slot 0 (same 2437.9 MHz / 160 MHz filter) never restarts w1700k-elrsd. */
+		out->band_mask = MESH_BAND_2G4;
+		out->band_id = 0;
+		out->lo_khz = 2437900;
+		out->lo_mhz = 2437;
+		out->filter_mhz = 160;
+		out->chan_start = -1;
+		out->chan_end = -1;
+		snprintf(out->mode, sizeof(out->mode), "wide");
+	}
 }
 
 static int part_sig_equal(const struct local_part_sig *a, const struct local_part_sig *b)
@@ -1099,15 +1111,16 @@ static int part_sig_equal(const struct local_part_sig *a, const struct local_par
 		return 0;
 	if (a->slots <= 1 && b->slots <= 1)
 		return 1;
-	return a->slots == b->slots &&
-	       a->band_mask == b->band_mask &&
+	/* Compare effective RF tuning parameters only: cluster membership count (slots 1<->2<->3)
+	 * and cosmetic mode labels ("wide"<->"elrs-div") must not restart a running receiver when
+	 * its actual RF band, LO, filter, and channel span are unchanged. */
+	return a->band_mask == b->band_mask &&
 	       a->band_id == b->band_id &&
 	       a->lo_mhz == b->lo_mhz &&
 	       a->lo_khz == b->lo_khz &&
 	       a->filter_mhz == b->filter_mhz &&
 	       a->chan_start == b->chan_start &&
-	       a->chan_end == b->chan_end &&
-	       strcmp(a->mode, b->mode) == 0;
+	       a->chan_end == b->chan_end;
 }
 
 static void sync_on_disk_part(struct mesh_daemon *d)

@@ -728,7 +728,7 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       "\"packets\":%llu,\"links_locked\":%llu,\"active_links\":%d,\"rc_classified_links\":%d,"
 		       "\"tlm_frames\":%llu,\"crsf_frames\":%llu,\"mavlink_frames\":%llu,"
 		       "\"mesh_packets\":%llu,\"mesh_nodes\":%d,\"mesh_messages\":%d,"
-		       "\"events\":%llu,\"converted\":%llu,\"queued\":%d,"
+		       "\"events\":%llu,\"converted\":%llu,\"queued\":%d,\"hi_queued\":%d,\"lo_queued\":%d,"
 		       "\"gps\":%s,\"links\":%s}\n",
 		       hs.listening ? "true" : "false", hs.sse_clients,
 		       (unsigned long long)hs.requests, (unsigned long long)hs.bytes_sent,
@@ -750,7 +750,8 @@ static int build_status_json(struct app_ctx *app, char *buf, size_t cap)
 		       (unsigned long long)st.mavlink_frames,
 		       (unsigned long long)st.mesh_packets, st.mesh_nodes, st.mesh_msgs,
 		       (unsigned long long)atomic_load(&app->sink->events),
-		       (unsigned long long)st.converted, st.queued, gps_buf, links);
+		       (unsigned long long)st.converted, st.queued, st.hi_queued, st.lo_queued,
+		       gps_buf, links);
 	free(links);
 	return (int)sb.len;
 }
@@ -2232,6 +2233,7 @@ int main(int argc, char **argv)
 			.fs = ELRS_DEFAULT_FS,
 			.lo_hz = ELRS_DEFAULT_LO_HZ,
 			.workers = 3,
+			.pump_cpu = -1,
 			.dual_rx = 1,
 			.mode = ELRS_MODE_TLM,
 			.mesh_preset = MESH_PRESET_AUTO,
@@ -2340,6 +2342,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	dev.cpu = o.pump_cpu;
+	o.pipe.pump_cpu = o.pump_cpu;
 	if (dev_open(&dev, o.device)) {
 		elrs_http_stop(sink.http, 0);
 		file_close(&sink);

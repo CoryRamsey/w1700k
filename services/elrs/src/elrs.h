@@ -431,6 +431,7 @@ struct elrs_pipe_cfg {
 	double fs, lo_hz;
 	int filter_mhz;			/* analog passband filter width in MHz (0 = unclamped / fs) */
 	int workers;
+	int pump_cpu;			/* >= 0: exclude this core from detector/workers; < 0 disables */
 	int dual_rx;			/* 1 = 2-path interleaved beats with dual-RX coherent MRC */
 	int mode;			/* ELRS_MODE_ALL or ELRS_MODE_TLM */
 	int proto_mode;			/* ELRS_PROTO_ELRS / MESHTASTIC / BOTH */
@@ -453,7 +454,8 @@ struct elrs_pipe_stats {
 	uint64_t packets, links_locked, tlm_frames, crsf_frames, mavlink_frames;
 	uint64_t mesh_packets, mesh_text_msgs, mesh_positions, mesh_nodeinfos, mesh_telemetries;
 	uint64_t converted, located, clock_sets;
-	int dual_rx, active_links, rc_classified_links, queued, mode, proto_mode, mesh_preset, mesh_nodes, mesh_msgs;
+	int dual_rx, active_links, rc_classified_links, queued, hi_queued, lo_queued;
+	int mode, proto_mode, mesh_preset, mesh_nodes, mesh_msgs;
 	float floor_dbfs[ELRS_CHANNELS];
 };
 

@@ -1088,6 +1088,76 @@ class LiveEsbMeshRelayE2ETest(unittest.TestCase):
         r_idle = subprocess.run(['sh', str(mesh_sh), 'apply-role', 'esb', '--rebalance'], capture_output=True, text=True, env=env)
         self.assertEqual(r_idle.returncode, 0)
 
+    def test_elrs_div_auto_rebalance_no_unnecessary_restart_on_unchanged_rf(self):
+        """Regression for Fix 8 (part_sig_equal): joining a 2nd/3rd ELRS node must NOT restart
+        slot 0 (2437.9 MHz / 160 MHz unchanged despite slots 1->2 and wide->elrs-div), while
+        slot 1 (2435.9 MHz) DOES rebalance once to apply its staggered LO."""
+        p1, p2 = _free_udp_ports(2)
+        rs1 = self.tmp / 'elrs-reb-r1.json'
+        rs2 = self.tmp / 'elrs-reb-r2.json'
+        log1 = self.tmp / 'elrs-reb-log1.jsonl'
+        log2 = self.tmp / 'elrs-reb-log2.jsonl'
+
+        def make_elrs_rebalance_script(nid, state_path, rstate_path, log_path):
+            sc = self.tmp / f'elrs-reb-ctl-{nid}.sh'
+            sc.write_text(
+                '#!/bin/sh\n'
+                'set -u\n'
+                f'STATE_F="{state_path}"\n'
+                f'RSTATE_F="{rstate_path}"\n'
+                f'LOG_F="{log_path}"\n'
+                f'ARGS_OUT=$(W1700K_MESH_SLICE="{SLICE_BIN}" W1700K_MESH_STATE="$STATE_F" '
+                f'W1700K_NETWORK_CONF="{self.tmp}/no-net.conf" W1700K_ELRS_CONF="{self.tmp}/no-elrs.conf" '
+                f'W1700K_GPS="/bin/false" "{SBIN_DIR}/w1700k-elrs" args | tr "\\n" " ")\n'
+                'printf "%s\\t%s\\n" "$*" "$ARGS_OUT" >> "$LOG_F"\n'
+                'if [ "${1:-}" = "rebalance" ]; then\n'
+                '  rm -f "$RSTATE_F"\n'
+                '  sleep 0.15\n'
+                f'  printf \'{{"session":"elrs","pid":{os.getpid()}}}\\n\' > "$RSTATE_F"\n'
+                'fi\n'
+                'exit 0\n',
+                encoding='utf-8',
+            )
+            sc.chmod(0o755)
+            return sc
+
+        n1 = self._spawn_mesh_rebalance('aa01', '02:00:00:00:04:01', p1, [p2], rs1,
+                                        make_elrs_rebalance_script('aa01', self.tmp / 'reb-aa01/state.json', rs1, log1),
+                                        grace_ms=4000, debounce_ms=400, cooldown_ms=1200)
+        n2 = self._spawn_mesh_rebalance('aa02', '02:00:00:00:04:02', p2, [p1], rs2,
+                                        make_elrs_rebalance_script('aa02', self.tmp / 'reb-aa02/state.json', rs2, log2),
+                                        grace_ms=4000, debounce_ms=400, cooldown_ms=1200)
+
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+        _wait_until(lambda: json.loads(_http_req(n2['http_port'], 'GET', '/api/state')[2]).get('cluster_size') == 2)
+
+        # 1. Start ELRS on aa01 alone (slot 0 -> 2437.9 MHz / 160 MHz wide)
+        rs1.write_text(json.dumps({'session': 'elrs', 'pid': os.getpid()}) + '\n', encoding='utf-8')
+        _wait_until(lambda: json.loads(_http_req(n1['http_port'], 'GET', '/api/state')[2])['self']['active_service'] == 'elrs')
+        time.sleep(0.8)
+        self.assertFalse(log1.exists(), 'Standalone ELRS must not rebalance')
+
+        # 2. Start ELRS on aa02 -> slots 1 -> 2 (elrs-div):
+        #    aa02 (slot 1 -> 2435.9 MHz) MUST rebalance once;
+        #    aa01 (slot 0 -> STILL 2437.9 MHz / 160 MHz) MUST NOT restart!
+        rs2.write_text(json.dumps({'session': 'elrs', 'pid': os.getpid()}) + '\n', encoding='utf-8')
+
+        def aa02_rebalanced():
+            if not log2.exists():
+                return None
+            lines = [ln for ln in log2.read_text(encoding='utf-8').splitlines() if ln.startswith('rebalance elrs\t')]
+            return lines if lines else None
+
+        l2 = _wait_until(aa02_rebalanced, timeout=6.0)
+        self.assertIn('--lo 2435900e3', l2[0])
+        self.assertIn('--filter 160', l2[0])
+
+        # Wait past debounce + cooldown and confirm aa01 had ZERO restarts and aa02 did not flap!
+        time.sleep(1.5)
+        self.assertFalse(log1.exists(), f'aa01 (slot 0, unchanged 2437.9 MHz) restarted unnecessarily: {log1.read_text() if log1.exists() else ""}')
+        l2_final = [ln for ln in log2.read_text(encoding='utf-8').splitlines() if ln.startswith('rebalance ')]
+        self.assertEqual(len(l2_final), 1, f'aa02 flapped: {l2_final}')
+
     def test_two_node_esb_macro_diversity_sync_dedup_and_restore(self):
         """Phase 3 E2E: ESB macro-diversity HTTP validation, authenticated W17D leader->follower
         propagation, spoofed W17D rejection, 4-antenna cross-node dedup merge, and clean restore."""

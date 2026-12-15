@@ -91,7 +91,7 @@ struct elrs_detect {
 	int open_pos[ELRS_CHANNELS];
 	int n_open;
 	float window[N_MAX], scale, keep, quarter_fac;
-	float dual_inv_q_fac, noise_e0, noise_e1;
+	float dual_inv_q_fac, dual_mean_inv_q_fac, noise_e0, noise_e1;
 	float quarter[N_MAX], inv_quarter[N_MAX];
 	float ch_qsum[ELRS_CHANNELS], ch_open_thr[ELRS_CHANNELS];
 	float ch_keep_thr[ELRS_CHANNELS], ch_inv_floor[ELRS_CHANNELS];
@@ -561,6 +561,22 @@ static inline float dual_inv_q(float rho)
 	return 3.4760f - (3.4760f - 2.1225f) * w;
 }
 
+/* Exact E[0.5*(p0+p1)] / Q25(Z) across per-path noise imbalance rho = min(E0,E1)/max(E0,E1):
+ *   E[Z] = 0.5*(1+rho) + 0.25/(2*rho+1) + 0.25*rho^2/(rho+2)  (exact closed-form integral)
+ *   rho = 1.0: ~1.819 (matches 1/QUARTER_DUAL = 1.813)
+ *   rho = 0.0: ~2.317 (matches 2/(3*ln(4/3)) = 2.3174, eliminating dead-RX1 floor/RSSI bias). */
+static inline float dual_mean_inv_q(float rho)
+{
+	if (rho < 0.0f)
+		rho = 0.0f;
+	else if (rho > 1.0f)
+		rho = 1.0f;
+	float emean = 0.5f * (1.0f + rho);
+	float ez = emean + 0.25f / (2.0f * rho + 1.0f) + (0.25f * rho * rho) / (rho + 2.0f);
+
+	return dual_inv_q(rho) * (emean / ez);
+}
+
 static void update_dual_noise_balance(struct elrs_detect *d,
 				      const float *re, const float *im,
 				      const float *re1, const float *im1,
@@ -599,6 +615,7 @@ static void update_dual_noise_balance(struct elrs_detect *d,
 	float rho = mx > 1e-12f ? (mn / mx) : 1.0f;
 
 	d->dual_inv_q_fac = dual_inv_q(rho);
+	d->dual_mean_inv_q_fac = dual_mean_inv_q(rho);
 }
 
 static void refresh_ch_qsum(struct elrs_detect *d)
@@ -633,7 +650,8 @@ static void refresh_ch_qsum(struct elrs_detect *d)
 
 static void publish_floors(struct elrs_detect *d)
 {
-	const float mul = (1.0f / d->quarter_fac) * d->scale;
+	const float inv_q = d->dual_rx ? d->dual_mean_inv_q_fac : (1.0f / d->quarter_fac);
+	const float mul = inv_q * d->scale;
 
 	for (int ui = 0; ui < d->n_usable; ui++) {
 		int ch = d->usable_ch[ui];
@@ -692,6 +710,7 @@ struct elrs_detect *elrs_detect_new(const struct elrs_detect_cfg *cfg, elrs_burs
 	d->slice_samples = d->dual_rx ? (ELRS_SLICE_SAMPLES / 2) : ELRS_SLICE_SAMPLES;
 	d->quarter_fac = d->dual_rx ? QUARTER_DUAL : QUARTER;
 	d->dual_inv_q_fac = DUAL_NOISE_MEAN / QUARTER_DUAL;
+	d->dual_mean_inv_q_fac = 1.0f / QUARTER_DUAL;
 	d->default_max_looks = d->dual_rx ? (MAX_LOOKS / 2) : MAX_LOOKS;
 	d->min_active = d->dual_rx ? 3 : 4;
 	d->fn = fn;
@@ -776,6 +795,7 @@ void elrs_detect_reset(struct elrs_detect *d)
 	d->noise_e0 = 0.0f;
 	d->noise_e1 = 0.0f;
 	d->dual_inv_q_fac = DUAL_NOISE_MEAN / QUARTER_DUAL;
+	d->dual_mean_inv_q_fac = 1.0f / QUARTER_DUAL;
 	d->n_open = 0;
 	d->probe_state = 0;
 	memset(d->at, 0, sizeof(d->at));
@@ -856,9 +876,11 @@ static float local_med_inv_floor(const struct elrs_detect *d, int ch)
 			v[j] = v[j - 1];
 		v[j] = qs;
 	}
+	const float inv_q = d->dual_rx ? d->dual_mean_inv_q_fac : (1.0f / d->quarter_fac);
+
 	if (k == 0)
-		return d->ch_qsum[ch] > 0.0f ? d->quarter_fac / d->ch_qsum[ch] : 0.0f;
-	return d->quarter_fac / v[k / 2];
+		return d->ch_qsum[ch] > 0.0f ? 1.0f / (d->ch_qsum[ch] * inv_q) : 0.0f;
+	return 1.0f / (v[k / 2] * inv_q);
 }
 
 static int probe_rank_top(const float acc[ELRS_CHANNELS], const int cnt[ELRS_CHANNELS],
@@ -1033,8 +1055,10 @@ static void close_burst(struct elrs_detect *d, int ch)
 	b.alt = -1;
 	b.first = (int64_t)(o->first > 0 ? o->first - 1 : 0) * d->look_samples;
 	b.last = (int64_t)(o->last + 2) * d->look_samples;
+	const float inv_q = d->dual_rx ? d->dual_mean_inv_q_fac : (1.0f / d->quarter_fac);
+
 	b.power = (float)(o->power / denom) * d->scale;
-	b.floor = d->ch_qsum[ch] * (1.0f / d->quarter_fac) * d->scale;
+	b.floor = d->ch_qsum[ch] * inv_q * d->scale;
 	b.p0 = d->dual_rx ? (float)(o->sum_p0 / denom) * d->scale : b.power;
 	b.p1 = d->dual_rx ? (float)(o->sum_p1 / denom) * d->scale : 0.0f;
 	b.min_p0 = d->dual_rx ? (o->n_active >= 4 ? o->min2_p0 : o->min_p0) * d->scale : b.power;

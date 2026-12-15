@@ -3043,5 +3043,1057 @@ class DualRxMrcTest(unittest.TestCase):
                 self.assertEqual(locks[0].get('seed'), f'{seed_f:08x}', locks[0])
 
 
+@NEEDS_CC
+@unittest.skipUnless(sys.platform == 'linux', 'Linux C hardening harnesses (ASan+UBSan)')
+class ElrsHardeningAuditTests(unittest.TestCase):
+    """Targeted ASan+UBSan regression tests for ELRS tracking, queue priority, MRC & clutter fixes."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix='w1700k-elrs-audit-')
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _compile_and_run_c(self, name, c_code, extra_srcs, timeout=45):
+        src = self.tmp / f'{name}.c'
+        exe = self.tmp / name
+        src.write_text(c_code, encoding='utf-8')
+        elrs_src = ELRS / 'src'
+        common_src = ROOT / 'services/common/src'
+        minmea_dir = ROOT / 'services/common/third_party/minmea'
+        cmd = [
+            *CC, '-std=gnu11', '-Os', '-Wall', '-Wextra', '-Werror',
+            '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-pthread',
+            '-I', str(elrs_src), '-I', str(common_src), '-I', str(minmea_dir),
+            '-I', str(ROOT / 'include'),
+            str(src), *[str(s) for s in extra_srcs], '-lm', '-o', str(exe),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, f'{name} compile failed:\n{r.stderr}')
+        env = os.environ.copy()
+        env.setdefault('ASAN_OPTIONS', 'detect_leaks=0')
+        rr = subprocess.run([str(exe)], capture_output=True, text=True, timeout=timeout, env=env)
+        self.assertEqual(rr.returncode, 0, f'{name} failed:\nSTDOUT:\n{rr.stdout}\nSTDERR:\n{rr.stderr}')
+        return rr.stdout
+
+    def test_proto_audit_fixes_weak_hops_v3_nonce_disc_probe_and_flrc_rate_reset(self):
+        """Covers:
+        1. due_weak_hops() --mode tlm strong-link trickle immunity + TX power-off backoff/cap + decode reset.
+        2. ELRS 3.x last_nonce_sample extrapolation (both sync_nonce=0 and sync_nonce=1) + duplicate DL suppression.
+        3. LINK_DISCOVERING weak-hop probe cap (<=16) and >=100 ms spacing.
+        4. Locked FLRC rate_id change cleanly re-anchors base_sample / fhss_phase.
+        """
+        c_code = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "elrs.h"
+
+static void noop_emit(void *ctx, const char *json, size_t len)
+{
+	(void)ctx;
+	(void)json;
+	(void)len;
+}
+
+static void pack_v3_crc14(uint8_t pkt[8], uint16_t init)
+{
+	pkt[0] &= 0x03u;
+	uint16_t crc = elrs_crc14_calc(pkt, 7, init);
+
+	pkt[0] |= (uint8_t)(((crc >> 8) & 0x3Fu) << 2);
+	pkt[7] = (uint8_t)(crc & 0xFFu);
+}
+
+static void make_v3_sync(uint8_t pkt[8], const uint8_t uid[6], uint8_t fhss_idx,
+			 uint8_t nonce, int tlm_idx, int rate_idx)
+{
+	uint16_t init = (uint16_t)(((uint16_t)uid[4] << 8) | uid[5]) & 0x3FFFu;
+
+	memset(pkt, 0, 8);
+	pkt[0] = 0x02u;
+	pkt[1] = fhss_idx;
+	pkt[2] = nonce;
+	pkt[3] = (uint8_t)(((tlm_idx & 7) << 4) | (rate_idx & 0x0F));
+	pkt[4] = uid[3];
+	pkt[5] = uid[4];
+	pkt[6] = uid[5];
+	pack_v3_crc14(pkt, init);
+}
+
+static void make_v3_rc(uint8_t pkt[8], const uint8_t uid[6])
+{
+	uint16_t init = (uint16_t)(((uint16_t)uid[4] << 8) | uid[5]) & 0x3FFFu;
+
+	memset(pkt, 0, 8);
+	pkt[0] = 0x00u;
+	pkt[1] = 0x55u;
+	pkt[6] = 0x80u;
+	pack_v3_crc14(pkt, init);
+}
+
+static void make_v3_dl(uint8_t pkt[8], const uint8_t uid[6])
+{
+	uint16_t init = (uint16_t)(((uint16_t)uid[4] << 8) | uid[5]) & 0x3FFFu;
+
+	memset(pkt, 0, 8);
+	pkt[0] = 0x03u;
+	pkt[1] = 0x01u;
+	pkt[2] = 60u;
+	pkt[3] = 65u;
+	pkt[4] = 100u;
+	pkt[5] = 10u;
+	pack_v3_crc14(pkt, init);
+}
+
+int main(void)
+{
+	const double fs = 160e6;
+	const int64_t slot_l500 = (int64_t)llround(0.002 * fs);
+
+	/* 1 + 2: ELRS 3.x L500 link (sync_nonce = 0, tlm_idx = 4 -> 1:16):
+	 * Lock via 3 hops, verify tlm_req fires ONLY on cur_nonce % 16 == 0 (not 100%),
+	 * suppresses duplicate DL when strong DL is active, re-enables on weak/missing DL,
+	 * does NOT trigger due_weak_hops during --mode tlm 333 ms trickle gap, and caps
+	 * TX power-off weak hops <= 24 with reset on decode. */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, noop_emit, NULL);
+		const uint8_t uid[6] = { 0x10, 0x20, 0x33, 0x44, 0x95, 0x62 };
+		uint32_t seed = ((uint32_t)(uid[2] & 0x7Fu) << 24) | ((uint32_t)uid[3] << 16) |
+				((uint32_t)uid[4] << 8) | (uint32_t)(uid[5] ^ 3u);
+		uint8_t seq[ELRS_FHSS_LEN];
+
+		elrs_fhss_generate_ver(seed, 3, seq);
+
+		int tlm_hits = 0;
+		int64_t t0 = (int64_t)llround(0.010 * fs);
+
+		for (int i = 0; i < 32; i++) {
+			struct elrs_lora_pkt lp = { 0 };
+			struct elrs_rx_meta m = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+			int ch = seq[(i / 4) % ELRS_FHSS_LEN];
+
+			if (i == 0)
+				make_v3_sync(lp.bytes, uid, 0, 0, 4, 4); /* L500 v3 enum = 4, tlm_denom = 16 */
+			else
+				make_v3_rc(lp.bytes, uid);
+			lp.len = 8;
+			lp.rate_id = ELRS_RATE_L500;
+			lp.sf = 5;
+			lp.cr = 6;
+			lp.snr_db = 18.0f;
+			m.sample = t0 + (int64_t)i * slot_l500;
+			m.end_sample = m.sample + (int64_t)llround(0.0014 * fs);
+			m.channel = ch;
+			m.rate_id = ELRS_RATE_L500;
+			m.snr_db = 18.0f;
+			elrs_proto_feed_lora(p, &lp, &m, &treq);
+			if (treq.valid) {
+				assert((i % 16) == 0);
+				tlm_hits++;
+			}
+		}
+		assert(tlm_hits == 2); /* slots 0 and 16 ONLY (not 32/32!) */
+
+		/* Feed strong DL (+18 dB) on slot 16 -> slot 32 must suppress duplicate tlm_req! */
+		{
+			struct elrs_lora_pkt dl = { 0 };
+			struct elrs_rx_meta dm = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+
+			make_v3_dl(dl.bytes, uid);
+			dl.len = 8;
+			dl.rate_id = ELRS_RATE_L500;
+			dl.sf = 5;
+			dl.cr = 6;
+			dl.snr_db = 18.0f;
+			dm.sample = t0 + 16 * slot_l500 + (int64_t)llround(0.0016 * fs);
+			dm.end_sample = dm.sample + (int64_t)llround(0.0010 * fs);
+			dm.channel = seq[4];
+			dm.rate_id = ELRS_RATE_L500;
+			dm.snr_db = 18.0f;
+			elrs_proto_feed_lora(p, &dl, &dm, &treq);
+
+			struct elrs_lora_pkt ul = { 0 };
+			struct elrs_rx_meta um = { 0 };
+
+			make_v3_rc(ul.bytes, uid);
+			ul.len = 8;
+			ul.rate_id = ELRS_RATE_L500;
+			ul.sf = 5;
+			ul.cr = 6;
+			ul.snr_db = 18.0f;
+			um.sample = t0 + 32 * slot_l500;
+			um.end_sample = um.sample + (int64_t)llround(0.0014 * fs);
+			um.channel = seq[8];
+			um.rate_id = ELRS_RATE_L500;
+			um.snr_db = 18.0f;
+			elrs_proto_feed_lora(p, &ul, &um, &treq);
+			assert(treq.valid == 0); /* duplicate DL suppressed on strong link! */
+
+			/* Feed weak DL (+4 dB < 8 dB) -> slot 48 MUST re-enable tlm_req! */
+			dm.sample = t0 + 32 * slot_l500 + (int64_t)llround(0.0016 * fs);
+			dm.end_sample = dm.sample + (int64_t)llround(0.0010 * fs);
+			dm.channel = seq[8];
+			dm.snr_db = 4.0f;
+			dl.snr_db = 4.0f;
+			elrs_proto_feed_lora(p, &dl, &dm, &treq);
+
+			um.sample = t0 + 48 * slot_l500;
+			um.end_sample = um.sample + (int64_t)llround(0.0014 * fs);
+			um.channel = seq[12];
+			elrs_proto_feed_lora(p, &ul, &um, &treq);
+			assert(treq.valid == 1); /* weak DL preserved! */
+		}
+
+		/* Check --mode tlm silence gate: 0.45 s after last_sample -> 0 weak hops! */
+		int64_t last_s = t0 + 48 * slot_l500;
+		struct elrs_tlm_req wreqs[4];
+
+		for (int ms = 20; ms <= 450; ms += 10) {
+			int nw = elrs_proto_due_weak_hops(p, last_s + (int64_t)llround((double)ms * 1e-3 * fs),
+							  1, wreqs, 4);
+			assert(nw == 0);
+		}
+		/* Simulate TX power-off over 3.0 s: total weak hops must be capped <= 24 (not 375!). */
+		int total_weak = 0;
+
+		for (int ms = 460; ms <= 3500; ms += 2) {
+			int nw = elrs_proto_due_weak_hops(p, last_s + (int64_t)llround((double)ms * 1e-3 * fs),
+							  1, wreqs, 4);
+			total_weak += nw;
+		}
+		assert(total_weak >= 8 && total_weak <= 24);
+
+		/* After decoding a fresh weak packet, misses reset and weak hops resume immediately. */
+		{
+			struct elrs_lora_pkt ul = { 0 };
+			struct elrs_rx_meta um = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+			int64_t rec_s = last_s + (int64_t)llround(4.0 * fs);
+
+			make_v3_rc(ul.bytes, uid);
+			ul.len = 8;
+			ul.rate_id = ELRS_RATE_L500;
+			ul.sf = 5;
+			ul.cr = 6;
+			ul.snr_db = 2.0f;
+			um.sample = rec_s;
+			um.end_sample = rec_s + (int64_t)llround(0.0014 * fs);
+			um.channel = seq[0];
+			um.rate_id = ELRS_RATE_L500;
+			um.snr_db = 2.0f;
+			elrs_proto_feed_lora(p, &ul, &um, &treq);
+
+			int resumed = 0;
+
+			for (int ms = 2; ms <= 80; ms += 2)
+				resumed += elrs_proto_due_weak_hops(p, rec_s + (int64_t)llround((double)ms * 1e-3 * fs),
+								    0, wreqs, 4);
+			assert(resumed >= 1);
+		}
+		elrs_proto_free(p);
+	}
+
+	/* 2b: ELRS 3.x sync_nonce = 1, tlm_denom = 16 -> slot 15 (cur_nonce=16) MUST fire tlm_req,
+	 * and stale last_nonce_sample (> 2.1 s) MUST NOT fire! */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, noop_emit, NULL);
+		const uint8_t uid[6] = { 0x10, 0x20, 0x33, 0x44, 0xA1, 0x73 };
+		uint32_t seed = ((uint32_t)(uid[2] & 0x7Fu) << 24) | ((uint32_t)uid[3] << 16) |
+				((uint32_t)uid[4] << 8) | (uint32_t)(uid[5] ^ 3u);
+		uint8_t seq[ELRS_FHSS_LEN];
+
+		elrs_fhss_generate_ver(seed, 3, seq);
+		int64_t t0 = (int64_t)llround(0.010 * fs);
+		int hit_slot15 = 0;
+
+		for (int i = 0; i < 20; i++) {
+			struct elrs_lora_pkt lp = { 0 };
+			struct elrs_rx_meta m = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+
+			if (i == 0)
+				make_v3_sync(lp.bytes, uid, 0, 1, 4, 4); /* sync_nonce = 1! */
+			else
+				make_v3_rc(lp.bytes, uid);
+			lp.len = 8;
+			lp.rate_id = ELRS_RATE_L500;
+			lp.sf = 5;
+			lp.cr = 6;
+			lp.snr_db = 16.0f;
+			m.sample = t0 + (int64_t)i * slot_l500;
+			m.end_sample = m.sample + (int64_t)llround(0.0014 * fs);
+			m.channel = seq[(i / 4) % ELRS_FHSS_LEN];
+			m.rate_id = ELRS_RATE_L500;
+			m.snr_db = 16.0f;
+			elrs_proto_feed_lora(p, &lp, &m, &treq);
+			if (i == 15 && treq.valid)
+				hit_slot15 = 1;
+			else
+				assert(treq.valid == 0);
+		}
+		assert(hit_slot15 == 1);
+
+		/* > 2.1 s later without SYNC -> stale nonce, tlm_req must be 0 */
+		struct elrs_lora_pkt lp = { 0 };
+		struct elrs_rx_meta m = { 0 };
+		struct elrs_tlm_req treq = { 0 };
+
+		make_v3_rc(lp.bytes, uid);
+		lp.len = 8;
+		lp.rate_id = ELRS_RATE_L500;
+		lp.sf = 5;
+		lp.cr = 6;
+		lp.snr_db = 16.0f;
+		m.sample = t0 + 1087 * slot_l500; /* 2.174 s later, (1 + 1087) % 16 == 0 */
+		m.end_sample = m.sample + (int64_t)llround(0.0014 * fs);
+		m.channel = seq[(1087 / 4) % ELRS_FHSS_LEN];
+		m.rate_id = ELRS_RATE_L500;
+		m.snr_db = 16.0f;
+		elrs_proto_feed_lora(p, &lp, &m, &treq);
+		assert(treq.valid == 0);
+		elrs_proto_free(p);
+	}
+
+	/* 3: LINK_DISCOVERING weak-hop probe cap (<= 16) and >= 100 ms spacing. */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, noop_emit, NULL);
+		const uint8_t uid[6] = { 0x10, 0x20, 0x33, 0x44, 0xB2, 0x55 };
+		struct elrs_lora_pkt lp = { 0 };
+		struct elrs_rx_meta m = { 0 };
+		struct elrs_tlm_req treq = { 0 };
+		int64_t t0 = (int64_t)llround(0.010 * fs);
+
+		make_v3_sync(lp.bytes, uid, 0, 0, 4, 4);
+		lp.len = 8;
+		lp.rate_id = ELRS_RATE_L500;
+		lp.sf = 5;
+		lp.cr = 6;
+		lp.snr_db = -5.0f;
+		m.sample = t0;
+		m.end_sample = t0 + (int64_t)llround(0.0014 * fs);
+		m.channel = ELRS_SYNC_CH_V3;
+		m.rate_id = ELRS_RATE_L500;
+		m.snr_db = -5.0f;
+		elrs_proto_feed_lora(p, &lp, &m, &treq);
+
+		int n_probes = 0;
+		int64_t prev_probe_s = -1;
+
+		for (int ms = 2; ms <= 6000; ms += 2) {
+			struct elrs_disc_probe_req dreq = { 0 };
+			int64_t now_s = t0 + (int64_t)llround((double)ms * 1e-3 * fs);
+
+			if (elrs_proto_next_disc_probe(p, now_s, 0, 1, &dreq)) {
+				if (prev_probe_s >= 0) {
+					double gap_s = (double)(now_s - prev_probe_s) / fs;
+
+					assert(gap_s >= 0.098);
+				}
+				prev_probe_s = now_s;
+				n_probes++;
+			}
+		}
+		assert(n_probes == 16);
+		elrs_proto_free(p);
+	}
+
+	/* 4: Locked FLRC rate_id change via SYNC cleanly re-anchors base_sample / fhss_phase. */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, noop_emit, NULL);
+		const uint8_t uid[6] = { 0xAA, 0xBB, 0x41, 0x22, 0x73, 0x19 };
+		uint32_t seed = ((uint32_t)(uid[2] & 0x7Fu) << 24) | ((uint32_t)uid[3] << 16) |
+				((uint32_t)uid[4] << 8) | (uint32_t)(uid[5] ^ 3u);
+		uint8_t seq[ELRS_FHSS_LEN];
+
+		elrs_fhss_generate_ver(seed, 3, seq);
+		int64_t t0 = (int64_t)llround(0.010 * fs);
+		int64_t slot_f1000 = (int64_t)llround(0.001 * fs);
+
+		/* Lock at F1000 (1 ms interval, 2 pkts/hop = 2 ms/hop) */
+		for (int i = 0; i < 12; i++) {
+			struct elrs_flrc_pkt fp = { 0 };
+			struct elrs_rx_meta m = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+
+			make_v3_rc(fp.bytes, uid);
+			fp.sync_word = seed;
+			fp.crc_ok = 1;
+			fp.decoded = 1;
+			fp.snr_db = 20.0f;
+			m.sample = t0 + (int64_t)i * slot_f1000;
+			m.end_sample = m.sample + (int64_t)llround(0.0004 * fs);
+			m.channel = seq[(5 + i / 2) % ELRS_FHSS_LEN];
+			m.rate_id = ELRS_RATE_F1000;
+			m.snr_db = 20.0f;
+			elrs_proto_feed_flrc(p, &fp, &m, &treq);
+		}
+		int any_locked = 0;
+
+		assert(elrs_proto_match_locked(p, seq[5 + 6], t0 + 12 * slot_f1000,
+					       NULL, NULL, NULL, &any_locked) == 1);
+		assert(any_locked == 1);
+
+		/* Feed FLRC SYNC switching rate to F500 (v3 rate_idx=1, 2 ms interval, 4 ms/hop) at fhss_idx=80 */
+		int64_t t_sw = t0 + (int64_t)llround(0.050 * fs);
+		{
+			struct elrs_flrc_pkt fp = { 0 };
+			struct elrs_rx_meta m = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+
+			make_v3_sync(fp.bytes, uid, 80, 0, 4, 1); /* F500 v3 enum = 1 */
+			fp.sync_word = seed;
+			fp.crc_ok = 1;
+			fp.decoded = 1;
+			fp.snr_db = 20.0f;
+			m.sample = t_sw;
+			m.end_sample = t_sw + (int64_t)llround(0.0004 * fs);
+			m.channel = seq[80];
+			m.rate_id = ELRS_RATE_F1000;
+			m.snr_db = 20.0f;
+			elrs_proto_feed_flrc(p, &fp, &m, &treq);
+		}
+		/* 3 hops later at F500 (3 * 4 ms = 12 ms) must match seq[83]! */
+		assert(elrs_proto_match_locked(p, seq[83], t_sw + (int64_t)llround(0.012 * fs),
+					       NULL, NULL, NULL, NULL) == 1);
+		elrs_proto_free(p);
+	}
+
+	/* 5: ELRS 4.x DL packet (+0.85 slot after UL) must NOT shift last_nonce_sample!
+	 * Verify elrs_proto_should_decode_ex() still selects exact UL TLM slot 16 (and sheds slot 17)
+	 * after a 4.x DL arrives at +0.85 * slot_s (before dl_grid_locked). */
+	{
+		struct elrs_proto *p = elrs_proto_new(fs, noop_emit, NULL);
+		const uint8_t uid[6] = { 0x01, 0x02, 0x2A, 0x77, 0x5E, 0x81 };
+		uint32_t seed = ((uint32_t)(uid[2] & 0x7Fu) << 24) | ((uint32_t)uid[3] << 16) |
+				((uint32_t)uid[4] << 8) | (uint32_t)(uid[5] ^ 4u);
+		uint16_t base_init = (uint16_t)((((uint16_t)uid[4] << 8) | uid[5]) ^ (4u << 8)) & 0x3FFFu;
+		uint8_t seq[ELRS_FHSS_LEN];
+
+		elrs_fhss_generate_ver(seed, 4, seq);
+		int64_t t0 = (int64_t)llround(0.010 * fs);
+
+		/* Lock 4.x L500 link (v4 rfRateEnum=10 for L500? Check elrs_rates[ELRS_RATE_L500].enum_v4) */
+		for (int i = 0; i <= 16; i++) {
+			struct elrs_lora_pkt lp = { 0 };
+			struct elrs_rx_meta m = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+			uint8_t nval = (uint8_t)i;
+			int ch = seq[(i / 4) % ELRS_FHSS_LEN];
+
+			if (i == 0) {
+				lp.bytes[0] = 0x02u;
+				lp.bytes[1] = 0u;
+				lp.bytes[2] = nval;
+				lp.bytes[3] = (uint8_t)elrs_rates[ELRS_RATE_L500].enum_v4;
+				lp.bytes[4] = (uint8_t)(4u << 4); /* tlm_idx=4 -> 1:16, non-gemini */
+				lp.bytes[5] = uid[4];
+				lp.bytes[6] = uid[5];
+				pack_v3_crc14(lp.bytes, base_init);
+			} else {
+				lp.bytes[0] = 0x00u;
+				lp.bytes[1] = 0x33u;
+				lp.bytes[6] = 0x80u;
+				pack_v3_crc14(lp.bytes, (uint16_t)(base_init ^ nval));
+			}
+			lp.len = 8;
+			lp.rate_id = ELRS_RATE_L500;
+			lp.sf = 5;
+			lp.cr = 6;
+			lp.snr_db = 18.0f;
+			m.sample = t0 + (int64_t)i * slot_l500;
+			m.end_sample = m.sample + (int64_t)llround(0.0014 * fs);
+			m.channel = ch;
+			m.rate_id = ELRS_RATE_L500;
+			m.snr_db = 18.0f;
+			elrs_proto_feed_lora(p, &lp, &m, &treq);
+		}
+		/* Feed a single 4.x DL packet at +0.85 * slot_l500 after slot 16 (same nonce=16, same ch). */
+		{
+			struct elrs_lora_pkt dl = { 0 };
+			struct elrs_rx_meta dm = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+
+			dl.bytes[0] = 0x00u; /* LINKSTATS (ptype 0, same nonce as UL) */
+			dl.bytes[1] = 0x00u;
+			dl.bytes[2] = 60u;
+			dl.bytes[3] = 65u;
+			dl.bytes[4] = 100u;
+			dl.bytes[5] = 10u;
+			pack_v3_crc14(dl.bytes, (uint16_t)(base_init ^ 16u));
+			dl.len = 8;
+			dl.rate_id = ELRS_RATE_L500;
+			dl.sf = 5;
+			dl.cr = 6;
+			dl.snr_db = 18.0f;
+			dm.sample = t0 + 16 * slot_l500 + (int64_t)llround(0.0017 * fs); /* +0.85 slot! */
+			dm.end_sample = dm.sample + (int64_t)llround(0.0010 * fs);
+			dm.channel = seq[4];
+			dm.rate_id = ELRS_RATE_L500;
+			dm.snr_db = 18.0f;
+			elrs_proto_feed_lora(p, &dl, &dm, &treq);
+		}
+		/* Advance past dl_probe_until (0.35 s = 175 slots) while staying < 0.333 s from last_rc_emit:
+		 * Check at slot 208 (416 ms -> refresh last_rc_emit first at slot 192 so trickle doesn't fire,
+		 * wait: easier — feed UL at slot 192, DL at +0.85 slot, wait 0.35s? Actually dl_probe_until
+		 * is only set on the FIRST DL! So after t0 + 16*2ms + 350ms = t0 + 382ms: feed 1 UL at slot 192
+		 * (sets last_rc_emit_sample = t0 + 384 ms and last_nonce_sample = t0 + 384 ms), then 1 DL at
+		 * +0.85 slot (385.7 ms; has_dl already 1 so dl_probe_until unchanged!), then query slots 208
+		 * (cur_nonce=208, 208%16==0 -> MUST decode=1) and 209 (209%16==1 -> MUST shed=0)! */
+		{
+			struct elrs_lora_pkt ul = { 0 };
+			struct elrs_rx_meta um = { 0 };
+			struct elrs_tlm_req treq = { 0 };
+			uint8_t n192 = 192u;
+
+			ul.bytes[0] = 0x00u;
+			ul.bytes[1] = 0x33u;
+			ul.bytes[6] = 0x80u;
+			pack_v3_crc14(ul.bytes, (uint16_t)(base_init ^ n192));
+			ul.len = 8;
+			ul.rate_id = ELRS_RATE_L500;
+			ul.sf = 5;
+			ul.cr = 6;
+			ul.snr_db = 18.0f;
+			um.sample = t0 + 192 * slot_l500;
+			um.end_sample = um.sample + (int64_t)llround(0.0014 * fs);
+			um.channel = seq[192 / 4];
+			um.rate_id = ELRS_RATE_L500;
+			um.snr_db = 18.0f;
+			elrs_proto_feed_lora(p, &ul, &um, &treq);
+
+			struct elrs_lora_pkt dl = { 0 };
+			struct elrs_rx_meta dm = { 0 };
+
+			dl.bytes[0] = 0x00u;
+			dl.bytes[2] = 60u;
+			dl.bytes[3] = 65u;
+			dl.bytes[4] = 100u;
+			dl.bytes[5] = 10u;
+			pack_v3_crc14(dl.bytes, (uint16_t)(base_init ^ n192));
+			dl.len = 8;
+			dl.rate_id = ELRS_RATE_L500;
+			dl.sf = 5;
+			dl.cr = 6;
+			dl.snr_db = 18.0f;
+			dm.sample = um.sample + (int64_t)llround(0.0017 * fs); /* +0.85 slot! */
+			dm.end_sample = dm.sample + (int64_t)llround(0.0010 * fs);
+			dm.channel = um.channel;
+			dm.rate_id = ELRS_RATE_L500;
+			dm.snr_db = 18.0f;
+			elrs_proto_feed_lora(p, &dl, &dm, &treq);
+
+			int locked = elrs_proto_match_locked(p, seq[208 / 4], t0 + 208 * slot_l500,
+							     NULL, NULL, NULL, NULL);
+			int s208 = elrs_proto_should_decode_ex(p, seq[208 / 4], t0 + 208 * slot_l500, 1, 0);
+			int s209 = elrs_proto_should_decode_ex(p, seq[209 / 4], t0 + 209 * slot_l500, 1, 0);
+
+			assert(locked == 1);
+			assert(s208 == 1);
+			assert(s209 == 0);
+		}
+		elrs_proto_free(p);
+	}
+
+	puts("PROTO_AUDIT_FIXES_OK");
+	return 0;
+}
+'''
+        elrs_src = ELRS / 'src'
+        out = self._compile_and_run_c('proto_audit', c_code, [elrs_src / 'proto.c'])
+        self.assertIn('PROTO_AUDIT_FIXES_OK', out)
+
+    def test_dual_rx_dead_rx1_floor_and_noisy_rx1_baseband_mrc(self):
+        """Covers Fix 6 (AGENTS.md §4 MRC gates):
+        - detect.c dead-RX1 floor matches E[0.5*(p0+p1)] without -4.1 dB bias or noise false-probe bias.
+        - ddc.c SNR-weighted baseband MRC delivers +2.5..+3.1 dB at 0/90/135/180 deg,
+          0 dB regression on dead RX1 AND 3x-noisy RX1 (9x noise power), and finite output on pure AWGN.
+        """
+        c_code = r'''
+#include <assert.h>
+#include <complex.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "elrs.h"
+
+static uint64_t g_rng = 0x9e3779b97f4a7c15ull;
+
+static double urand(void)
+{
+	uint64_t x = g_rng;
+
+	x ^= x >> 12;
+	x ^= x << 25;
+	x ^= x >> 27;
+	g_rng = x;
+	return (double)(x >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double nrand(void)
+{
+	double u1 = urand();
+	double u2 = urand();
+
+	if (u1 < 1e-12)
+		u1 = 1e-12;
+	return sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2);
+}
+
+static inline uint32_t pack_iq14(int32_t iv, int32_t qv)
+{
+	if (iv > 8191) iv = 8191;
+	if (iv < -8192) iv = -8192;
+	if (qv > 8191) qv = 8191;
+	if (qv < -8192) qv = -8192;
+	return (((uint32_t)iv & 0x3FFFu) << 16) | ((uint32_t)qv & 0x3FFFu);
+}
+
+static void noop_burst(void *ctx, const struct elrs_burst *b)
+{
+	(void)ctx;
+	(void)b;
+}
+
+static double measure_ddc_tone_snr_db(uint64_t seed, double amp0, double amp1,
+				      double n0_std, double n1_std,
+				      double phase_deg, int rx_mode)
+{
+	g_rng = seed;
+	const uint32_t n_slices = 1024;
+	const int slice_samples = ELRS_SLICE_SAMPLES / 2; /* 1024 dual-RX samples/slice/path */
+	const int64_t total_s = (int64_t)n_slices * slice_samples;
+	uint8_t *ring = calloc(n_slices, ELRS_SLICE_BYTES);
+	uint32_t *ctrl = calloc(n_slices, sizeof(uint32_t));
+	uint64_t completed = n_slices;
+
+	assert(ring && ctrl);
+	/* Place a 120 kHz complex tone on ch 40 (+2.5 MHz from LO 2437.9 MHz) in [30%..70%] of ring
+	 * so quiet lead-in and tail blocks exist just like real detector bursts. */
+	const double fs = 160e6;
+	const double ch_off = elrs_channel_hz(40) - 2437.9e6; /* +2.5 MHz */
+	const double tone_off = 120e3;
+	const double w_rf = 6.28318530717958647692 * (ch_off + tone_off) / fs;
+	const double ph_rad = phase_deg * 3.14159265358979323846 / 180.0;
+	const int64_t b0 = (total_s * 4) / 10;
+	const int64_t b1 = (total_s * 6) / 10;
+
+	for (uint32_t s = 0; s < n_slices; s++) {
+		ctrl[s] = (uint32_t)ELRS_SLICE_BYTES << 16;
+		uint32_t *w = (uint32_t *)(void *)(ring + (size_t)s * ELRS_SLICE_BYTES);
+
+		for (int k = 0; k < slice_samples; k += 2) {
+			uint32_t *beat = w + 2 * k;
+
+			for (int j = 0; j < 2; j++) {
+				int64_t idx = (int64_t)s * slice_samples + k + j;
+				double s0i = 0.0, s0q = 0.0, s1i = 0.0, s1q = 0.0;
+
+				if (idx >= b0 && idx < b1) {
+					double a = w_rf * (double)idx;
+
+					s0i = amp0 * cos(a);
+					s0q = amp0 * sin(a);
+					s1i = amp1 * cos(a + ph_rad);
+					s1q = amp1 * sin(a + ph_rad);
+				}
+				double v0i = s0i + n0_std * 0.70710678 * nrand();
+				double v0q = s0q + n0_std * 0.70710678 * nrand();
+				double v1i = s1i + n1_std * 0.70710678 * nrand();
+				double v1q = s1q + n1_std * 0.70710678 * nrand();
+
+				beat[j] = pack_iq14((int32_t)llround(v0i), (int32_t)llround(v0q));
+				beat[2 + j] = pack_iq14((int32_t)llround(v1i), (int32_t)llround(v1q));
+			}
+		}
+	}
+
+	struct elrs_ring_view view = {
+		.completed = &completed, .ctrl = ctrl, .slices = ring,
+		.n_slices = n_slices, .slots = 64, .final = 1, .dual_rx = 1,
+	};
+	struct elrs_ddc *ddc = elrs_ddc_new(&view, fs, 2437.9e6);
+	cf *out = malloc(32768 * sizeof(cf));
+	int64_t out_start = 0;
+
+	assert(ddc && out);
+	int n = elrs_ddc_extract_dual(ddc, 40, total_s / 5, (total_s * 4) / 5, rx_mode,
+				      0.0f, 0.0f, 0.0f, 0.0f, ELRS_FLRC_FS_HZ, out, 32768, &out_start);
+	assert(n > 1000);
+
+	/* Correlate against tone_off during active interior, measure noise in quiet tail. */
+	int s_act0 = (int)llround((double)(b0 - out_start) * (ELRS_FLRC_FS_HZ / fs)) + 128;
+	int s_act1 = (int)llround((double)(b1 - out_start) * (ELRS_FLRC_FS_HZ / fs)) - 128;
+	int s_q0 = (int)llround((double)(b1 - out_start) * (ELRS_FLRC_FS_HZ / fs)) + 256;
+	int s_q1 = n - 64;
+
+	assert(s_act1 > s_act0 + 256 && s_q1 > s_q0 + 256);
+	double cr = 0.0, ci = 0.0;
+	double wt = 6.28318530717958647692 * tone_off / ELRS_FLRC_FS_HZ;
+
+	for (int k = s_act0; k < s_act1; k++) {
+		double a = wt * (double)k;
+		double xr = crealf(out[k]), xi = cimagf(out[k]);
+		double c = cos(a), s = sin(a);
+
+		cr += xr * c + xi * s;
+		ci += xi * c - xr * s;
+	}
+	int na = s_act1 - s_act0;
+	double sig_pwr = (cr * cr + ci * ci) / ((double)na * (double)na);
+	double noi_pwr = 0.0;
+
+	for (int k = s_q0; k < s_q1; k++) {
+		double xr = crealf(out[k]), xi = cimagf(out[k]);
+
+		assert(isfinite(xr) && isfinite(xi));
+		noi_pwr += xr * xr + xi * xi;
+	}
+	noi_pwr /= (double)(s_q1 - s_q0);
+	free(out);
+	elrs_ddc_free(ddc);
+	free(ctrl);
+	free(ring);
+	return 10.0 * log10((sig_pwr + 1e-18) / (noi_pwr + 1e-18));
+}
+
+int main(void)
+{
+	/* Part A: detect.c dead-RX1 floor accuracy (no -4.1 dB bias). */
+	{
+		const uint32_t n_slices = 4096;
+		const int slice_samples = ELRS_SLICE_SAMPLES / 2;
+		uint8_t *ring = calloc(n_slices, ELRS_SLICE_BYTES);
+		const double sigma0 = 200.0; /* per-sample complex noise std -> E[|x|^2] = 40000 */
+
+		assert(ring);
+		for (uint32_t s = 0; s < n_slices; s++) {
+			uint32_t *w = (uint32_t *)(void *)(ring + (size_t)s * ELRS_SLICE_BYTES);
+
+			for (int k = 0; k < slice_samples; k += 2) {
+				uint32_t *beat = w + 2 * k;
+
+				for (int j = 0; j < 2; j++) {
+					double vi = sigma0 * 0.70710678 * nrand();
+					double vq = sigma0 * 0.70710678 * nrand();
+
+					beat[j] = pack_iq14((int32_t)llround(vi), (int32_t)llround(vq));
+					beat[2 + j] = 0u; /* dead RX1 */
+				}
+			}
+		}
+		struct elrs_detect_cfg dcfg = {
+			.fs = 160e6, .lo_hz = 2437.9e6, .open_db = 5.5f, .strong_db = 10.0f,
+			.filter_mhz = 160, .dual_rx = 1,
+		};
+		struct elrs_detect *det = elrs_detect_new(&dcfg, noop_burst, NULL);
+
+		assert(det);
+		for (uint32_t s = 0; s < n_slices; s++)
+			elrs_detect_slice(det, s, (const uint32_t *)(const void *)(ring + (size_t)s * ELRS_SLICE_BYTES));
+
+		/* Expected 3-bin mean-path power for dead RX1 (rho=0):
+		 * 3 / 512 of total wideband noise power * 0.5 (mean of RX0 + dead RX1) */
+		double exp_floor = 0.5 * (sigma0 * sigma0) * (3.0 / 512.0);
+		double sum_f = 0.0;
+		int cnt_f = 0;
+
+		for (int ch = 10; ch < 70; ch++) {
+			float f = elrs_detect_floor(det, ch);
+
+			if (f > 0.0f) {
+				sum_f += (double)f;
+				cnt_f++;
+			}
+		}
+		assert(cnt_f >= 50);
+		double mean_f = sum_f / (double)cnt_f;
+		double err_db = 10.0 * log10(mean_f / exp_floor);
+
+		printf("DEAD_RX1_FLOOR mean=%.3f exp=%.3f err_db=%+.2f\n", mean_f, exp_floor, err_db);
+		assert(fabs(err_db) < 1.0);
+		elrs_detect_free(det);
+		free(ring);
+	}
+
+	/* Part B: ddc.c baseband MRC gates (0/90/135/180 deg, dead RX1, 3x-noisy RX1). */
+	{
+		static const double phases[4] = { 0.0, 90.0, 135.0, 180.0 };
+
+		for (int i = 0; i < 4; i++) {
+			uint64_t sd = 0x100000001b3ull * (uint64_t)(i + 7);
+			double snr_ref = measure_ddc_tone_snr_db(sd, 180.0, 180.0, 900.0, 900.0,
+								 phases[i], ELRS_DDC_PATH0);
+			double snr_mrc = measure_ddc_tone_snr_db(sd, 180.0, 180.0, 900.0, 900.0,
+								 phases[i], ELRS_DDC_MRC);
+			double gain = snr_mrc - snr_ref;
+
+			printf("MRC_PHASE deg=%.0f ref=%.2f mrc=%.2f gain=%+.2f\n",
+			       phases[i], snr_ref, snr_mrc, gain);
+			assert(gain > 2.3 && gain < 3.6);
+		}
+		/* Dead RX1 with 3x louder noise (9x noise power!) -> must NOT select noisy RX1! */
+		double snr_dead_ref = measure_ddc_tone_snr_db(0x5555555512345678ull, 320.0, 0.0,
+							      600.0, 1800.0, 0.0, ELRS_DDC_PATH0);
+		double snr_dead_mrc = measure_ddc_tone_snr_db(0x5555555512345678ull, 320.0, 0.0,
+							      600.0, 1800.0, 0.0, ELRS_DDC_MRC);
+
+		printf("DEAD_NOISY_RX1 ref=%.2f mrc=%.2f diff=%+.2f\n",
+		       snr_dead_ref, snr_dead_mrc, snr_dead_mrc - snr_dead_ref);
+		assert(fabs(snr_dead_mrc - snr_dead_ref) < 0.25);
+
+		/* 3x-noisy RX1 WITH equal signal at 180 deg -> must match or beat RX0 (no -4.9 dB loss!) */
+		double snr_n3_ref = measure_ddc_tone_snr_db(0x7777777787654321ull, 320.0, 320.0,
+							    600.0, 1800.0, 180.0, ELRS_DDC_PATH0);
+		double snr_n3_mrc = measure_ddc_tone_snr_db(0x7777777787654321ull, 320.0, 320.0,
+							    600.0, 1800.0, 180.0, ELRS_DDC_MRC);
+
+		printf("NOISY3X_SIG_RX1 ref=%.2f mrc=%.2f diff=%+.2f\n",
+		       snr_n3_ref, snr_n3_mrc, snr_n3_mrc - snr_n3_ref);
+		assert(snr_n3_mrc >= snr_n3_ref);
+
+		/* Dead zero-noise RX0 with tiny 1-LSB crosstalk vs live noisy RX1 -> MUST select RX1! */
+		double snr_xt_ref = measure_ddc_tone_snr_db(0x8888888811223344ull, 1.0, 320.0,
+							    0.0, 600.0, 0.0, ELRS_DDC_PATH1);
+		double snr_xt_mrc = measure_ddc_tone_snr_db(0x8888888811223344ull, 1.0, 320.0,
+							    0.0, 600.0, 0.0, ELRS_DDC_MRC);
+
+		printf("DEAD_ZERO_NOISE_CROSSTALK_RX0 ref=%.2f mrc=%.2f diff=%+.2f\n",
+		       snr_xt_ref, snr_xt_mrc, snr_xt_mrc - snr_xt_ref);
+		assert(fabs(snr_xt_mrc - snr_xt_ref) < 0.5);
+
+		/* Pure AWGN: finite, no crash/NaN */
+		double snr_awgn = measure_ddc_tone_snr_db(0x99999999abcdef01ull, 0.0, 0.0,
+							  600.0, 1800.0, 0.0, ELRS_DDC_MRC);
+
+		assert(isfinite(snr_awgn));
+	}
+
+	puts("DUAL_RX_FLOOR_AND_MRC_OK");
+	return 0;
+}
+'''
+        elrs_src = ELRS / 'src'
+        out = self._compile_and_run_c('dual_rx_floor_mrc', c_code, [
+            elrs_src / 'detect.c',
+            elrs_src / 'ddc.c',
+        ])
+        self.assertIn('DUAL_RX_FLOOR_AND_MRC_OK', out)
+
+    def test_live_mode_queue_priority_sync_scan_both_clutter_and_pump_cpu(self):
+        """Covers Fixes 3, 4, 7, 9 under ASan+UBSan in live mode (view.final = 0):
+        - --mode both actively sheds short Wi-Fi/BLE clutter with 0 drops and bounded lo_queued <= 32.
+        - --mode meshtastic skips ELRS sync_scans completely (sync_scans == 0).
+        - FFT burst covering sync ch 40 skips redundant sync_scan on ch 40.
+        - hi_queued / lo_queued stats invariant and pump_cpu affinity exclusion safe.
+        """
+        c_code = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "elrs.h"
+#include "meshtastic.h"
+
+static void noop_ev(void *ctx, const char *json, size_t len)
+{
+	(void)ctx;
+	(void)json;
+	(void)len;
+}
+
+static inline uint32_t pack_iq14(int16_t i_val, int16_t q_val)
+{
+	return (((uint32_t)i_val & 0x3FFFu) << 16) | ((uint32_t)q_val & 0x3FFFu);
+}
+
+static void fill_clutter_ring(uint8_t *ring, uint32_t *ctrl, uint32_t n_slices, int include_sync40)
+{
+	for (uint32_t s = 0; s < n_slices; s++) {
+		ctrl[s] = (uint32_t)ELRS_SLICE_BYTES << 16;
+		uint32_t *w = (uint32_t *)(void *)(ring + (size_t)s * ELRS_SLICE_BYTES);
+		int active = include_sync40 ? (s >= 256u && ((s % 80u) < 24u)) : ((s % 40u) < 20u);
+		int ch = include_sync40 ? 40 : (int)((s / 40u) % 19u + 5u);
+		double off_hz = elrs_channel_hz(ch) - 2437.9e6;
+		double freq = 6.28318530717958647692 * off_hz / 160.0e6;
+
+		for (int k = 0; k < ELRS_SLICE_SAMPLES; k++) {
+			int16_t iv = 0, qv = 0;
+
+			if (active) {
+				double ph = freq * (double)((uint64_t)s * ELRS_SLICE_SAMPLES + (uint64_t)k);
+
+				iv = (int16_t)(900.0 * cos(ph));
+				qv = (int16_t)(900.0 * sin(ph));
+			} else {
+				uint32_t h = (s * 2654435761u) ^ ((uint32_t)k * 2246822519u);
+
+				iv = (int16_t)((int)(h & 31u) - 16);
+				qv = (int16_t)((int)((h >> 8) & 31u) - 16);
+			}
+			w[k] = pack_iq14(iv, qv);
+		}
+	}
+}
+
+int main(void)
+{
+	const uint32_t n_slices = 16384;
+	uint8_t *ring = calloc(n_slices, ELRS_SLICE_BYTES);
+	uint32_t *ctrl = calloc(n_slices, sizeof(uint32_t));
+
+	assert(ring && ctrl);
+
+	/* Part A: Live --mode both under heavy short clutter -> shedding active, 0 drops, lo_queued bounded. */
+	fill_clutter_ring(ring, ctrl, n_slices, 0);
+	{
+		uint64_t completed = 0;
+		struct elrs_ring_view view = {
+			.slices = ring, .ctrl = ctrl, .n_slices = n_slices, .slots = 64,
+			.completed = &completed, .final = 0,
+		};
+		struct elrs_pipe_cfg cfg = {
+			.fs = 160e6, .lo_hz = 2437.9e6, .filter_mhz = 160,
+			.workers = 1, .pump_cpu = 0, .mode = ELRS_MODE_TLM,
+			.proto_mode = ELRS_PROTO_BOTH, .mesh_preset = MESH_PRESET_AUTO,
+			.have_noise = 1, .noise_dbm = -95.0f, .open_db = 5.5f, .strong_db = 10.0f,
+			.shed_s = 0.4, .drop_s = 1.0,
+		};
+		struct elrs_pipe *p = elrs_pipe_new(&cfg, &view, noop_ev, NULL);
+
+		assert(p && elrs_pipe_start(p, 0, 1000000000ull) == 0);
+		uint64_t produced = 0;
+		int max_lo = 0;
+
+		for (int step = 0; step < 50; step++) {
+			struct elrs_pipe_stats st;
+
+			produced += 800;
+			__atomic_store_n(&completed, produced, __ATOMIC_RELEASE);
+			usleep(3000);
+			elrs_pipe_stats(p, &st);
+			assert(st.queued == st.hi_queued + st.lo_queued);
+			if (st.lo_queued > max_lo)
+				max_lo = st.lo_queued;
+		}
+		usleep(80000);
+		elrs_pipe_stop(p);
+		struct elrs_pipe_stats st;
+
+		elrs_pipe_stats(p, &st);
+		printf("BOTH_CLUTTER bursts=%llu shed=%llu dropped=%llu max_lo=%d\n",
+		       (unsigned long long)st.bursts, (unsigned long long)st.bursts_shed,
+		       (unsigned long long)st.bursts_dropped, max_lo);
+		assert(st.bursts > 40);
+		assert(st.bursts_shed > 0);
+		assert(st.bursts_dropped == 0);
+		assert(max_lo <= 36); /* LO_QUEUE_LIVE_CAP (32) + sync_queue slack */
+		elrs_pipe_free(p);
+	}
+
+	/* Part B: Live --mode meshtastic skips ELRS sync_scans completely (sync_scans == 0). */
+	{
+		uint64_t completed = 0;
+		struct elrs_ring_view view = {
+			.slices = ring, .ctrl = ctrl, .n_slices = n_slices, .slots = 64,
+			.completed = &completed, .final = 0,
+		};
+		struct elrs_pipe_cfg cfg = {
+			.fs = 160e6, .lo_hz = 2437.9e6, .filter_mhz = 160,
+			.workers = 1, .pump_cpu = -1, .mode = ELRS_MODE_TLM,
+			.proto_mode = ELRS_PROTO_MESHTASTIC, .mesh_preset = MESH_PRESET_AUTO,
+			.have_noise = 1, .noise_dbm = -95.0f, .open_db = 5.5f, .strong_db = 10.0f,
+			.shed_s = 0.4, .drop_s = 1.0,
+		};
+		struct elrs_pipe *p = elrs_pipe_new(&cfg, &view, noop_ev, NULL);
+
+		assert(p && elrs_pipe_start(p, 0, 1000000000ull) == 0);
+		for (int step = 0; step < 30; step++) {
+			__atomic_store_n(&completed, (uint64_t)(step + 1) * 1000, __ATOMIC_RELEASE);
+			usleep(2000);
+		}
+		usleep(40000);
+		elrs_pipe_stop(p);
+		struct elrs_pipe_stats st;
+
+		elrs_pipe_stats(p, &st);
+		assert(st.sync_scans == 0);
+		elrs_pipe_free(p);
+	}
+
+	/* Part C: FFT bursts on sync ch 40 skip redundant sync_scan on ch 40. */
+	fill_clutter_ring(ring, ctrl, n_slices, 1);
+	{
+		uint64_t completed = 0;
+		struct elrs_ring_view view = {
+			.slices = ring, .ctrl = ctrl, .n_slices = n_slices, .slots = 64,
+			.completed = &completed, .final = 0,
+		};
+		struct elrs_pipe_cfg cfg = {
+			.fs = 160e6, .lo_hz = 2437.9e6, .filter_mhz = 160,
+			.workers = 1, .pump_cpu = -1, .mode = ELRS_MODE_TLM,
+			.proto_mode = ELRS_PROTO_ELRS, .mesh_preset = MESH_PRESET_AUTO,
+			.have_noise = 1, .noise_dbm = -95.0f, .open_db = 5.5f, .strong_db = 10.0f,
+			.shed_s = 0.4, .drop_s = 1.0,
+		};
+		struct elrs_pipe *p = elrs_pipe_new(&cfg, &view, noop_ev, NULL);
+
+		assert(p && elrs_pipe_start(p, 0, 1000000000ull) == 0);
+		/* Advance ~120 ms: first sync_scan timer hits ch 40 at 48 ms (must be skipped because
+		 * FFT bursts continuously cover ch 40), before second timer at 221 ms (ch 41). */
+		for (int step = 0; step < 12; step++) {
+			__atomic_store_n(&completed, (uint64_t)(step + 1) * 800, __ATOMIC_RELEASE);
+			usleep(5000);
+		}
+		usleep(50000);
+		elrs_pipe_stop(p);
+		struct elrs_pipe_stats st;
+
+		elrs_pipe_stats(p, &st);
+		printf("SYNC40_COVERED bursts=%llu sync_scans=%llu\n",
+		       (unsigned long long)st.bursts, (unsigned long long)st.sync_scans);
+		assert(st.bursts > 10);
+		assert(st.sync_scans == 0);
+		elrs_pipe_free(p);
+	}
+
+	free(ctrl);
+	free(ring);
+	puts("LIVE_PIPE_HARDENING_OK");
+	return 0;
+}
+'''
+        elrs_src = ELRS / 'src'
+        common_src = ROOT / 'services/common/src'
+        minmea_dir = ROOT / 'services/common/third_party/minmea'
+        out = self._compile_and_run_c('live_pipe_hardening', c_code, [
+            elrs_src / 'elrs_pipe.c',
+            elrs_src / 'detect.c',
+            elrs_src / 'ddc.c',
+            elrs_src / 'lora.c',
+            elrs_src / 'flrc.c',
+            elrs_src / 'proto.c',
+            elrs_src / 'meshtastic.c',
+            elrs_src / 'rc_classifier.c',
+            common_src / 'viterbi.c',
+            common_src / 'gps.c',
+            common_src / 'aoa.c',
+            minmea_dir / 'minmea.c',
+        ], timeout=60)
+        self.assertIn('LIVE_PIPE_HARDENING_OK', out)
+
+
 if __name__ == '__main__':
     unittest.main()

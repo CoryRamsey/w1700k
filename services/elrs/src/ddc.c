@@ -1105,11 +1105,13 @@ static int ensure_mrc_cap(struct elrs_ddc *d, int need)
 }
 
 static inline void mrc_weights(double p0, double p1, double r_re, double r_im,
+			       double n0, double n1, int seg_samples, int have_noise,
 			       float *alpha0, float *w1r, float *w1i)
 {
 	double p_tot = p0 + p1;
 	double p01 = p0 * p1;
 	double r2 = r_re * r_re + r_im * r_im;
+	double coh_thr = (seg_samples > 0 && seg_samples < 400) ? (16.0 / (double)seg_samples) : 0.04;
 
 	if (p_tot <= 1e-18) {
 		*alpha0 = 0.70710678f;
@@ -1117,17 +1119,86 @@ static inline void mrc_weights(double p0, double p1, double r_re, double r_im,
 		*w1i = 0.0f;
 		return;
 	}
-	/* Coherent MRC when cross-correlation |r| > 0.20 (coh^2 > 0.04); otherwise selection diversity
-	 * so a dead/disconnected antenna or uncorrelated interferer never injects noise. */
-	if (p01 > 1e-18 && r2 > 0.04 * p01) {
-		double r_mag = sqrt(r2);
-		double inv_tot = 1.0 / p_tot;
-		float a0 = (float)sqrt(p0 * inv_tot);
-		float a1 = (float)sqrt(p1 * inv_tot);
+	/* Guard against a muted/dead path with near-zero quiet noise and tiny crosstalk (<= -20 dB
+	 * relative to the live path) claiming infinite SNR over a live noisy path. */
+	int dead_xt0 = have_noise && n1 > 1e-18 && n0 <= 1e-6 * n1 && p0 <= 1e-2 * p1;
+	int dead_xt1 = have_noise && n0 > 1e-18 && n1 <= 1e-6 * n0 && p1 <= 1e-2 * p0;
 
+	/* Coherent MRC when cross-correlation |r| > sqrt(coh_thr) (0.20 for >=400 samples) using
+	 * noise-aware sqrt(S_i)/N_i weighting; otherwise SNR-based selection diversity so a dead,
+	 * noisy, or jammed antenna never overrides a clean path. */
+	if (dead_xt0 && !dead_xt1) {
+		*alpha0 = 0.0f;
+		*w1r = 1.0f;
+		*w1i = 0.0f;
+		return;
+	}
+	if (dead_xt1 && !dead_xt0) {
+		*alpha0 = 1.0f;
+		*w1r = 0.0f;
+		*w1i = 0.0f;
+		return;
+	}
+	if (p01 > 1e-18 && r2 > coh_thr * p01) {
+		double r_mag = sqrt(r2);
+		float a0, a1;
+
+		if (have_noise && (n0 > 1e-18 || n1 > 1e-18)) {
+			/* Floor noise at 1e-9 * p_tot so a dead zero-noise path with tiny crosstalk
+			 * never gets infinite SNR weight over a live noisy path, while a genuinely
+			 * noiseless strong signal still dominates cleanly. */
+			double n_floor = 1e-9 * p_tot;
+			double n0_eff = n0 > n_floor ? n0 : n_floor;
+			double n1_eff = n1 > n_floor ? n1 : n_floor;
+			double s0 = p0 > n0_eff ? (p0 - n0_eff) : 0.0;
+			double s1 = p1 > n1_eff ? (p1 - n1_eff) : 0.0;
+			double fl0 = r2 / p1;
+			double fl1 = r2 / p0;
+
+			if (p0 > 1e-6 * p_tot && s0 < fl0)
+				s0 = fl0;
+			if (p1 > 1e-6 * p_tot && s1 < fl1)
+				s1 = fl1;
+			double g0 = sqrt(s0) / n0_eff;
+			double g1 = sqrt(s1) / n1_eff;
+			double gn = hypot(g0, g1);
+
+			if (gn > 1e-30) {
+				a0 = (float)(g0 / gn);
+				a1 = (float)(g1 / gn);
+			} else {
+				double inv_tot = 1.0 / p_tot;
+
+				a0 = (float)sqrt(p0 * inv_tot);
+				a1 = (float)sqrt(p1 * inv_tot);
+			}
+		} else {
+			double inv_tot = 1.0 / p_tot;
+
+			a0 = (float)sqrt(p0 * inv_tot);
+			a1 = (float)sqrt(p1 * inv_tot);
+		}
 		*alpha0 = a0;
 		*w1r = a1 * (float)(r_re / r_mag);
 		*w1i = a1 * (float)(r_im / r_mag);
+	} else if (have_noise && (n0 > 1e-18 || n1 > 1e-18)) {
+		double n_floor = 1e-9 * p_tot;
+		double n0_eff = n0 > n_floor ? n0 : n_floor;
+		double n1_eff = n1 > n_floor ? n1 : n_floor;
+		double s0 = p0 > n0_eff ? (p0 - n0_eff) : 0.0;
+		double s1 = p1 > n1_eff ? (p1 - n1_eff) : 0.0;
+		double snr0 = s0 / n0_eff;
+		double snr1 = s1 / n1_eff;
+
+		if (snr0 >= snr1) {
+			*alpha0 = 1.0f;
+			*w1r = 0.0f;
+			*w1i = 0.0f;
+		} else {
+			*alpha0 = 0.0f;
+			*w1r = 1.0f;
+			*w1i = 0.0f;
+		}
 	} else if (p0 >= p1) {
 		*alpha0 = 1.0f;
 		*w1r = 0.0f;
@@ -1169,14 +1240,88 @@ static void mrc_apply_range(cf *restrict x0, const cf *restrict x1, int s, int e
 	}
 }
 
+/* Estimate per-path quiet-block noise variance (power per sample) across the burst so
+ * mrc_weights() applies true sqrt(S_i)/N_i weighting and SNR selection even across long
+ * multi-chunk bursts whose middle chunks contain no quiet lead-in/tail. */
+static int mrc_estimate_noise(const cf *restrict x0, const cf *restrict x1, int n,
+			      double *sig0_sq, double *sig1_sq)
+{
+	enum { BLK = 32, NSAMP = 64 };
+	int nf = n / BLK;
+
+	*sig0_sq = 0.0;
+	*sig1_sq = 0.0;
+	if (nf < 4)
+		return 0;
+	int ns = nf < NSAMP ? nf : NSAMP;
+	float ep0[NSAMP], ep1[NSAMP], s0[NSAMP], s1[NSAMP];
+
+	for (int j = 0; j < ns; j++) {
+		int b = (ns == nf) ? j : (int)((int64_t)j * (nf - 1) / (ns - 1));
+		int off = b * BLK;
+		float p0 = 0.0f, p1 = 0.0f;
+
+		for (int k = 0; k < BLK; k++) {
+			float r0 = crealf(x0[off + k]), i0 = cimagf(x0[off + k]);
+			float r1 = crealf(x1[off + k]), i1 = cimagf(x1[off + k]);
+
+			p0 += r0 * r0 + i0 * i0;
+			p1 += r1 * r1 + i1 * i1;
+		}
+		ep0[j] = p0;
+		ep1[j] = p1;
+		int k0 = j, k1 = j;
+
+		for (; k0 > 0 && s0[k0 - 1] > p0; k0--)
+			s0[k0] = s0[k0 - 1];
+		s0[k0] = p0;
+		for (; k1 > 0 && s1[k1 - 1] > p1; k1--)
+			s1[k1] = s1[k1 - 1];
+		s1[k1] = p1;
+	}
+	int q_lo = ns / 10;
+	int q_hi = ns - 1 - q_lo;
+	float lo0 = s0[q_lo], hi0 = s0[q_hi];
+	float lo1 = s1[q_lo], hi1 = s1[q_hi];
+	float r0 = (lo0 > 1e-18f) ? (hi0 / lo0) : (hi0 > 1e-18f ? 1e6f : 0.0f);
+	float r1 = (lo1 > 1e-18f) ? (hi1 / lo1) : (hi1 > 1e-18f ? 1e6f : 0.0f);
+
+	if (r0 <= 2.0f && r1 <= 2.0f)
+		return 0;
+
+	/* Use TX-off quiet blocks identified by the higher-contrast path to measure both paths'
+	 * unbiased noise+interference variance simultaneously. */
+	const float *ref = (r0 >= r1) ? ep0 : ep1;
+	float ref_thr = 1.6f * ((r0 >= r1) ? lo0 : lo1);
+	double sum0 = 0.0, sum1 = 0.0;
+	int cnt = 0;
+
+	for (int j = 0; j < ns; j++) {
+		if (ref[j] <= ref_thr) {
+			sum0 += (double)ep0[j];
+			sum1 += (double)ep1[j];
+			cnt++;
+		}
+	}
+	if (cnt <= 0)
+		return 0;
+	*sig0_sq = sum0 / ((double)cnt * (double)BLK);
+	*sig1_sq = sum1 / ((double)cnt * (double)BLK);
+	return 1;
+}
+
 /* Per-segment coherent MRC at the resampled channel-filtered rate (after >55 dB selectivity).
  * Splits at quiet turnaround gaps (>= 2 blocks) or >60-deg antenna phase jumps so TX + TLM
  * packets from different physical locations inside one burst each get exact coherent phase. */
-static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *restrict x1, int n)
+static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *restrict x1, int n,
+			      double sig0_sq, double sig1_sq, int have_noise)
 {
 	enum { BLK = 32, MAX_BLKS = 1024 };
 	float *b_p0 = d->mrc_bp0, *b_p1 = d->mrc_bp1, *b_rr = d->mrc_brr, *b_ri = d->mrc_bri;
 	int nb = (n + BLK - 1) / BLK;
+	const float inv_n0 = (have_noise && sig0_sq > 1e-18) ? (float)(1.0 / (sig0_sq * (double)BLK)) : 0.0f;
+	const float inv_n1 = (have_noise && sig1_sq > 1e-18) ? (float)(1.0 / (sig1_sq * (double)BLK)) : 0.0f;
+	const int norm_et = (inv_n0 > 0.0f && inv_n1 > 0.0f);
 
 	if (nb <= 0)
 		return;
@@ -1231,7 +1376,7 @@ static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *res
 		tot_p1 += p1;
 		tot_rr += rr;
 		tot_ri += ri;
-		float et = p0 + p1;
+		float et = norm_et ? (p0 * inv_n0 + p1 * inv_n1) : (p0 + p1);
 
 		if (e - s == BLK && et < e_min)
 			e_min = et;
@@ -1243,12 +1388,20 @@ static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *res
 
 	int use_quiet = (e_max > 6.0f * e_min && e_max > 0.0f);
 	float q_thr = (e_min > 0.0f) ? (3.0f * e_min) : (1e-6f * e_max);
-	int applied_to = 0, seg_n = 0, quiet_run = 0, last_active_b = -1, have_seg = 0;
+
+	if (norm_et && q_thr < 4.0f)
+		q_thr = 4.0f;
+	int applied_to = 0, seg_n = 0, seg_samples = 0, quiet_run = 0, last_active_b = -1, have_seg = 0;
 	double seg_p0 = 0.0, seg_p1 = 0.0, seg_rr = 0.0, seg_ri = 0.0;
 	float last_a0 = 1.0f, last_w1r = 0.0f, last_w1i = 0.0f;
 
 	for (int b = 0; b < nb; b++) {
-		float et = b_p0[b] + b_p1[b];
+		int s = b * BLK;
+		int e = s + BLK;
+
+		if (e > n)
+			e = n;
+		float et = norm_et ? (b_p0[b] * inv_n0 + b_p1[b] * inv_n1) : (b_p0[b] + b_p1[b]);
 		int is_q = use_quiet && (et < q_thr);
 
 		if (is_q) {
@@ -1258,11 +1411,14 @@ static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *res
 
 				if (seg_end > n)
 					seg_end = n;
-				mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+				mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri,
+					    (double)seg_samples * sig0_sq, (double)seg_samples * sig1_sq,
+					    seg_samples, have_noise, &last_a0, &last_w1r, &last_w1i);
 				mrc_apply_range(x0, x1, applied_to, seg_end, last_a0, last_w1r, last_w1i);
 				applied_to = seg_end;
 				have_seg = 1;
 				seg_n = 0;
+				seg_samples = 0;
 				seg_p0 = seg_p1 = seg_rr = seg_ri = 0.0;
 			}
 			continue;
@@ -1280,11 +1436,14 @@ static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *res
 				if (dot < 0.5 * sqrt(sr2 * br2)) {
 					int seg_end = b * BLK;
 
-					mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+					mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri,
+						    (double)seg_samples * sig0_sq, (double)seg_samples * sig1_sq,
+						    seg_samples, have_noise, &last_a0, &last_w1r, &last_w1i);
 					mrc_apply_range(x0, x1, applied_to, seg_end, last_a0, last_w1r, last_w1i);
 					applied_to = seg_end;
 					have_seg = 1;
 					seg_n = 0;
+					seg_samples = 0;
 					seg_p0 = seg_p1 = seg_rr = seg_ri = 0.0;
 				}
 			}
@@ -1294,14 +1453,19 @@ static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *res
 		seg_rr += b_rr[b];
 		seg_ri += b_ri[b];
 		seg_n++;
+		seg_samples += (e - s);
 		last_active_b = b;
 	}
 	if (seg_n > 0) {
-		mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri, &last_a0, &last_w1r, &last_w1i);
+		mrc_weights(seg_p0, seg_p1, seg_rr, seg_ri,
+			    (double)seg_samples * sig0_sq, (double)seg_samples * sig1_sq,
+			    seg_samples, have_noise, &last_a0, &last_w1r, &last_w1i);
 		mrc_apply_range(x0, x1, applied_to, n, last_a0, last_w1r, last_w1i);
 	} else if (applied_to < n) {
 		if (!have_seg)
-			mrc_weights(tot_p0, tot_p1, tot_rr, tot_ri, &last_a0, &last_w1r, &last_w1i);
+			mrc_weights(tot_p0, tot_p1, tot_rr, tot_ri,
+				    (double)n * sig0_sq, (double)n * sig1_sq,
+				    n, have_noise, &last_a0, &last_w1r, &last_w1i);
 		mrc_apply_range(x0, x1, applied_to, n, last_a0, last_w1r, last_w1i);
 	}
 }
@@ -1309,13 +1473,15 @@ static void mrc_combine_chunk(struct elrs_ddc *d, cf *restrict x0, const cf *res
 static void mrc_combine(struct elrs_ddc *d, cf *restrict x0, const cf *restrict x1, int n)
 {
 	const int step = 32768;
+	double sig0_sq = 0.0, sig1_sq = 0.0;
+	int have_noise = mrc_estimate_noise(x0, x1, n, &sig0_sq, &sig1_sq);
 
 	for (int off = 0; off < n; off += step) {
 		int m = n - off;
 
 		if (m > step)
 			m = step;
-		mrc_combine_chunk(d, x0 + off, x1 + off, m);
+		mrc_combine_chunk(d, x0 + off, x1 + off, m, sig0_sq, sig1_sq, have_noise);
 	}
 }
 
