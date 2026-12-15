@@ -1111,16 +1111,28 @@ static int part_sig_equal(const struct local_part_sig *a, const struct local_par
 		return 0;
 	if (a->slots <= 1 && b->slots <= 1)
 		return 1;
-	/* Compare effective RF tuning parameters only: cluster membership count (slots 1<->2<->3)
-	 * and cosmetic mode labels ("wide"<->"elrs-div") must not restart a running receiver when
-	 * its actual RF band, LO, filter, and channel span are unchanged. */
-	return a->band_mask == b->band_mask &&
+	if (strcmp(a->svc, "elrs") == 0) {
+		/* For elrs-div, compare effective RF tuning parameters only: cluster membership
+		 * count (slots 1<->2<->3) and cosmetic mode labels ("wide"<->"elrs-div") must
+		 * not restart a running w1700k-elrsd when its actual RF band, LO, filter, and
+		 * channel span are unchanged. */
+		return a->band_mask == b->band_mask &&
+		       a->band_id == b->band_id &&
+		       a->lo_mhz == b->lo_mhz &&
+		       a->lo_khz == b->lo_khz &&
+		       a->filter_mhz == b->filter_mhz &&
+		       a->chan_start == b->chan_start &&
+		       a->chan_end == b->chan_end;
+	}
+	return a->slots == b->slots &&
+	       a->band_mask == b->band_mask &&
 	       a->band_id == b->band_id &&
 	       a->lo_mhz == b->lo_mhz &&
 	       a->lo_khz == b->lo_khz &&
 	       a->filter_mhz == b->filter_mhz &&
 	       a->chan_start == b->chan_start &&
-	       a->chan_end == b->chan_end;
+	       a->chan_end == b->chan_end &&
+	       strcmp(a->mode, b->mode) == 0;
 }
 
 static void sync_on_disk_part(struct mesh_daemon *d)
