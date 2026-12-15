@@ -2018,6 +2018,8 @@ static int replay(struct app_ctx *app)
 	}
 	pthread_mutex_lock(&app->lock);
 	esb_pipe_set_aoa_cal(p, &app->aoa_cal);
+	if (app->focus_active)
+		esb_pipe_set_target_focus(p, app->focus_addr, app->focus_extra_lo, app->focus_extra_hi);
 	app->pipe = p;
 	snprintf(app->state, sizeof(app->state), "replaying");
 	pthread_mutex_unlock(&app->lock);
@@ -2061,7 +2063,7 @@ static int replay(struct app_ctx *app)
 	       "\"packets\":%llu,\"packets_confirmed\":%llu,\"duplicates\":%llu,"
 	       "\"devices_total\":%d,\"devices_confirmed\":%d,\"pcap_records\":%llu,"
 	       "\"events\":%llu,\"converted\":%llu,\"located\":%llu,"
-	       "\"ddc_ortho\":%llu,\"chase_repaired\":%llu,"
+	       "\"ddc_fast\":%llu,\"ddc_mrc\":%llu,\"ddc_ortho\":%llu,\"chase_repaired\":%llu,"
 	       "\"seconds\":%.6f,\"elapsed_s\":%.6f,\"cpu_s\":%.6f}\n",
 	       (unsigned long long)st.slices, (unsigned long long)st.bursts,
 	       (unsigned long long)st.bursts_dropped, (unsigned long long)st.images,
@@ -2070,6 +2072,7 @@ static int replay(struct app_ctx *app)
 	       (unsigned long long)atomic_load(&app->sink->pcap_records),
 	       (unsigned long long)atomic_load(&app->sink->events),
 	       (unsigned long long)st.converted, (unsigned long long)st.located,
+	       (unsigned long long)st.ddc_fast, (unsigned long long)st.ddc_mrc,
 	       (unsigned long long)st.ddc_ortho, (unsigned long long)st.chase_repaired,
 	       (double)n * (double)esb_ring_slice_samples(&view) / cfg.fs,
 	       (double)(ended.tv_sec - began.tv_sec) + (double)(ended.tv_nsec - began.tv_nsec) / 1e9,

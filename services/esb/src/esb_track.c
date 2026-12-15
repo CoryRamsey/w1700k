@@ -23,6 +23,7 @@ struct esb_device {
 	int crc_len;
 	uint8_t chan_mask[16];
 	uint32_t chan_hits[ESB_NCHAN];
+	uint32_t chan_last_s[ESB_NCHAN];	/* (t_ns / 1e9) + 1 when t_ns > 0, else 0 */
 	uint64_t hits;
 	int confirmed;
 	uint64_t first_ns, last_ns;
@@ -435,8 +436,12 @@ static int track_add_impl(struct esb_tracker *t, const struct esb_packet *p, con
 		d->first_ns = m->t_ns;
 	d->crc_len = p->crc_len;
 	if (m->channel >= 0 && m->channel < ESB_NCHAN) {
+		uint32_t ts_s = m->t_ns > 0 ? (uint32_t)(m->t_ns / 1000000000ull) + 1u : 0u;
+
 		d->chan_mask[m->channel >> 3] |= (uint8_t)(1u << (m->channel & 7));
 		d->chan_hits[m->channel]++;
+		if (ts_s > d->chan_last_s[m->channel])
+			d->chan_last_s[m->channel] = ts_s;
 	}
 	if (d->hits == 1 || m->t_ns >= d->last_ns) {
 		d->last_ns = m->t_ns;
@@ -627,6 +632,12 @@ int esb_track_focus_mask(struct esb_tracker *t, const uint8_t *prefix, int prefi
 	if (!t || !prefix || prefix_len < 1 || prefix_len > ESB_ADDR_MAX)
 		return 0;
 
+	uint64_t ch_hits[ESB_NCHAN] = { 0 };
+	uint32_t ch_last_s[ESB_NCHAN] = { 0 };
+	uint64_t raw_lo = 0, raw_hi = 0;
+	uint64_t max_hits = 0;
+	uint32_t max_last_s = 0;
+
 	pthread_mutex_lock(&t->lock);
 	for (int ci = 0; ci < t->n_conf; ci++) {
 		const struct esb_device *e = &t->devs[t->conf_list[ci]];
@@ -639,13 +650,44 @@ int esb_track_focus_mask(struct esb_tracker *t, const uint8_t *prefix, int prefi
 		for (int c = 0; c < ESB_NCHAN; c++) {
 			if ((e->chan_mask[c >> 3] >> (c & 7)) & 1u) {
 				if (c < 64)
-					lo |= 1ull << c;
+					raw_lo |= 1ull << c;
 				else
-					hi |= 1ull << (c - 64);
+					raw_hi |= 1ull << (c - 64);
+				ch_hits[c] += e->chan_hits[c] > 0 ? e->chan_hits[c] : 1u;
+				if (ch_hits[c] > max_hits)
+					max_hits = ch_hits[c];
+				if (e->chan_last_s[c] > ch_last_s[c]) {
+					ch_last_s[c] = e->chan_last_s[c];
+					if (ch_last_s[c] > max_last_s)
+						max_last_s = ch_last_s[c];
+				}
 			}
 		}
 	}
 	pthread_mutex_unlock(&t->lock);
+
+	if (max_hits >= 4) {
+		/* Once the target has active multi-hit channels, exclude 1-hit bleed channels
+		 * and stale channels inactive for > 45 s relative to the target's newest hit. */
+		for (int c = 0; c < ESB_NCHAN; c++) {
+			if (ch_hits[c] < 2)
+				continue;
+			if (max_last_s > ch_last_s[c] && ch_last_s[c] > 0 &&
+			    max_last_s - ch_last_s[c] > 45u)
+				continue;
+			if (c < 64)
+				lo |= 1ull << c;
+			else
+				hi |= 1ull << (c - 64);
+		}
+		if ((lo | hi) == 0) {
+			lo = raw_lo;
+			hi = raw_hi;
+		}
+	} else {
+		lo = raw_lo;
+		hi = raw_hi;
+	}
 	if (lo_out)
 		*lo_out = lo;
 	if (hi_out)

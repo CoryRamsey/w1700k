@@ -847,7 +847,29 @@ void esb_detect_set_target_lock(struct esb_detect *d, int enable)
 {
 	if (!d)
 		return;
-	atomic_store_explicit(&d->target_lock, enable ? 1 : 0, memory_order_release);
+	int mode = (enable == ESB_TLOCK_SAFE) ? ESB_TLOCK_SAFE : (enable ? ESB_TLOCK_FULL : ESB_TLOCK_OFF);
+
+	atomic_store_explicit(&d->target_lock, mode, memory_order_release);
+}
+
+void esb_detect_usable_mask(const struct esb_detect *d, uint64_t *lo, uint64_t *hi)
+{
+	uint64_t mlo = 0, mhi = 0;
+
+	if (d) {
+		for (int ui = 0; ui < d->n_usable; ui++) {
+			int ch = d->usable_ch[ui];
+
+			if (ch < 64)
+				mlo |= 1ull << ch;
+			else if (ch < ESB_NCHAN)
+				mhi |= 1ull << (ch - 64);
+		}
+	}
+	if (lo)
+		*lo = mlo;
+	if (hi)
+		*hi = mhi;
 }
 
 static inline int focus_bit(uint64_t lo, uint64_t hi, int ch)
@@ -1569,9 +1591,14 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 
 			/* Use 6x (+7.8 dB) +-1 MHz open-channel hysteresis so a 2 Mbps transmitter with
 			 * +-170 kHz CFO (e.g. ch 94) stays locked on its true channel instead of chattering
-			 * and opening duplicate ghost bursts on +-1 MHz (ch 95). Disabled in target-lock
-			 * mode so locked weak channels adjacent to stronger neighbors still open cleanly. */
-			if (!(d->cur_target_lock && d->focused)) {
+			 * and opening duplicate ghost bursts on +-1 MHz (ch 95).
+			 * In ESB_TLOCK_SAFE mode, keep full +-1 MHz suppression between adjacent focused
+			 * channels (eliminating 2-3x ghost bursts on adjacent FHSS hops such as 8/9/10,
+			 * 12/13, 19/20, 22/23) while allowing weak locked channels next to stronger
+			 * unfocused unrelated neighbors unless bleed exceeds 6x (+7.8 dB). */
+			int tl_mode = d->focused ? d->cur_target_lock : ESB_TLOCK_OFF;
+
+			if (tl_mode == ESB_TLOCK_OFF) {
 				if (d->at[ch].open) {
 					if (pkl > 6.0f * pk || pkr > 6.0f * pk) {
 						suppressed[ch] = 1;
@@ -1582,6 +1609,26 @@ static void look(struct esb_detect *d, uint64_t idx, const uint32_t *words)
 						       (ch + 1 < ESB_NCHAN && d->at[ch + 1].open && pk <= 6.0f * pkr);
 
 					if (adj_open || pkl > pk || pkr >= pk) {
+						suppressed[ch] = 1;
+						continue;
+					}
+				}
+			} else if (tl_mode == ESB_TLOCK_SAFE) {
+				int lf = (ch > 0) && focus_bit(d->cur_focus_lo, d->cur_focus_hi, ch - 1);
+				int rf = (ch + 1 < ESB_NCHAN) && focus_bit(d->cur_focus_lo, d->cur_focus_hi, ch + 1);
+
+				if (d->at[ch].open) {
+					if (pkl > 6.0f * pk || pkr > 6.0f * pk) {
+						suppressed[ch] = 1;
+						continue;
+					}
+				} else {
+					int adj_open = (lf && d->at[ch - 1].open && pk <= 6.0f * pkl) ||
+						       (rf && d->at[ch + 1].open && pk <= 6.0f * pkr);
+					int dom_foc = (lf && pkl > pk) || (rf && pkr >= pk);
+					int ext_unfoc = (!lf && pkl > 6.0f * pk) || (!rf && pkr > 6.0f * pk);
+
+					if (adj_open || dom_foc || ext_unfoc) {
 						suppressed[ch] = 1;
 						continue;
 					}

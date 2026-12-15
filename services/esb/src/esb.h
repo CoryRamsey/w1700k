@@ -207,10 +207,20 @@ void esb_detect_free(struct esb_detect *d);
 int esb_detect_stride(const struct esb_detect *d);
 void esb_detect_slice(struct esb_detect *d, uint64_t seq, const uint32_t *words);
 void esb_detect_reset(struct esb_detect *d);
+/* Target-lock detector modes:
+ * - ESB_TLOCK_OFF:  normal open_thr, full +-1 MHz peak/hysteresis suppression.
+ * - ESB_TLOCK_FULL: -1.5 dB quiet open_thr, bypass +-1 MHz suppression.
+ * - ESB_TLOCK_SAFE: -1.5 dB quiet open_thr, keep full +-1 MHz suppression on adjacent focused
+ *                   channels (blocks 2-3x FHSS ghosts) while preserving weak locked channels
+ *                   next to stronger unfocused unrelated neighbors (< 6x). */
+#define ESB_TLOCK_OFF  0
+#define ESB_TLOCK_FULL 1
+#define ESB_TLOCK_SAFE 2
+
 /* Restrict burst detection to a subset of channels (126-bit mask); lo==0 && hi==0 scans all usable. */
 void esb_detect_set_focus(struct esb_detect *d, uint64_t lo, uint64_t hi);
-/* Target-lock sensitivity boost on focused channels (-2.5 dB open_thr >= 6 dB, skip +-1 MHz suppression). */
 void esb_detect_set_target_lock(struct esb_detect *d, int enable);
+void esb_detect_usable_mask(const struct esb_detect *d, uint64_t *lo, uint64_t *hi);
 void esb_detect_dc(const struct esb_detect *d, float *i, float *q);
 void esb_detect_dc2(const struct esb_detect *d, float *i0, float *q0, float *i1, float *q1);
 int esb_detect_take_peak(struct esb_detect *d);
