@@ -28,7 +28,8 @@
 #include "rc_spektrum.h"
 
 #define BURST_QUEUE 512
-#define Q_LO_LIVE_MAX 24
+#define Q_LO_LIVE_MAX 8
+#define FOLLOW_PROBE_SLICE_MAX 7
 #define SHORT_YIELD_MAX_S 0.00060	/* < 600 us short-burst yield window (covers 478 us 47B BLE ADV_IND) */
 #define WORKER_MAX 8
 #define THREAD_STACK_BYTES (1u << 20)
@@ -47,6 +48,7 @@ struct job {
 	struct esb_burst b;
 	float dc_i, dc_q;
 	float dc1_i, dc1_q;
+	uint8_t is_lo;			/* 1 = non-productive discovery/clutter burst */
 };
 
 struct dedup_entry {
@@ -198,6 +200,10 @@ struct esb_pipe {
 	int64_t follow_last_chase;
 	int follow_in_chase;
 	uint64_t follow_lo, follow_hi;
+	int follow_probe_cursor;
+	uint32_t follow_probe_sweep;
+	int64_t follow_probe_until;
+	uint64_t follow_probe_lo, follow_probe_hi;
 	int64_t follow_chased_pkt[ESB_NCHAN];
 
 	/* On-demand weak-signal target focus / lock mode. */
@@ -213,6 +219,11 @@ struct esb_pipe {
 	_Atomic int64_t target_last_pkt;
 	_Atomic int64_t target_scan_until;
 	_Atomic int64_t target_last_scan;
+	_Atomic float target_snr_lin;
+	int64_t target_probe_next;
+	int64_t target_probe_until;
+	uint64_t target_probe_lo, target_probe_hi;
+	int target_boost_on;
 };
 
 static inline int is_target_locked_ch(const struct esb_pipe *p, int ch)
@@ -665,15 +676,26 @@ static void on_packet_found(void *vctx, const struct esb_packet *pkt_in)
 				atomic_store_explicit(&p->ch_last_slow[c], pkt_sample, memory_order_relaxed);
 			if (atomic_load_explicit(&p->target_lock_on, memory_order_relaxed)) {
 				int plen = atomic_load_explicit(&p->target_pfx_len, memory_order_relaxed);
+				int is_tgt = 0;
 
 				if (plen > 0) {
 					if (pkt->addr_len >= plen &&
 					    pack_addr_prefix(pkt->addr, plen) ==
 						    atomic_load_explicit(&p->target_pfx_val, memory_order_relaxed))
-						atomic_store_explicit(&p->target_last_pkt, pkt_sample,
-								      memory_order_relaxed);
+						is_tgt = 1;
 				} else if (is_target_locked_ch(p, c)) {
+					is_tgt = 1;
+				}
+				if (is_tgt) {
 					atomic_store_explicit(&p->target_last_pkt, pkt_sample, memory_order_relaxed);
+					if (sc->b->floor > 0.0f && pkt_pwr > 0.0f) {
+						float inst = pkt_pwr / sc->b->floor;
+						float prev = atomic_load_explicit(&p->target_snr_lin,
+										  memory_order_relaxed);
+						float next = prev > 0.0f ? (0.75f * prev + 0.25f * inst) : inst;
+
+						atomic_store_explicit(&p->target_snr_lin, next, memory_order_relaxed);
+					}
 				}
 			}
 		}
@@ -1274,15 +1296,16 @@ static int demod_and_scan(struct worker *w, const struct job *j, const cf *iq, i
 /* Pick dual-RX extraction mode from per-path burst SNR:
  * - >= +15 dB (31.6x floor) mean SNR AND >= +11 dB (12.6x floor) 2nd-weakest active look:
  *   single-path fast path on the stronger chain (2 Mbps GFSK BER < 1e-5 on a single chain,
- *   while weak < -78 dBm streams or bursts with weak ACKs still get full coherent pre-FIR MRC).
+ *   including strong target-locked bursts; Pass-2 w_perp ortho still rescues co-channel jamming).
+ * - Weak/fading target-locked bursts ALWAYS keep full 2-RX MRC (never downgraded under load).
+ * - Non-productive q_lo bursts (live mode) use single-path unless q_hi is idle AND SNR < +11 dB.
  * - Dead clutter channels (live mode) use single-path whenever max chain >= +11 dB or q_depth >= 2. */
-static inline int burst_rx_mode(const struct esb_pipe *p, const struct esb_burst *b)
+static inline int burst_rx_mode(const struct esb_pipe *p, const struct esb_burst *b, int is_lo)
 {
 	if (!p->view.dual_rx)
 		return ESB_DDC_PATH0;
-	/* Never downgrade target-locked channels to single-path (keep full 2-RX for MRC + w_perp). */
-	if (is_target_locked_ch(p, b->channel))
-		return ESB_DDC_MRC;
+	int tlock = is_target_locked_ch(p, b->channel);
+
 	if (b->floor > 0.0f) {
 		const float avg_thr = 31.6f * b->floor;
 		const float min_thr = 12.6f * b->floor;
@@ -1295,11 +1318,18 @@ static inline int burst_rx_mode(const struct esb_pipe *p, const struct esb_burst
 			return ESB_DDC_PATH0;
 		if (ok1)
 			return ESB_DDC_PATH1;
+		/* Weak/fading target-locked bursts ALWAYS keep full 2-RX MRC (never downgrade under load). */
+		if (tlock)
+			return ESB_DDC_MRC;
 		if (p->cfg.drop_s < 1e8 && b->channel >= 0 && b->channel < ESB_NCHAN) {
 			int qd = atomic_load_explicit(&p->q_depth, memory_order_relaxed);
 			int64_t dur = b->last - b->first;
 
-			/* Under mild queue load (q_depth >= 4), use single-path on short (< 550 us)
+			/* Non-productive q_lo discovery/clutter bursts use fast single-path unless
+			 * q_hi is completely idle AND both chains are weak (< +11 dB). */
+			if (is_lo && (qd > 0 || b->p0 >= min_thr || b->p1 >= min_thr))
+				return b->p0 >= b->p1 ? ESB_DDC_PATH0 : ESB_DDC_PATH1;
+			/* Under mild q_hi load (q_depth >= 4), use single-path on short (< 550 us)
 			 * non-target-locked bursts (e.g. 47B BLE ADV_IND beacons) to halve DDR4 reads
 			 * while keeping full MRC on all >= 550 us weak bursts and idle short bursts. */
 			if (qd >= 4 && (double)dur < 0.00055 * p->cfg.fs)
@@ -1422,7 +1452,7 @@ static void process_job(struct worker *w, const struct job *j)
 	int64_t first = j->b.first > pad ? j->b.first - pad : 0;
 	int64_t last = j->b.last + pad;
 	int64_t out_start = 0;
-	int mode = burst_rx_mode(p, &j->b);
+	int mode = burst_rx_mode(p, &j->b, j->is_lo);
 
 	if (mode == ESB_DDC_MRC)
 		atomic_fetch_add_explicit(&p->ddc_mrc, 1, memory_order_relaxed);
@@ -1452,8 +1482,8 @@ static void process_job_pair(struct worker *w, const struct job *j0, const struc
 	int64_t l1 = j1->b.last + pad;
 	int64_t os0 = 0, os1 = 0;
 	int n0 = 0, n1 = 0;
-	int m0 = burst_rx_mode(p, &j0->b);
-	int m1 = burst_rx_mode(p, &j1->b);
+	int m0 = burst_rx_mode(p, &j0->b, j0->is_lo);
+	int m1 = burst_rx_mode(p, &j1->b, j1->is_lo);
 
 	atomic_fetch_add_explicit(&p->ddc_batched, 2, memory_order_relaxed);
 	atomic_fetch_add_explicit(m0 == ESB_DDC_MRC ? &p->ddc_mrc : &p->ddc_fast, 1, memory_order_relaxed);
@@ -1482,7 +1512,7 @@ static void *worker_main(void *arg)
 
 	/* Keep workers at default nice 0 and off pump_cpu so they never contend with the nice -20 pump. */
 	exclude_pump_cpu(p->cfg.pump_cpu);
-	const int64_t lo_max_lag = (int64_t)llround(0.040 * p->cfg.fs);
+	const int64_t lo_max_lag = (int64_t)llround(0.020 * p->cfg.fs);
 	const int64_t batch_min_len = (int64_t)llround(0.00025 * p->cfg.fs);
 	const int can_batch = (p->cfg.fs >= 75000000.0 && p->cfg.drop_s < 1e8);
 	unsigned int rr = 0;
@@ -1527,13 +1557,15 @@ static void *worker_main(void *arg)
 					atomic_fetch_add_explicit(&p->ch_dropped[dch], 1, memory_order_relaxed);
 			}
 			if (p->q_hi_count == 0 && p->q_lo_count == 0) {
+				atomic_store_explicit(&p->q_depth, 0, memory_order_relaxed);
 				pthread_mutex_unlock(&p->q_lock);
 				continue;
 			}
 		}
-		/* Serve q_hi with 15:1 priority, reserving 1-in-16 slots for q_lo so newly arriving
-		 * devices on any channel are discovered while dedicating ~94% of capacity to q_hi. */
-		if (p->q_hi_count > 0 && (p->q_lo_count == 0 || ((++rr) & 15u) != 0)) {
+		/* Serve q_lo strictly when q_hi is empty, or at most 1-in-32 when q_hi <= 2,
+		 * so discovery bursts never steal worker capacity from active tracked channels. */
+		if (p->q_hi_count > 0 &&
+		    (p->q_lo_count == 0 || p->q_hi_count > 2 || ((++rr) & 31u) != 0)) {
 			j = p->q_hi[p->q_hi_head];
 			p->q_hi_head = (p->q_hi_head + 1) % BURST_QUEUE;
 			p->q_hi_count--;
@@ -1586,7 +1618,7 @@ static void *worker_main(void *arg)
 		}
 		int64_t inf_first = (has_j2 && j2.b.first < j.b.first) ? j2.b.first : j.b.first;
 
-		atomic_store_explicit(&p->q_depth, p->q_hi_count + p->q_lo_count, memory_order_relaxed);
+		atomic_store_explicit(&p->q_depth, p->q_hi_count, memory_order_relaxed);
 		atomic_store_explicit(&w->inflight_first, inf_first, memory_order_release);
 		pthread_mutex_unlock(&p->q_lock);
 
@@ -1633,6 +1665,7 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		atomic_fetch_add_explicit(&p->ch_bursts[b->channel], 1, memory_order_relaxed);
 
 	int productive = 0, high_yield = 0, med_yield = 0, dead_ch = 0, ch_hot = 0;
+	int tlock_locked = 0;
 	uint64_t cb = 0;
 
 	if (b->channel >= 0 && b->channel < ESB_NCHAN) {
@@ -1644,7 +1677,11 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		 * never poison the yield ratio and trap newly hopped FHSS channels in dead_ch! */
 		uint32_t wb = atomic_load_explicit(&p->ch_win_bursts[c], memory_order_relaxed);
 		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
+		int tlock_on = atomic_load_explicit(&p->target_lock_on, memory_order_relaxed);
 
+		tlock_locked = tlock_on &&
+			       ((atomic_load_explicit(&p->target_ch_lo, memory_order_relaxed) |
+				 atomic_load_explicit(&p->target_ch_hi, memory_order_relaxed)) != 0);
 		cb = atomic_load_explicit(&p->ch_bursts[c], memory_order_relaxed);
 		if (is_target_locked_ch(p, c)) {
 			/* Target-locked channels are always top-priority productive and never dead_ch. */
@@ -1653,6 +1690,11 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 			med_yield = 1;
 			dead_ch = 0;
 			ch_hot = 1;
+		} else if (tlock_locked) {
+			/* While target-locked to specific channels, rolling probe bursts on other
+			 * channels stay strictly in q_lo so they never contend with target q_hi. */
+			productive = 0;
+			dead_ch = (wb >= 16 && wp * 20u < wb);
 		} else {
 			int64_t recent_win = (int64_t)llround(30.0 * p->cfg.fs);
 			int recent_hop = (lp > 0) && (b->last - lp <= recent_win);
@@ -1674,13 +1716,12 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 		int is_short = (double)dur < 0.0010 * p->cfg.fs;
 		int ch_q = (b->channel >= 0 && b->channel < ESB_NCHAN) ? p->q_hi_ch_cnt[b->channel] : 0;
 
-		/* Per-channel short-burst (< 600 us) yield tracker (live mode only, target-lock exempt):
-		 * channels flooded with zero-packet BLE ADV_IND beacons (478 us) or Wi-Fi splinters
-		 * (< 5% short-burst packet yield over >= 32 enqueued short bursts) throttle ONLY < 600 us
-		 * bursts to 1-in-8 even when q_hi < 6, while keeping 100% of >= 600 us VTX dwells and
-		 * 100% of productive short-burst HID/mouse/ACK channels untouched. */
-		if (p->cfg.drop_s < 1e8 && is_short_yield && b->channel >= 0 && b->channel < ESB_NCHAN &&
-		    !is_target_locked_ch(p, b->channel)) {
+		/* Per-channel short-burst (< 600 us) yield tracker (live mode, incl. target-locked
+		 * channels): channels flooded with zero-packet BLE ADV_IND beacons (478 us) or Wi-Fi
+		 * splinters (< 5% short-burst packet yield over >= 32 completed short bursts) throttle
+		 * ONLY < 600 us bursts to 1-in-8 even when q_hi < 6, while keeping 100% of >= 600 us
+		 * VTX dwells and 100% of productive short-burst HID/mouse/ACK channels untouched. */
+		if (p->cfg.drop_s < 1e8 && is_short_yield && b->channel >= 0 && b->channel < ESB_NCHAN) {
 			int c = b->channel;
 			uint32_t sb = atomic_load_explicit(&p->ch_short_bursts[c], memory_order_relaxed);
 			uint32_t sp = atomic_load_explicit(&p->ch_short_pkts[c], memory_order_relaxed);
@@ -1731,7 +1772,7 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 			if (dch >= 0 && dch < ESB_NCHAN)
 				atomic_fetch_add_explicit(&p->ch_dropped[dch], 1, memory_order_relaxed);
 		}
-		p->q_hi[p->q_hi_tail] = (struct job){ .b = *b, .dc_i = dc_i, .dc_q = dc_q, .dc1_i = dc1_i, .dc1_q = dc1_q };
+		p->q_hi[p->q_hi_tail] = (struct job){ .b = *b, .dc_i = dc_i, .dc_q = dc_q, .dc1_i = dc1_i, .dc1_q = dc1_q, .is_lo = 0 };
 		p->q_hi_tail = (p->q_hi_tail + 1) % BURST_QUEUE;
 		p->q_hi_count++;
 		if (b->channel >= 0 && b->channel < ESB_NCHAN) {
@@ -1780,20 +1821,19 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 				atomic_store_explicit(&p->ch_win_pkts[b->channel], wp >> 1, memory_order_relaxed);
 			}
 		}
-		/* Cap non-productive promotion into q_hi (ch_q == 0, hi_lim=20 well below fair_q's 32)
-		 * so newly hopped FHSS channels still lock on burst #1 while periodic discovery scans
-		 * cannot flood q_hi past 32 and drop productive VTX bursts. */
-		int hi_lim = strong_discovery ? 20 : (dead_ch ? 12 : 16);
-
-		if (p->cfg.drop_s < 1e8 && (!dead_ch || (cb & dead_mask) == 0) &&
-		    p->q_hi_count < hi_lim && ch_q == 0 &&
+		/* Never promote non-productive discovery bursts into q_hi when q_hi already has pending
+		 * work (or while target-locked): only when q_hi is completely idle may a single strong
+		 * discovery burst enter q_hi, preventing discovery clutter from spiking q_hi or tripping
+		 * fair_lim shedding onto active video bursts. */
+		if (p->cfg.drop_s < 1e8 && !tlock_locked && (!dead_ch || (cb & dead_mask) == 0) &&
+		    p->q_hi_count == 0 && ch_q == 0 &&
 		    b->floor > 0.0f && b->power >= (long_nb ? 8.0f : 64.0f) * b->floor) {
-			p->q_hi[p->q_hi_tail] = (struct job){ .b = *b, .dc_i = dc_i, .dc_q = dc_q, .dc1_i = dc1_i, .dc1_q = dc1_q };
+			p->q_hi[p->q_hi_tail] = (struct job){ .b = *b, .dc_i = dc_i, .dc_q = dc_q, .dc1_i = dc1_i, .dc1_q = dc1_q, .is_lo = 1 };
 			p->q_hi_tail = (p->q_hi_tail + 1) % BURST_QUEUE;
 			p->q_hi_count++;
 			if (b->channel >= 0 && b->channel < ESB_NCHAN)
 				p->q_hi_ch_cnt[b->channel]++;
-			atomic_store_explicit(&p->q_depth, p->q_hi_count + p->q_lo_count, memory_order_relaxed);
+			atomic_store_explicit(&p->q_depth, p->q_hi_count, memory_order_relaxed);
 			pthread_cond_signal(&p->q_cv);
 			pthread_mutex_unlock(&p->q_lock);
 			return;
@@ -1809,26 +1849,85 @@ static void on_burst(void *ctx, const struct esb_burst *b)
 			if (dch >= 0 && dch < ESB_NCHAN)
 				atomic_fetch_add_explicit(&p->ch_dropped[dch], 1, memory_order_relaxed);
 		}
-		p->q_lo[p->q_lo_tail] = (struct job){ .b = *b, .dc_i = dc_i, .dc_q = dc_q, .dc1_i = dc1_i, .dc1_q = dc1_q };
+		p->q_lo[p->q_lo_tail] = (struct job){ .b = *b, .dc_i = dc_i, .dc_q = dc_q, .dc1_i = dc1_i, .dc1_q = dc1_q, .is_lo = 1 };
 		p->q_lo_tail = (p->q_lo_tail + 1) % BURST_QUEUE;
 		p->q_lo_count++;
 	}
-	atomic_store_explicit(&p->q_depth, p->q_hi_count + p->q_lo_count, memory_order_relaxed);
+	atomic_store_explicit(&p->q_depth, p->q_hi_count, memory_order_relaxed);
 	pthread_cond_signal(&p->q_cv);
 	pthread_mutex_unlock(&p->q_lock);
 }
 
-/* Adaptive Hop-Follow + Periodic/Instant-Chase Discovery state machine:
+/* Select the next rolling sub-band discovery slice of up to FOLLOW_PROBE_SLICE_MAX untracked
+ * usable channels (covering both lo 0..63 and hi 64..125 masks). Chronic dead_ch Wi-Fi/clutter
+ * channels are probed on 1-in-4 full sweeps so they don't bloat every slice while still recovering
+ * cleanly if an ESB transmitter later appears on them. */
+static void follow_pick_probe_slice(struct esb_pipe *p, int64_t newest, int64_t keep_samp,
+				    uint64_t skip_lo, uint64_t skip_hi,
+				    uint64_t *probe_lo_out, uint64_t *probe_hi_out)
+{
+	uint64_t ulo = 0, uhi = 0;
+
+	esb_detect_usable_mask(p->det, &ulo, &uhi);
+	uint64_t cand_lo = ulo & ~skip_lo;
+	uint64_t cand_hi = uhi & ~skip_hi;
+	uint64_t plo = 0, phi = 0;
+
+	if ((cand_lo | cand_hi) == 0) {
+		*probe_lo_out = 0;
+		*probe_hi_out = 0;
+		return;
+	}
+	int cur = p->follow_probe_cursor;
+
+	if (cur < 0 || cur >= ESB_NCHAN)
+		cur = 0;
+	int added = 0;
+
+	for (int step = 0; step < ESB_NCHAN && added < FOLLOW_PROBE_SLICE_MAX; step++) {
+		int c = cur;
+
+		cur++;
+		if (cur >= ESB_NCHAN) {
+			cur = 0;
+			p->follow_probe_sweep++;
+		}
+		int is_cand = c < 64 ? (int)((cand_lo >> c) & 1ull)
+				     : (int)((cand_hi >> (c - 64)) & 1ull);
+		if (!is_cand)
+			continue;
+		int64_t lp = atomic_load_explicit(&p->ch_last_pkt[c], memory_order_relaxed);
+		uint32_t wb = atomic_load_explicit(&p->ch_win_bursts[c], memory_order_relaxed);
+		uint32_t wp = atomic_load_explicit(&p->ch_win_pkts[c], memory_order_relaxed);
+		int is_dead = (lp <= 0 || newest - lp > keep_samp) && wb >= 16 && wp * 20u < wb;
+
+		if (is_dead && (p->follow_probe_sweep & 3u) != 0)
+			continue;
+		if (c < 64)
+			plo |= 1ull << c;
+		else
+			phi |= 1ull << (c - 64);
+		added++;
+	}
+	p->follow_probe_cursor = cur;
+	*probe_lo_out = plo;
+	*probe_hi_out = phi;
+}
+
+/* Adaptive Hop-Follow + Rolling Sub-Band Discovery / Instant-Chase state machine:
  * - Tracks every channel with a confirmed CRC-16 packet in the last 5 minutes (learned hop set).
- * - Focuses the detector & workers on those channels (~93% of airtime, minimal clutter).
- * - Opens all 126 channels for 250 ms every 3.5 s (~7% duty cycle) to discover new/slow hops.
- * - Immediately opens a 250 ms hop-chase discovery window (2.0 s cooldown) if any active channel
- *   (>= 12 window pkts) goes silent for > 180 ms. */
+ * - Keeps tracked channels ALWAYS in the detector focus mask (d->focused stays 1) and ORs in a
+ *   small rolling slice of <= 7 untracked usable channels for 70 ms every 0.85 s (backpressure-
+ *   deferred when q_hi >= 4, dead_ch probed at 1-in-4 sweeps).
+ * - Immediately opens an all-channel 250 ms hop-chase window (2.0 s cooldown) if ALL active
+ *   tracked channels go silent > 250 ms.
+ * - Replay mode (drop_s >= 1e8) stays completely unrestricted. */
 static void follow_tick(struct esb_pipe *p, int64_t newest)
 {
 	/* On-demand target focus / lock mode takes precedence over normal adaptive follow (and works
-	 * even when --no-follow is set): locks exclusively to target channels with zero periodic clutter
-	 * scans, auto-opening a 300 ms discovery scan ONLY if target goes silent > 1.5 s. */
+	 * even when --no-follow is set): locks to target channels with lightweight backpressure-gated
+	 * rolling q_lo probes (catches 1-channel FHSS rotations within seconds without disrupting the
+	 * target), plus a 300 ms all-channel fallback if the entire target goes silent > 1.5 s. */
 	if (atomic_load_explicit(&p->target_lock_on, memory_order_relaxed)) {
 		struct esb_focus_info fi;
 
@@ -1837,7 +1936,7 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 		atomic_store_explicit(&p->target_ch_hi, fi.ch_hi, memory_order_relaxed);
 		atomic_store_explicit(&p->tracked_channels, fi.n_channels, memory_order_relaxed);
 		if (fi.n_channels == 0) {
-			esb_detect_set_target_lock(p->det, 0);
+			esb_detect_set_target_lock(p->det, ESB_TLOCK_OFF);
 			esb_detect_set_focus(p->det, 0, 0);
 			atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
 			return;
@@ -1856,24 +1955,79 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 			atomic_store_explicit(&p->target_last_scan, newest, memory_order_relaxed);
 		}
 		if (p->cfg.drop_s < 1e8 && newest < scan_until) {
-			esb_detect_set_target_lock(p->det, 0);
+			esb_detect_set_target_lock(p->det, ESB_TLOCK_OFF);
 			esb_detect_set_focus(p->det, 0, 0);
 			atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
 			return;
 		}
-		esb_detect_set_target_lock(p->det, 1);
+		int q_hi_qd = atomic_load_explicit(&p->q_depth, memory_order_relaxed);
+		float tsnr = atomic_load_explicit(&p->target_snr_lin, memory_order_relaxed);
+
+		if (tsnr <= 0.0f)
+			p->target_boost_on = 1;
+		else if (tsnr >= 40.0f)		/* >= +16 dB: strong target needs no -1.5 dB boost */
+			p->target_boost_on = 0;
+		else if (tsnr <= 25.0f)		/* <= +14 dB: weak/fading target enables -1.5 dB boost */
+			p->target_boost_on = 1;
+		int tl_mode = (p->cfg.drop_s >= 1e8)
+				      ? ESB_TLOCK_SAFE
+				      : ((p->target_boost_on && q_hi_qd == 0) ? ESB_TLOCK_SAFE : ESB_TLOCK_OFF);
+
+		if (p->cfg.drop_s < 1e8) {
+			const int64_t keep_samp = (int64_t)llround(300.0 * p->cfg.fs);
+			const int64_t probe_period = (int64_t)llround(0.90 * p->cfg.fs);
+			const int64_t probe_dur = (int64_t)llround(0.065 * p->cfg.fs);
+			const int64_t probe_defer = (int64_t)llround(0.25 * p->cfg.fs);
+
+			if (p->target_probe_next == 0 || newest > p->target_probe_next + 2 * probe_period)
+				p->target_probe_next = newest + probe_period;
+			if (newest < p->target_probe_until) {
+				if (q_hi_qd >= 4) {
+					p->target_probe_until = newest;
+					p->target_probe_lo = 0;
+					p->target_probe_hi = 0;
+				} else {
+					esb_detect_set_target_lock(p->det, tl_mode);
+					esb_detect_set_focus(p->det, fi.ch_lo | p->target_probe_lo,
+							     fi.ch_hi | p->target_probe_hi);
+					atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
+					return;
+				}
+			}
+			if (newest >= p->target_probe_next) {
+				if (q_hi_qd >= 3) {
+					p->target_probe_next = newest + probe_defer;
+				} else {
+					follow_pick_probe_slice(p, newest, keep_samp, fi.ch_lo, fi.ch_hi,
+								&p->target_probe_lo, &p->target_probe_hi);
+					p->target_probe_next = newest + probe_period;
+					if ((p->target_probe_lo | p->target_probe_hi) != 0) {
+						p->target_probe_until = newest + probe_dur;
+						esb_detect_set_target_lock(p->det, tl_mode);
+						esb_detect_set_focus(p->det, fi.ch_lo | p->target_probe_lo,
+								     fi.ch_hi | p->target_probe_hi);
+						atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
+						return;
+					}
+				}
+			}
+		}
+		esb_detect_set_target_lock(p->det, tl_mode);
 		esb_detect_set_focus(p->det, fi.ch_lo, fi.ch_hi);
 		atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
 		return;
 	}
+	p->target_probe_next = 0;
+	p->target_probe_until = 0;
 	if (!p->cfg.follow || p->cfg.drop_s >= 1e8)
 		return;
 	const int64_t keep_samp = (int64_t)llround(300.0 * p->cfg.fs);
 	const int64_t recent_hop_samp = (int64_t)llround(30.0 * p->cfg.fs);
 	const int64_t hot_samp = (int64_t)llround(2.0 * p->cfg.fs);
 	const int64_t silence_samp = (int64_t)llround(0.25 * p->cfg.fs);
-	const int64_t scan_period = (int64_t)llround(4.0 * p->cfg.fs);
-	const int64_t scan_dur = (int64_t)llround(0.15 * p->cfg.fs);
+	const int64_t probe_period = (int64_t)llround(0.85 * p->cfg.fs);
+	const int64_t probe_dur = (int64_t)llround(0.070 * p->cfg.fs);
+	const int64_t probe_defer = (int64_t)llround(0.20 * p->cfg.fs);
 	const int64_t chase_dur = (int64_t)llround(0.25 * p->cfg.fs);
 	const int64_t chase_cool = (int64_t)llround(2.0 * p->cfg.fs);
 
@@ -1930,10 +2084,11 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 		esb_detect_set_focus(p->det, 0, 0);
 		atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
 		p->follow_in_chase = 0;
+		p->follow_probe_until = 0;
 		return;
 	}
 	if (p->follow_next_scan == 0)
-		p->follow_next_scan = newest + scan_period;
+		p->follow_next_scan = newest + probe_period;
 
 	if (new_ch && p->follow_in_chase) {
 		/* New hop channel just locked — keep discovery open 80 ms for sibling hops, then re-lock. */
@@ -1947,21 +2102,43 @@ static void follow_tick(struct esb_pipe *p, int64_t newest)
 		p->follow_scan_until = newest + chase_dur;
 		p->follow_last_chase = newest;
 		p->follow_in_chase = 1;
+		p->follow_probe_until = 0;
 	}
 	if (newest < p->follow_scan_until) {
 		esb_detect_set_focus(p->det, 0, 0);
 		atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
 		return;
 	}
-	if (newest >= p->follow_next_scan) {
-		p->follow_scan_until = newest + scan_dur;
-		p->follow_next_scan = newest + scan_period;
-		p->follow_in_chase = 0;
-		esb_detect_set_focus(p->det, 0, 0);
-		atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
-		return;
-	}
 	p->follow_in_chase = 0;
+
+	int q_hi_qd = atomic_load_explicit(&p->q_depth, memory_order_relaxed);
+
+	if (newest < p->follow_probe_until) {
+		if (q_hi_qd >= 8) {
+			p->follow_probe_until = newest;
+			p->follow_probe_lo = 0;
+			p->follow_probe_hi = 0;
+		} else {
+			esb_detect_set_focus(p->det, lo | p->follow_probe_lo, hi | p->follow_probe_hi);
+			atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
+			return;
+		}
+	}
+	if (newest >= p->follow_next_scan) {
+		if (q_hi_qd >= 4) {
+			p->follow_next_scan = newest + probe_defer;
+		} else {
+			follow_pick_probe_slice(p, newest, keep_samp, lo, hi,
+						&p->follow_probe_lo, &p->follow_probe_hi);
+			p->follow_next_scan = newest + probe_period;
+			if ((p->follow_probe_lo | p->follow_probe_hi) != 0) {
+				p->follow_probe_until = newest + probe_dur;
+				esb_detect_set_focus(p->det, lo | p->follow_probe_lo, hi | p->follow_probe_hi);
+				atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
+				return;
+			}
+		}
+	}
 	esb_detect_set_focus(p->det, lo, hi);
 	atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
 }
@@ -2277,6 +2454,9 @@ int esb_pipe_start(struct esb_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 	for (int c = 0; c < ESB_NCHAN; c++) {
 		atomic_store_explicit(&p->ch_win_bursts[c], 0, memory_order_relaxed);
 		atomic_store_explicit(&p->ch_win_pkts[c], 0, memory_order_relaxed);
+		atomic_store_explicit(&p->ch_short_bursts[c], 0, memory_order_relaxed);
+		atomic_store_explicit(&p->ch_short_pkts[c], 0, memory_order_relaxed);
+		p->ch_short_seen[c] = 0;
 		atomic_store_explicit(&p->ch_last_pkt[c], INT64_MIN / 2, memory_order_relaxed);
 		atomic_store_explicit(&p->ch_last_2m[c], INT64_MIN / 2, memory_order_relaxed);
 		atomic_store_explicit(&p->ch_last_slow[c], INT64_MIN / 2, memory_order_relaxed);
@@ -2290,7 +2470,35 @@ int esb_pipe_start(struct esb_pipe *p, uint64_t from_seq, uint64_t epoch_ns)
 	p->follow_in_chase = 0;
 	p->follow_lo = 0;
 	p->follow_hi = 0;
-	esb_detect_set_focus(p->det, 0, 0);
+	p->follow_probe_cursor = 0;
+	p->follow_probe_sweep = 0;
+	p->follow_probe_until = 0;
+	p->follow_probe_lo = 0;
+	p->follow_probe_hi = 0;
+	p->target_probe_next = 0;
+	p->target_probe_until = 0;
+	p->target_probe_lo = 0;
+	p->target_probe_hi = 0;
+	p->target_boost_on = 1;
+	atomic_store_explicit(&p->target_snr_lin, 0.0f, memory_order_relaxed);
+	if (atomic_load_explicit(&p->target_lock_on, memory_order_acquire)) {
+		struct esb_focus_info fi;
+
+		esb_pipe_get_target_focus(p, &fi);
+		atomic_store_explicit(&p->target_ch_lo, fi.ch_lo, memory_order_relaxed);
+		atomic_store_explicit(&p->target_ch_hi, fi.ch_hi, memory_order_relaxed);
+		atomic_store_explicit(&p->tracked_channels, fi.n_channels, memory_order_relaxed);
+		if (fi.n_channels > 0) {
+			esb_detect_set_target_lock(p->det, ESB_TLOCK_SAFE);
+			esb_detect_set_focus(p->det, fi.ch_lo, fi.ch_hi);
+			atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
+		} else {
+			esb_detect_set_target_lock(p->det, ESB_TLOCK_OFF);
+			esb_detect_set_focus(p->det, 0, 0);
+		}
+	} else {
+		esb_detect_set_focus(p->det, 0, 0);
+	}
 	for (int i = 0; i < p->cfg.workers; i++)
 		atomic_store_explicit(&p->workers[i].inflight_first, INT64_MAX, memory_order_relaxed);
 
@@ -2659,14 +2867,15 @@ void esb_pipe_set_target_focus(struct esb_pipe *p, const char *addr_hex,
 		atomic_store_explicit(&p->target_last_pkt, esb_pipe_newest(p), memory_order_relaxed);
 		atomic_store_explicit(&p->target_scan_until, 0, memory_order_relaxed);
 		atomic_store_explicit(&p->target_last_scan, 0, memory_order_relaxed);
+		atomic_store_explicit(&p->target_snr_lin, 0.0f, memory_order_relaxed);
 		atomic_store_explicit(&p->tracked_channels, fi.n_channels, memory_order_relaxed);
 		if (p->det) {
 			if (fi.n_channels > 0) {
-				esb_detect_set_target_lock(p->det, 1);
+				esb_detect_set_target_lock(p->det, ESB_TLOCK_SAFE);
 				esb_detect_set_focus(p->det, fi.ch_lo, fi.ch_hi);
 				atomic_store_explicit(&p->tracking, 1, memory_order_relaxed);
 			} else {
-				esb_detect_set_target_lock(p->det, 0);
+				esb_detect_set_target_lock(p->det, ESB_TLOCK_OFF);
 				esb_detect_set_focus(p->det, 0, 0);
 				atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);
 			}
@@ -2674,8 +2883,9 @@ void esb_pipe_set_target_focus(struct esb_pipe *p, const char *addr_hex,
 	} else {
 		atomic_store_explicit(&p->target_ch_lo, 0, memory_order_relaxed);
 		atomic_store_explicit(&p->target_ch_hi, 0, memory_order_relaxed);
+		atomic_store_explicit(&p->target_snr_lin, 0.0f, memory_order_relaxed);
 		if (p->det) {
-			esb_detect_set_target_lock(p->det, 0);
+			esb_detect_set_target_lock(p->det, ESB_TLOCK_OFF);
 			if (!p->cfg.follow) {
 				esb_detect_set_focus(p->det, 0, 0);
 				atomic_store_explicit(&p->tracking, 0, memory_order_relaxed);

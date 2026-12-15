@@ -882,6 +882,619 @@ int main(void)
             self.assertIn('OK', run.stdout)
 
 
+    def test_discovery_focus_cleanup_unit_under_asan(self):
+        """Verify under ASan+UBSan:
+        1. esb_detect_usable_mask covers lo (0..63) and hi (64..125) respecting chan_mask.
+        2. ESB_TLOCK_SAFE suppresses +-1 MHz ghost bursts on adjacent focused FHSS channels
+           (8/9/10) while preserving weak locked channels (9 dB boost & unfocused strong neighbor).
+        3. esb_track_focus_mask prunes 1-hit bleed and stale (>45 s) channels on multi-hit
+           targets while keeping newly rotated 2-hit hops and never returning an empty mask.
+        4. esb_pipe target_lock uses ddc_fast on high-SNR bursts, keeps ddc_mrc on weak bursts,
+           throttles <600 us zero-yield clutter on locked channels, and discovers newly rotated
+           FHSS channels via rolling sub-band slices without dropping tracking=1."""
+        cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('no C compiler found')
+        harness = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esb.h"
+
+struct det_hits {
+    int ch_cnt[ESB_NCHAN];
+    int total;
+};
+
+static void on_burst(void *ctx, const struct esb_burst *b)
+{
+    struct det_hits *dh = ctx;
+    dh->total++;
+    if (b->channel >= 0 && b->channel < ESB_NCHAN)
+        dh->ch_cnt[b->channel]++;
+}
+
+static uint32_t rng_state = 0x2468ace1u;
+static uint32_t xorshift32(void)
+{
+    uint32_t x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rng_state = x;
+    return x;
+}
+
+static float rand_gauss(void)
+{
+    float s = 0.0f;
+    for (int i = 0; i < 6; i++)
+        s += (float)(xorshift32() & 0xffffu) / 65536.0f - 0.5f;
+    return s * 1.41421356f;
+}
+
+static uint32_t pack14(float fi, float fq)
+{
+    int32_t vi = (int32_t)lrintf(fi);
+    int32_t vq = (int32_t)lrintf(fq);
+    if (vi > 8191) vi = 8191;
+    if (vi < -8192) vi = -8192;
+    if (vq > 8191) vq = 8191;
+    if (vq < -8192) vq = -8192;
+    return (((uint32_t)vi & 0x3fffu) << 16) | ((uint32_t)vq & 0x3fffu);
+}
+
+static int push_byte(uint8_t *bits, int at, uint8_t b)
+{
+    for (int i = 7; i >= 0; i--)
+        bits[at++] = (b >> i) & 1u;
+    return at;
+}
+
+static int build_esb_frame(uint8_t *out, const uint8_t addr[5], const uint8_t *pay, int plen, int pid)
+{
+    int k = 0;
+    k = push_byte(out, k, (addr[0] & 0x80u) ? 0xAAu : 0x55u);
+    int b0 = k;
+    for (int i = 0; i < 5; i++) k = push_byte(out, k, addr[i]);
+    for (int i = 5; i >= 0; i--) out[k++] = (uint8_t)((plen >> i) & 1);
+    out[k++] = (uint8_t)((pid >> 1) & 1);
+    out[k++] = (uint8_t)(pid & 1);
+    out[k++] = 1u; /* no_ack */
+    for (int i = 0; i < plen; i++) k = push_byte(out, k, pay[i]);
+    uint16_t c16 = esb_crc16(out + b0, k - b0);
+    k = push_byte(out, k, (uint8_t)(c16 >> 8));
+    k = push_byte(out, k, (uint8_t)(c16 & 0xff));
+    return k;
+}
+
+/* Inject a 2 Mbps FSK packet onto a dual-RX ring buffer (1024 samples/slice per path). */
+static void mix_gfsk_dual(float *p0i, float *p0q, float *p1i, float *p1q, int total_samp,
+                          double fs, double lo_hz, int ch, double t_s,
+                          const uint8_t *bits, int nbits, float amp0, float amp1, double phase1)
+{
+    const int sps = (int)llround(fs / 2000000.0);
+    const double df = 320000.0;
+    const double f_ch = (2400e6 + (double)ch * 1e6) - lo_hz;
+    int s0 = (int)llround(t_s * fs);
+    double ph = 0.0;
+    for (int bi = 0; bi < nbits; bi++) {
+        double f = f_ch + (bits[bi] ? df : -df);
+        double dph = 6.283185307179586 * f / fs;
+        for (int k = 0; k < sps; k++) {
+            int idx = s0 + bi * sps + k;
+            if (idx >= 0 && idx < total_samp) {
+                float c0 = (float)cos(ph), s_0 = (float)sin(ph);
+                float c1 = (float)cos(ph + phase1), s_1 = (float)sin(ph + phase1);
+                p0i[idx] += amp0 * c0; p0q[idx] += amp0 * s_0;
+                p1i[idx] += amp1 * c1; p1q[idx] += amp1 * s_1;
+            }
+            ph += dph;
+        }
+    }
+}
+
+static void pack_ring_dual(uint8_t *slices, uint32_t *ctrl, int n_slices,
+                           const float *p0i, const float *p0q, const float *p1i, const float *p1q)
+{
+    for (int s = 0; s < n_slices; s++) {
+        ctrl[s] = (uint32_t)ESB_SLICE_BYTES << 16;
+        uint32_t *w = (uint32_t *)(void *)(slices + (size_t)s * ESB_SLICE_BYTES);
+        int base = s * 1024;
+        for (int i = 0; i < 1024; i += 2) {
+            for (int k = 0; k < 2; k++) {
+                w[2 * i + k]     = pack14(p0i[base + i + k], p0q[base + i + k]);
+                w[2 * i + 2 + k] = pack14(p1i[base + i + k], p1q[base + i + k]);
+            }
+        }
+    }
+}
+
+int main(void)
+{
+    /* ---- 1. esb_detect_usable_mask (lo + hi masks with chan_mask) ---- */
+    struct esb_detect_cfg dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.fs = 80e6;
+    dcfg.lo_hz = 2462.5e6; /* spans ~ch 27..98 across lo and hi! */
+    dcfg.open_db = 10.0f;
+    dcfg.strong_db = 14.0f;
+    dcfg.max_us = 1600.0;
+    dcfg.dual_rx = 1;
+    for (int c = 30; c <= 90; c++)
+        dcfg.chan_mask[c >> 3] |= (uint8_t)(1u << (c & 7));
+
+    struct det_hits dh = { 0 };
+    struct esb_detect *det = esb_detect_new(&dcfg, on_burst, &dh);
+    assert(det != NULL);
+    uint64_t ulo = 0, uhi = 0;
+    esb_detect_usable_mask(det, &ulo, &uhi);
+    assert(((ulo >> 30) & 1ull) == 1ull);
+    assert(((ulo >> 63) & 1ull) == 1ull);
+    assert(((ulo >> 29) & 1ull) == 0ull);
+    assert(((uhi >> (64 - 64)) & 1ull) == 1ull);
+    assert(((uhi >> (90 - 64)) & 1ull) == 1ull);
+    assert(((uhi >> (91 - 64)) & 1ull) == 0ull);
+    esb_detect_free(det);
+
+    /* ---- 2. ESB_TLOCK_SAFE +-1 MHz ghost suppression vs unfocused strong neighbor ---- */
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.fs = 80e6;
+    dcfg.lo_hz = 2435.5e6;
+    dcfg.open_db = 10.0f;
+    dcfg.strong_db = 14.0f;
+    dcfg.max_us = 1600.0;
+    dcfg.dual_rx = 1;
+    det = esb_detect_new(&dcfg, on_burst, &dh);
+    assert(det != NULL);
+
+    uint32_t slice[ESB_SLICE_SAMPLES];
+    uint64_t seq = 0;
+    for (; seq < 260; seq++) {
+        for (int i = 0; i < 1024; i += 2) {
+            for (int k = 0; k < 2; k++) {
+                slice[2 * i + k]     = pack14(rand_gauss() * 20.0f, rand_gauss() * 20.0f);
+                slice[2 * i + 2 + k] = pack14(rand_gauss() * 20.0f, rand_gauss() * 20.0f);
+            }
+        }
+        esb_detect_slice(det, seq, slice);
+    }
+
+    /* 2a. Adjacent focused FHSS channels (8, 9, 10) with strong 2M-like signal on ch 9:
+     * ESB_TLOCK_FULL spawns ghosts on ch 8/10; ESB_TLOCK_SAFE keeps ch 8 == 0 && ch 10 == 0! */
+    double f9 = (2409e6 - dcfg.lo_hz) / dcfg.fs;
+    memset(&dh, 0, sizeof(dh));
+    esb_detect_set_focus(det, (1ull << 8) | (1ull << 9) | (1ull << 10), 0);
+    esb_detect_set_target_lock(det, ESB_TLOCK_SAFE);
+    for (int s = 0; s < 40; s++, seq++) {
+        for (int i = 0; i < 1024; i += 2) {
+            for (int k = 0; k < 2; k++) {
+                double t = (double)(seq * 1024ull + (uint64_t)(i + k));
+                float re = rand_gauss() * 20.0f, im = rand_gauss() * 20.0f;
+                if (s >= 2 && s < 18) {
+                    /* Modulated +-320 kHz GFSK-like FM on ch 9 (f_mod=400 kHz, beta=320/400=0.8 rad) */
+                    double ph = 6.283185307179586 * f9 * t + 0.8 * sin(6.283185307179586 * 0.005 * t);
+                    re += 1400.0f * (float)cos(ph);
+                    im += 1400.0f * (float)sin(ph);
+                }
+                slice[2 * i + k]     = pack14(re, im);
+                slice[2 * i + 2 + k] = pack14(re, im);
+            }
+        }
+        esb_detect_slice(det, seq, slice);
+    }
+    assert(dh.ch_cnt[9] >= 1);
+    assert(dh.ch_cnt[8] == 0);
+    assert(dh.ch_cnt[10] == 0);
+
+    /* 2b. Weak locked ch 42 (+16 dB) next to strong UNRELATED unfocused ch 43 (+28 dB):
+     * suppressed in ESB_TLOCK_OFF, preserved in ESB_TLOCK_SAFE! */
+    double f42 = (2442e6 - dcfg.lo_hz) / dcfg.fs;
+    double f43 = (2443e6 - dcfg.lo_hz) / dcfg.fs;
+    for (int mode = 0; mode < 2; mode++) {
+        memset(&dh, 0, sizeof(dh));
+        esb_detect_set_focus(det, (1ull << 42), 0); /* ONLY ch 42 is focused! */
+        esb_detect_set_target_lock(det, mode ? ESB_TLOCK_SAFE : ESB_TLOCK_OFF);
+        for (int s = 0; s < 36; s++, seq++) {
+            for (int i = 0; i < 1024; i += 2) {
+                for (int k = 0; k < 2; k++) {
+                    double t = (double)(seq * 1024ull + (uint64_t)(i + k));
+                    float re = rand_gauss() * 20.0f, im = rand_gauss() * 20.0f;
+                    if (s >= 2 && s < 14) {
+                        re += 160.0f * (float)cos(6.283185307179586 * f42 * t)
+                            + 900.0f * (float)cos(6.283185307179586 * f43 * t);
+                        im += 160.0f * (float)sin(6.283185307179586 * f42 * t)
+                            + 900.0f * (float)sin(6.283185307179586 * f43 * t);
+                    }
+                    slice[2 * i + k]     = pack14(re, im);
+                    slice[2 * i + 2 + k] = pack14(re, im);
+                }
+            }
+            esb_detect_slice(det, seq, slice);
+        }
+        if (mode == 0)
+            assert(dh.ch_cnt[42] == 0);
+        else
+            assert(dh.ch_cnt[42] >= 1);
+    }
+    esb_detect_free(det);
+
+    /* ---- 3. esb_track_focus_mask 1-hit bleed & stale (>45 s) pruning ---- */
+    struct esb_track_cfg tcfg;
+    esb_track_cfg_default(&tcfg);
+    struct esb_tracker *trk = esb_track_new(&tcfg);
+    assert(trk != NULL);
+    struct esb_packet pkt;
+    struct esb_rx_meta meta;
+    memset(&pkt, 0, sizeof(pkt));
+    memset(&meta, 0, sizeof(meta));
+    const uint8_t tgt[5] = { 0xa1, 0xb2, 0xc3, 0xd4, 0x01 };
+    memcpy(pkt.addr, tgt, 5);
+    pkt.addr_len = 5; pkt.crc_len = 2; pkt.kind = ESB_EXT9; pkt.payload_len = 32;
+    meta.rate_bps = 2000000;
+
+    /* Stale channel 62: 6 hits at t=20 s */
+    for (int i = 0; i < 6; i++) {
+        meta.t_ns = 20000000000ull + (uint64_t)i * 1000000ull;
+        meta.channel = 62;
+        esb_track_add(trk, &pkt, &meta);
+    }
+    /* Active channels 12 & 23 (10 hits @ t=100 s) and high-band ch 72 (4 hits @ t=95 s) */
+    for (int i = 0; i < 10; i++) {
+        meta.t_ns = 100000000000ull + (uint64_t)i * 1000000ull;
+        meta.channel = 12; esb_track_add(trk, &pkt, &meta);
+        meta.channel = 23; esb_track_add(trk, &pkt, &meta);
+    }
+    for (int i = 0; i < 4; i++) {
+        meta.t_ns = 95000000000ull + (uint64_t)i * 1000000ull;
+        meta.channel = 72; esb_track_add(trk, &pkt, &meta);
+    }
+    /* 1-hit adjacent bleed on ch 13 at t=100 s */
+    meta.t_ns = 100000000000ull;
+    meta.channel = 13;
+    esb_track_add(trk, &pkt, &meta);
+
+    uint64_t flo = 0, fhi = 0;
+    assert(esb_track_focus_mask(trk, tgt, 4, &flo, &fhi) == 1);
+    assert(flo == ((1ull << 12) | (1ull << 23))); /* ch 13 (1-hit bleed) & ch 62 (stale 80s) excluded! */
+    assert(fhi == (1ull << (72 - 64)));
+
+    /* Newly rotated FHSS hop on ch 25 gets 2 hits at t=101 s -> immediately included! */
+    for (int i = 0; i < 2; i++) {
+        meta.t_ns = 101000000000ull + (uint64_t)i * 1000000ull;
+        meta.channel = 25;
+        esb_track_add(trk, &pkt, &meta);
+    }
+    assert(esb_track_focus_mask(trk, tgt, 4, &flo, &fhi) == 1);
+    assert(flo == ((1ull << 12) | (1ull << 23) | (1ull << 25)));
+    assert(fhi == (1ull << (72 - 64)));
+
+    /* Fallback safety: if all multi-hit channels are stale (>45s) and only 1-hit ch 30 is fresh,
+     * esb_track_focus_mask must NEVER return an empty mask. */
+    meta.t_ns = 200000000000ull;
+    meta.channel = 30;
+    esb_track_add(trk, &pkt, &meta);
+    assert(esb_track_focus_mask(trk, tgt, 4, &flo, &fhi) == 1);
+    assert((flo | fhi) != 0);
+    esb_track_free(trk);
+
+    /* ---- 4. esb_pipe target_lock: high-SNR uses ddc_fast, weak-SNR keeps ddc_mrc ---- */
+    const double fs = 80e6, lo_hz = 2435.5e6;
+    const int n_slices = 2200; /* 28.16 ms @ 80 Msps dual-RX */
+    const int total_samp = n_slices * 1024;
+    float *p0i = calloc((size_t)total_samp, sizeof(float));
+    float *p0q = calloc((size_t)total_samp, sizeof(float));
+    float *p1i = calloc((size_t)total_samp, sizeof(float));
+    float *p1q = calloc((size_t)total_samp, sizeof(float));
+    uint8_t *ring_slices = malloc((size_t)n_slices * ESB_SLICE_BYTES);
+    uint32_t *ring_ctrl = malloc((size_t)n_slices * sizeof(uint32_t));
+    assert(p0i && p0q && p1i && p1q && ring_slices && ring_ctrl);
+
+    uint8_t fbits[512];
+    uint8_t pay[32];
+    for (int i = 0; i < 32; i++) pay[i] = (uint8_t)('A' + (i % 26));
+    for (int strong_case = 0; strong_case < 2; strong_case++) {
+        for (int i = 0; i < total_samp; i++) {
+            p0i[i] = rand_gauss() * 140.0f; p0q[i] = rand_gauss() * 140.0f;
+            p1i[i] = rand_gauss() * 140.0f; p1q[i] = rand_gauss() * 140.0f;
+        }
+        /* In 1.875 MHz ch BW out of 80 Msps (noise sigma=140 -> ch floor ~919):
+         * 32B 2M packets (~172 us = ~3.4 looks @ 51.2 us/look) ensure >= 2 active looks:
+         * Strong: amp=2200 (~+37 dB -> ddc_fast); Weak: amp=135 (~+13.0 dB < +15 dB -> ddc_mrc). */
+        float amp = strong_case ? 2200.0f : 135.0f;
+        for (int k = 0; k < 6; k++) {
+            uint8_t pp[32];
+            memcpy(pp, pay, 32);
+            pp[31] = (uint8_t)('0' + k);
+            int nb = build_esb_frame(fbits, tgt, pp, 32, k & 3);
+            mix_gfsk_dual(p0i, p0q, p1i, p1q, total_samp, fs, lo_hz, 20,
+                          0.004 + k * 0.0035, fbits, nb, amp, amp, 1.57);
+        }
+        pack_ring_dual(ring_slices, ring_ctrl, n_slices, p0i, p0q, p1i, p1q);
+
+        uint64_t completed = (uint64_t)n_slices;
+        struct esb_ring_view rv = {
+            .completed = &completed, .ctrl = ring_ctrl, .slices = ring_slices,
+            .n_slices = (uint32_t)n_slices + 128u, .slots = 64, .final = 1, .dual_rx = 1,
+        };
+        struct esb_pipe_cfg pcfg;
+        memset(&pcfg, 0, sizeof(pcfg));
+        pcfg.fs = fs; pcfg.lo_hz = lo_hz; pcfg.workers = 2; pcfg.pump_cpu = -1;
+        pcfg.dual_rx = 1; pcfg.follow = 1; pcfg.rate_mask = ESB_RATE_MASK_2M;
+        esb_scan_cfg_default(&pcfg.scan);
+        esb_track_cfg_default(&pcfg.track);
+        pcfg.include_payload = 1;
+        pcfg.drop_s = 0.5; /* live-mode rules enabled */
+
+        struct esb_pipe *pipe = esb_pipe_new(&pcfg, &rv, NULL, NULL, NULL);
+        assert(pipe != NULL);
+        esb_pipe_set_target_focus(pipe, "a1b2c3d4", 1ull << 20, 0);
+        assert(esb_pipe_start(pipe, 0, 1000000000ull) == 0);
+        esb_pipe_drain(pipe, (uint64_t)n_slices);
+
+        struct esb_pipe_stats st;
+        esb_pipe_stats(pipe, &st);
+        assert(st.bursts == 6);
+        assert(st.bursts_dropped == 0);
+        if (strong_case) {
+            assert(st.packets == 6);
+            assert(st.ddc_fast == 6);
+        } else {
+            assert(st.packets >= 5);
+            assert(st.ddc_mrc >= 5);
+        }
+        esb_pipe_free(pipe);
+    }
+
+    free(p0i); free(p0q); free(p1i); free(p1q);
+    free(ring_slices); free(ring_ctrl);
+    puts("OK");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'focus_cleanup_unit.c'
+            exe = Path(tmp) / 'focus_cleanup_unit'
+            src.write_text(harness)
+            base_cmd = [
+                cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
+                f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
+                f'-I{ROOT / "services/common/third_party/minmea"}',
+                str(src),
+                str(ESB_SRC / 'esb_pipe.c'), str(ESB_SRC / 'esb_detect.c'),
+                str(ESB_SRC / 'esb_ddc.c'), str(ESB_SRC / 'esb_demod.c'),
+                str(ESB_SRC / 'esb_proto.c'), str(ESB_SRC / 'esb_track.c'),
+                str(ESB_SRC / 'esb_capture.c'), str(ESB_SRC / 'esb_rc.c'),
+                str(ESB_SRC / 'rc_gfsk.c'), str(ESB_SRC / 'rc_cc2500_ext.c'),
+                str(ESB_SRC / 'rc_spektrum.c'),
+                str(ROOT / 'services/common/src/aoa.c'),
+                str(ROOT / 'services/common/src/gps.c'),
+                str(ROOT / 'services/common/third_party/minmea/minmea.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            res = subprocess.run([*base_cmd, '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
+                                 capture_output=True, text=True)
+            if res.returncode != 0:
+                res = subprocess.run(base_cmd, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('OK', run.stdout)
+
+    def test_rolling_discovery_and_q_hi_q_lo_decoupling_under_asan(self):
+        """White-box ASan+UBSan verification of esb_pipe.c internals:
+        1. Rolling sub-band discovery keeps tracked channels ALWAYS focused (tracking=1, never (0,0)),
+           sweeps all usable untracked channels across lo (0..63) and hi (64..125) in <=7-ch slices,
+           backpressure-defers when q_hi >= 4, and probes chronic dead_ch at 1-in-4 sweeps.
+        2. Target-lock mode runs lightweight backpressure-gated rolling probes without dropping
+           locked channels or promoting probe bursts into q_hi.
+        3. q_lo bursts NEVER inflate p->q_depth (which stores q_hi_count only), NEVER promote into
+           q_hi when q_hi_count > 0, stay capped at Q_LO_LIVE_MAX=8, and use fast single-path DDC
+           unless q_hi is idle AND SNR < +11 dB."""
+        cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('no C compiler found')
+        harness = r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esb_pipe.c"
+
+int main(void)
+{
+    uint64_t completed = 0;
+    uint32_t ctrl[64] = { 0 };
+    uint8_t *slices = calloc(64, ESB_SLICE_BYTES);
+    assert(slices != NULL);
+
+    struct esb_ring_view rv = {
+        .completed = &completed, .ctrl = ctrl, .slices = slices,
+        .n_slices = 64, .slots = 16, .final = 0, .dual_rx = 1,
+    };
+    struct esb_pipe_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.fs = 80e6;
+    cfg.lo_hz = 2462.5e6; /* spans lo + hi channels (ch ~27..98) */
+    cfg.workers = 1;
+    cfg.pump_cpu = -1;
+    cfg.dual_rx = 1;
+    cfg.follow = 1;
+    cfg.rate_mask = ESB_RATE_MASK_ALL;
+    esb_scan_cfg_default(&cfg.scan);
+    esb_track_cfg_default(&cfg.track);
+    cfg.drop_s = 0.5; /* live mode */
+    for (int c = 30; c <= 85; c++)
+        cfg.chan_mask[c >> 3] |= (uint8_t)(1u << (c & 7));
+
+    struct esb_pipe *p = esb_pipe_new(&cfg, &rv, NULL, NULL, NULL);
+    assert(p != NULL);
+
+    /* Mark ch 40 (lo) and ch 70 (hi) as active tracked channels; mark ch 45 as chronic dead_ch. */
+    const int64_t fs_i = (int64_t)llround(cfg.fs);
+    int64_t t_now = 10 * fs_i;
+    atomic_store(&p->ch_last_pkt[40], t_now);
+    atomic_store(&p->ch_win_bursts[40], 20);
+    atomic_store(&p->ch_win_pkts[40], 40);
+    atomic_store(&p->ch_last_pkt[70], t_now);
+    atomic_store(&p->ch_win_bursts[70], 20);
+    atomic_store(&p->ch_win_pkts[70], 40);
+
+    atomic_store(&p->ch_last_pkt[45], INT64_MIN / 2);
+    atomic_store(&p->ch_win_bursts[45], 64);
+    atomic_store(&p->ch_win_pkts[45], 0);
+
+    /* 1. Rolling discovery sweeps all non-dead usable channels (both lo and hi) in <=7-ch slices,
+     *    keeping tracking==1 at all times and visiting dead_ch ch 45 strictly 1-in-4 sweeps. */
+    uint64_t seen_lo = 0, seen_hi = 0;
+    int dead45_hits = 0;
+    follow_tick(p, t_now); /* initializes follow_next_scan */
+    assert(atomic_load(&p->tracking) == 1);
+
+    for (int step = 0; step < 36; step++) {
+        t_now += (int64_t)llround(0.90 * cfg.fs);
+        atomic_store(&p->ch_last_pkt[40], t_now);
+        atomic_store(&p->ch_last_pkt[70], t_now);
+        follow_tick(p, t_now);
+        assert(atomic_load(&p->tracking) == 1);
+        int cnt = __builtin_popcountll(p->follow_probe_lo) + __builtin_popcountll(p->follow_probe_hi);
+        assert(cnt > 0 && cnt <= FOLLOW_PROBE_SLICE_MAX);
+        assert((p->follow_probe_lo & (1ull << 40)) == 0);
+        assert((p->follow_probe_hi & (1ull << (70 - 64))) == 0);
+        seen_lo |= p->follow_probe_lo;
+        seen_hi |= p->follow_probe_hi;
+        if ((p->follow_probe_lo >> 45) & 1ull)
+            dead45_hits++;
+    }
+    /* Every non-tracked usable channel in [30..85] was visited (both lo and hi)! */
+    uint64_t ulo = 0, uhi = 0;
+    esb_detect_usable_mask(p->det, &ulo, &uhi);
+    uint64_t exp_lo = ulo & ~(1ull << 40);
+    uint64_t exp_hi = uhi & ~(1ull << (70 - 64));
+    assert((seen_lo & exp_lo) == exp_lo);
+    assert((seen_hi & exp_hi) == exp_hi);
+    /* dead_ch ch 45 was probed > 0 times (recovery works) and far less than non-dead (~1-in-4)! */
+    assert(dead45_hits >= 1 && dead45_hits <= 2);
+
+    /* 2. Backpressure-deferral: when q_depth >= 4, follow_tick must defer without advancing cursor. */
+    t_now += (int64_t)llround(1.0 * cfg.fs);
+    atomic_store(&p->ch_last_pkt[40], t_now);
+    atomic_store(&p->ch_last_pkt[70], t_now);
+    int cur_before = p->follow_probe_cursor;
+    atomic_store(&p->q_depth, 4);
+    follow_tick(p, t_now);
+    assert(p->follow_probe_cursor == cur_before);
+    assert(p->follow_probe_until <= t_now);
+    atomic_store(&p->q_depth, 0);
+
+    /* 3. Target-lock mode runs rolling probes when q_hi < 3 without dropping tracking=1. */
+    esb_pipe_set_target_focus(p, "a1b2c3d4", (1ull << 40), (1ull << (70 - 64)));
+    atomic_store(&p->target_last_pkt, t_now);
+    follow_tick(p, t_now); /* arm target_probe_next */
+    t_now += (int64_t)llround(1.0 * cfg.fs);
+    atomic_store(&p->target_last_pkt, t_now);
+    follow_tick(p, t_now);
+    assert(atomic_load(&p->tracking) == 1);
+    int tpc = __builtin_popcountll(p->target_probe_lo) + __builtin_popcountll(p->target_probe_hi);
+    assert(tpc > 0 && tpc <= FOLLOW_PROBE_SLICE_MAX);
+    assert((p->target_probe_lo & (1ull << 40)) == 0);
+    assert((p->target_probe_hi & (1ull << (70 - 64))) == 0);
+
+    /* 4. q_hi / q_lo decoupling:
+     *    - Enqueue 1 productive burst into q_hi -> q_hi_count == 1, q_depth == 1.
+     *    - Enqueue 16 strong non-productive bursts -> NEVER promote into q_hi, q_lo capped at
+     *      Q_LO_LIVE_MAX (8), and p->q_depth MUST remain 1 (NOT 9)! */
+    esb_pipe_set_target_focus(p, "", 0, 0);
+    struct esb_burst b_hi = {
+        .channel = 40, .first = t_now - 100000, .last = t_now,
+        .power = 5000.0f, .floor = 100.0f,
+        .p0 = 5000.0f, .p1 = 5000.0f, .min_p0 = 4000.0f, .min_p1 = 4000.0f,
+    };
+    on_burst(p, &b_hi);
+    assert(p->q_hi_count == 1);
+    assert(atomic_load(&p->q_depth) == 1);
+
+    for (int i = 0; i < 16; i++) {
+        struct esb_burst b_lo = {
+            .channel = 50 + (i % 6), .first = t_now - 100000, .last = t_now,
+            .power = 2000.0f, .floor = 100.0f,
+            .p0 = 2000.0f, .p1 = 1500.0f, .min_p0 = 1500.0f, .min_p1 = 1000.0f,
+        };
+        on_burst(p, &b_lo);
+    }
+    assert(p->q_hi_count == 1);                 /* ZERO promotion into q_hi when q_hi > 0! */
+    assert(p->q_lo_count == Q_LO_LIVE_MAX);     /* q_lo strictly capped at 8! */
+    assert(atomic_load(&p->q_depth) == 1);      /* q_depth reflects q_hi_count ONLY! */
+
+    /* 5. burst_rx_mode for non-productive q_lo bursts vs weak/strong target-locked bursts */
+    struct esb_burst b_weak = {
+        .channel = 52, .first = t_now - 100000, .last = t_now,
+        .power = 800.0f, .floor = 100.0f,
+        .p0 = 800.0f, .p1 = 700.0f, .min_p0 = 600.0f, .min_p1 = 500.0f,
+    };
+    /* q_depth == 1 (not idle): q_lo weak burst -> single-path! */
+    assert(burst_rx_mode(p, &b_weak, 1) == ESB_DDC_PATH0);
+    /* q_depth == 0 (idle) & weak (< +11 dB): q_lo weak burst -> full MRC! */
+    atomic_store(&p->q_depth, 0);
+    assert(burst_rx_mode(p, &b_weak, 1) == ESB_DDC_MRC);
+    /* q_depth == 0 (idle) & moderate (>= +11 dB): q_lo burst -> single-path! */
+    struct esb_burst b_med = b_weak;
+    b_med.p0 = 1500.0f; b_med.min_p0 = 1000.0f;
+    assert(burst_rx_mode(p, &b_med, 1) == ESB_DDC_PATH0);
+
+    /* Target-locked weak burst stays MRC even under heavy load (q_depth == 10),
+     * while target-locked strong burst (>= +15 dB avg, >= +11 dB min) uses fast single-path! */
+    esb_pipe_set_target_focus(p, "a1b2c3d4", (1ull << 40), 0);
+    atomic_store(&p->q_depth, 10);
+    struct esb_burst b_tl_weak = b_weak;
+    b_tl_weak.channel = 40;
+    assert(burst_rx_mode(p, &b_tl_weak, 0) == ESB_DDC_MRC);
+    struct esb_burst b_tl_strong = b_hi;
+    b_tl_strong.channel = 40;
+    assert(burst_rx_mode(p, &b_tl_strong, 0) == ESB_DDC_PATH0);
+
+    esb_pipe_free(p);
+    free(slices);
+    puts("OK");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'rolling_decouple_unit.c'
+            exe = Path(tmp) / 'rolling_decouple_unit'
+            src.write_text(harness)
+            base_cmd = [
+                cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
+                f'-I{ESB_SRC}', f'-I{ROOT / "services/common/src"}',
+                f'-I{ROOT / "services/common/third_party/minmea"}',
+                str(src),
+                str(ESB_SRC / 'esb_detect.c'), str(ESB_SRC / 'esb_ddc.c'),
+                str(ESB_SRC / 'esb_demod.c'), str(ESB_SRC / 'esb_proto.c'),
+                str(ESB_SRC / 'esb_track.c'), str(ESB_SRC / 'esb_capture.c'),
+                str(ESB_SRC / 'esb_rc.c'), str(ESB_SRC / 'rc_gfsk.c'),
+                str(ESB_SRC / 'rc_cc2500_ext.c'), str(ESB_SRC / 'rc_spektrum.c'),
+                str(ROOT / 'services/common/src/aoa.c'),
+                str(ROOT / 'services/common/src/gps.c'),
+                str(ROOT / 'services/common/third_party/minmea/minmea.c'),
+                '-lm', '-pthread', '-o', str(exe),
+            ]
+            res = subprocess.run([*base_cmd, '-fsanitize=address,undefined', '-fno-sanitize-recover=all'],
+                                 capture_output=True, text=True)
+            if res.returncode != 0:
+                res = subprocess.run(base_cmd, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('OK', run.stdout)
+
+
 # ---- 2. Wideband Replay Tests (Real Hardware Modulation & Protocol Validation) --------------
 
 @unittest.skipIf(np is None, 'needs numpy')
@@ -1549,6 +2162,97 @@ class WidebandReplayTest(unittest.TestCase):
         self.assertEqual(sh['bursts_dropped'], 0, f'HID short ESB bursts must never be throttled: {sh}')
         self.assertEqual(sh['packets'], 44, f'expected all 44 HID packets: {sh}')
 
+    def test_target_lock_fast_path_ghost_suppression_and_short_clutter_throttle(self):
+        """Under live-mode Focus ON (--dual-rx --drop-ms 500 + /api/control focus_addr/channels):
+        (a) Strong (+25 dB) target-locked VTX bursts on adjacent FHSS channels (8/9/10) use
+            ddc_fast (not 0), decode 100% of packets, and do NOT spawn 2-3x ghost bursts; and
+        (b) Zero-yield <600 us clutter bursts on a focused channel (ch 13) are throttled while
+            >=1 ms VTX dwells decode cleanly."""
+        fs, lo = 80e6, 2435.5e6
+        dur_s = 0.125
+        n = ((int(round(dur_s * fs)) + 1023) // 1024) * 1024
+        rng = np.random.default_rng(109)
+        p0 = (0.006 / np.sqrt(2.0)) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64)
+        p1 = (0.006 / np.sqrt(2.0)) * (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64)
+
+        addr = bytes.fromhex('a1b2c3d401')
+        pkt_idx = 0
+
+        def inject_vtx_dwell(ch, t0):
+            nonlocal pkt_idx
+            for k in range(6):
+                pay = bytes([pkt_idx & 0xff]) + f'foc{pkt_idx:03d}'.encode().ljust(30, b'V')
+                bits = esb_frame_bits(addr, pay, pid=pkt_idx & 3, crc_len=2, enhanced=True)
+                iq = gfsk_modulate(bits, fs, 2_000_000)
+                mix_into_scene(p0, iq, t0 + k * 0.00018, fs, ch, lo, amp=0.22)
+                mix_into_scene(p1, iq * np.exp(1j * 0.9), t0 + k * 0.00018, fs, ch, lo, amp=0.22)
+                pkt_idx += 1
+
+        # 3 VTX dwells on ch 9 (with ch 8 and ch 10 also in focus mask -> must NOT open ghosts!)
+        inject_vtx_dwell(9, 0.003)
+        inject_vtx_dwell(9, 0.110)
+        inject_vtx_dwell(9, 0.116)
+
+        # Flood 96x short (320 us) zero-yield clutter bursts on focused ch 13
+        clut_len = int(round(0.00032 * fs))
+        clut_iq = np.ones(clut_len, dtype=np.complex64)
+        for i in range(96):
+            mix_into_scene(p0, clut_iq, 0.008 + i * 0.0010, fs, 13, lo, amp=0.20)
+            mix_into_scene(p1, clut_iq, 0.008 + i * 0.0010, fs, 13, lo, amp=0.20)
+
+        iq_path = self.tmp / 'focus_live.iq'
+        iq_path.write_bytes(pack_raw14_dual(p0, p1))
+
+        pcap_port = free_port()
+        http_port = free_port()
+        proc = subprocess.Popen(
+            [str(ESB_BIN), '--replay', str(iq_path), '--dual-rx', '--rate', '80', '--lo', str(int(lo)),
+             '--drop-ms', '500', '--workers', '4', '--listen', '127.0.0.1',
+             '--port', str(pcap_port), '--http-port', str(http_port), '--serve-clients', '1'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                try:
+                    c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=1)
+                    c.request('GET', '/api/status')
+                    r = c.getresponse()
+                    st = json.loads(r.read())
+                    c.close()
+                    if r.status == 200 and st.get('http_listening'):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                self.fail('HTTP server did not start')
+
+            c = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
+            c.request('POST', '/api/control',
+                      body='{"focus_addr":"a1b2c3d4","focus_channels":"8,9,10,13"}',
+                      headers={'Content-Type': 'application/json'})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            self.assertEqual(r.status, 200)
+
+            with socket.create_connection(('127.0.0.1', pcap_port), timeout=10) as s:
+                while s.recv(4096):
+                    pass
+            out, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, err)
+            s = json.loads(out)
+            self.assertEqual(s['packets'], 18, f'expected all 18 VTX packets under focus: {s}')
+            self.assertGreater(s['ddc_fast'], 0, f'strong target-locked bursts must use ddc_fast: {s}')
+            self.assertGreaterEqual(s['bursts_dropped'], 30,
+                                    f'short zero-yield clutter on focused ch 13 must throttle: {s}')
+            # Total bursts should be ~99 (3 on ch 9 + ~96 on ch 13), NOT inflated with ch 8/10 ghosts
+            self.assertLessEqual(s['bursts'], 106, f'adjacent FHSS ch 8/10 spawned ghosts: {s}')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
     def test_pure_noise_zero_false_positives(self):
         scene = self.make_scene(dur_s=0.05, fs=160e6, noise_amp=0.01, seed=99)
         iq_path = self.tmp / 'noise.iq'
@@ -2083,12 +2787,14 @@ class SourceAndCliTest(unittest.TestCase):
             self.assertIn(f'<option value="{bw}">', html)
         self.assertIn('[20,40,80,160,320].includes(s.filter_mhz)', html)
 
-        # Verify hop-follow retention/discovery, ortho idle gate & wideband spike threshold parameters
+        # Verify hop-follow retention/rolling-discovery, ortho idle gate & wideband spike parameters
         pipe_c = (ESB_SRC / 'esb_pipe.c').read_text()
         det_c = (ESB_SRC / 'esb_detect.c').read_text()
+        self.assertRegex(pipe_c, r'#define\s+Q_LO_LIVE_MAX\s+8\b')
+        self.assertRegex(pipe_c, r'#define\s+FOLLOW_PROBE_SLICE_MAX\s+7\b')
         self.assertRegex(pipe_c, r'keep_samp\s*=\s*\(int64_t\)llround\(300\.0\s*\*\s*p->cfg\.fs\)')
-        self.assertRegex(pipe_c, r'scan_period\s*=\s*\(int64_t\)llround\(4\.0\s*\*\s*p->cfg\.fs\)')
-        self.assertRegex(pipe_c, r'scan_dur\s*=\s*\(int64_t\)llround\(0\.15\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'probe_period\s*=\s*\(int64_t\)llround\(0\.85\s*\*\s*p->cfg\.fs\)')
+        self.assertRegex(pipe_c, r'probe_dur\s*=\s*\(int64_t\)llround\(0\.070\s*\*\s*p->cfg\.fs\)')
         self.assertRegex(pipe_c, r'chase_dur\s*=\s*\(int64_t\)llround\(0\.25\s*\*\s*p->cfg\.fs\)')
         self.assertRegex(pipe_c, r'chase_cool\s*=\s*\(int64_t\)llround\(2\.0\s*\*\s*p->cfg\.fs\)')
         self.assertIn('wb >= 32 && wp * 40u < wb', pipe_c)
