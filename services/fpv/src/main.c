@@ -966,6 +966,33 @@ static int run_file_mode(struct fpv_app *app, struct fpv_demod *d,
 
 /* ---- Mode 3: Live MT7996 Hardware Radio Mode ------------------------------------------------- */
 
+/*
+ * Receiver gain for FM video. The chip's own AGC is built for Wi-Fi bursts: on a strong
+ * continuous carrier it hops between gain states every few ms, and every hop is an
+ * amplitude and phase step that breaks sync. So the gain is forced, on the ladder the
+ * sniffers use (0, 5.6, 11.4, 17.5, 24.3, 32.3, ~40 dB down), and moved only when the
+ * level has been far out of range for a while: the 21 dB window is wider than any step.
+ */
+static const uint8_t k_gain_ladder[][2] = {
+	{ 4, 9 }, { 3, 9 }, { 2, 9 }, { 1, 9 }, { 0, 9 }, { 0, 5 }, { 0, 0 },
+};
+#define FPV_GAIN_STEPS      ((int)(sizeof(k_gain_ladder) / sizeof(k_gain_ladder[0])))
+#define FPV_GAIN_RMS_HIGH   2600.0  /* -10 dBFS: step down */
+#define FPV_GAIN_RMS_LOW    230.0   /* -31 dBFS: step up */
+#define FPV_GAIN_PERIOD_MS  150u
+
+static int s_gain_idx;
+
+static int fpv_set_gain(const struct radio_io *io, struct fpv_app *app, uint32_t band,
+			struct radio_err *rerr)
+{
+	if (!app->gain_auto)
+		return radio_rf(io, MT7996_PROBE_CTL_RF_GAIN, band, (uint32_t)app->lna,
+				(uint32_t)app->lpf, NULL, rerr);
+	return radio_rf(io, MT7996_PROBE_CTL_RF_GAIN, band, k_gain_ladder[s_gain_idx][0],
+			k_gain_ladder[s_gain_idx][1], NULL, rerr);
+}
+
 static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			  struct fpv_frame *fr, uint8_t *jtmp)
 {
@@ -1047,9 +1074,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 	if (radio_rf(&io, MT7996_PROBE_CTL_RF_FILTER, 1u, 20u, 0, NULL, &rerr) < 0 ||
 	    radio_cmd(&io, "setup-b1", RADIO_OP_SETUP, 1u, (uint32_t)b1_lo, (uint32_t)(b1_lo >> 32), bw, 60000, &rerr) ||
 	    radio_cmd(&io, "capture-b1", RADIO_OP_CAPTURE, 1u, bw, 0, 0, 60000, &rerr) ||
-	    (app->gain_auto
-		? radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, &rerr)
-		: radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, 1u, (uint32_t)app->lna, (uint32_t)app->lpf, NULL, &rerr)) < 0 ||
+	    fpv_set_gain(&io, app, 1u, &rerr) < 0 ||
 	    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, 1u, 0, 0, lock_outs, &rerr) < 0 ||
 	    (lock_outs[1] & 3u) != 0 ||
 	    radio_cmd(&io, "select", RADIO_OP_SELECT, (uint32_t)app->band, 0, 0, 0, 60000, &rerr)) {
@@ -1123,9 +1148,7 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 		    radio_cmd(&io, "setup-mode", RADIO_OP_SETUP, (uint32_t)cur_band,
 			      (uint32_t)cur_lo, (uint32_t)(cur_lo >> 32), sbw, 60000, &rerr) ||
 		    radio_cmd(&io, "capture-mode", RADIO_OP_CAPTURE, (uint32_t)cur_band, sbw, 0, 0, 60000, &rerr) ||
-		    (app->gain_auto
-			? radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)cur_band, MT7996_PROBE_CTL_RF_GAIN_AGC, 0, NULL, &rerr)
-			: radio_rf(&io, MT7996_PROBE_CTL_RF_GAIN, (uint32_t)cur_band, (uint32_t)app->lna, (uint32_t)app->lpf, NULL, &rerr)) < 0 ||
+		    fpv_set_gain(&io, app, (uint32_t)cur_band, &rerr) < 0 ||
 		    radio_rf(&io, MT7996_PROBE_CTL_RF_LOCKS, (uint32_t)cur_band, 0, 0, lock_outs, &rerr) < 0 ||
 		    (lock_outs[cur_band] & 3u) != 0 ||
 		    radio_cmd(&io, "select-mode", RADIO_OP_SELECT, (uint32_t)cur_band, 0, 0, 0, 60000, &rerr)) {
@@ -1197,7 +1220,9 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 
 		uint64_t seq = __atomic_load_n(dev.completed, __ATOMIC_ACQUIRE);
 		uint64_t fps_t0 = 0, fps_cnt = 0;
-		uint64_t last_st = now_ms();
+		uint64_t last_st = now_ms(), last_pub = 0;
+		uint64_t gain_t0 = now_ms();
+		double gain_peak = 0.0;
 		uint64_t last_scan_ms = last_st;
 		int restart_stream = 0;
 
@@ -1299,10 +1324,19 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			uint64_t lag = comp - seq;
 			uint64_t lim = (dev.n_slices > dev.slots + 16u) ? (uint64_t)(dev.n_slices - dev.slots - 16u) : 64u;
 
+			/* Live single-channel view: never trail the air by more than 1/4 s (40 Msps) */
+			if (!cur_mosaic && lim > 4882u)
+				lim = 4882u;
 			if (lag > 64u && lag > lim) {
 				uint64_t skip = lag - 64u;
 
 				seq += skip;
+				if (cur_mosaic) {
+					for (int si = 0; si < FPV_MOSAIC_SLOTS; si++)
+						fpv_demod_discontinuity(&mosaic->slots[si].demod);
+				} else {
+					fpv_demod_discontinuity(d);
+				}
 				pthread_mutex_lock(&app->cfg_lock);
 				app->slices_lost += skip;
 				pthread_mutex_unlock(&app->cfg_lock);
@@ -1325,6 +1359,42 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 			int use_div = (cur_div && app->diversity) ? 1 : 0;
 			pthread_mutex_unlock(&app->cfg_lock);
 
+			/* Software gain ladder: peak-hold the slice RMS, decide every 150 ms */
+			if ((seq & 15u) == 0u) {
+				int64_t acc = 0, si = 0, sq = 0;
+				double cnt = (double)(n_pairs / 4);
+
+				for (int k = 0; k < 2 * n_pairs; k += 8) {
+					acc += (int32_t)ch0[k] * ch0[k] + (int32_t)ch0[k + 1] * ch0[k + 1];
+					si += ch0[k];
+					sq += ch0[k + 1];
+				}
+				/* Less the receiver's DC offset, which is not signal */
+				double var = (double)acc / cnt -
+					((double)si * (double)si + (double)sq * (double)sq) / (cnt * cnt);
+				double rms = var > 0.0 ? sqrt(var) : 0.0;
+
+				if (rms > gain_peak)
+					gain_peak = rms;
+			}
+			if (app->gain_auto && now - gain_t0 >= FPV_GAIN_PERIOD_MS) {
+				int step = 0;
+
+				if (gain_peak > FPV_GAIN_RMS_HIGH && s_gain_idx < FPV_GAIN_STEPS - 1)
+					step = 1;
+				else if (gain_peak > 0.0 && gain_peak < FPV_GAIN_RMS_LOW && s_gain_idx > 0)
+					step = -1;
+				if (step) {
+					s_gain_idx += step;
+					(void)fpv_set_gain(&io, app, (uint32_t)cur_band, &rerr);
+					fprintf(stderr, "w1700k-fpvd: level %.0f, gain ladder -> %d (LNA %d, LPF %d)\n",
+						gain_peak, s_gain_idx, k_gain_ladder[s_gain_idx][0],
+						k_gain_ladder[s_gain_idx][1]);
+				}
+				gain_peak = 0.0;
+				gain_t0 = now;
+			}
+
 			if (cur_mosaic) {
 				fpv_mosaic_feed_iq160(mosaic, ch0, n_pairs, req_std, color_mode);
 				unsigned umask = fpv_mosaic_collect_frames(mosaic, now);
@@ -1333,8 +1403,11 @@ static int run_radio_mode(struct fpv_app *app, struct fpv_demod *d,
 					publish_mosaic_frame(app, mosaic, umask, jtmp, &fps_t0, &fps_cnt);
 			} else {
 				fpv_demod_feed_iq40(d, ch0, use_div ? ch1 : NULL, n_pairs, use_div);
-				if (fpv_demod_take_frame(d, fr))
+				/* Fields arrive at 50/60 Hz; encode at most ~30 a second */
+				if (fpv_demod_take_frame(d, fr) && now_ms() - last_pub >= 28u) {
+					last_pub = now_ms();
 					publish_frame(app, d, fr, jtmp, &fps_t0, &fps_cnt);
+				}
 			}
 
 			if (now - last_st >= 1000u) {

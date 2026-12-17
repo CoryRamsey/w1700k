@@ -8,10 +8,17 @@
  *   5. Flywheel H-sync & V-sync PLL + NTSC/PAL auto-detection + Y8/YUV420 decoder
  *   6. Real synthetic NTSC/PAL FM modulator (--demo & unit tests) with color bars + OSD
  */
+#if defined(__GNUC__) && !defined(__clang__)
+/* The per-sample loops below must vectorize to keep up with 40 Msps on a Cortex-A53. */
+#pragma GCC optimize("O3")
+#endif
 #include "fpv.h"
 #include "hw/mt7996/iq_format.h"
 
 #include <math.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +28,7 @@
 
 #define FPV_SCAN_RING_CAP  20000  /* 2.0 ms @ 10 Msps (~31 video lines) */
 #define FPV_FM_DEV_HZ      4000000.0
+#define FPV_DC_ALPHA       (1.0f / 16384.0f) /* IQ DC tracker, ~0.8 ms @ 20 Msps */
 #define FPV_FM_RAD_PER_V   ((float)(2.0 * M_PI * FPV_FM_DEV_HZ / FPV_FM_FS_HZ))
 
 static inline float clampf(float x, float lo, float hi)
@@ -35,22 +43,6 @@ static inline uint8_t clamp_u8(float x)
 	if (x >= 255.0f)
 		return 255;
 	return (uint8_t)(x + 0.5f);
-}
-
-/* Fast rational atan2f approximation (< 0.004 rad error across full +/-pi). */
-static inline float fast_atan2f(float y, float x)
-{
-	float ay = fabsf(y) + 1e-12f;
-	float r, angle;
-
-	if (x >= 0.0f) {
-		r = (x - ay) / (x + ay);
-		angle = 0.785398163f + (0.1963f * r * r - 0.9817f) * r;
-	} else {
-		r = (x + ay) / (ay - x);
-		angle = 2.356194490f + (0.1963f * r * r - 0.9817f) * r;
-	}
-	return y < 0.0f ? -angle : angle;
 }
 
 /*
@@ -254,6 +246,21 @@ void fpv_detect_hsync(const float *cvbs, int n, struct fpv_hsync_result *out)
 	out->video_detected = (out->best_score >= 0.35f) ? 1 : 0;
 }
 
+/* Subcarrier reference tables over one line of 10 Msps samples (built once per standard). */
+static void sc_tables(struct fpv_demod *d)
+{
+	if (d->sc_std == d->detected_std + 1)
+		return;
+	double sc_w = 2.0 * M_PI *
+		((d->detected_std == FPV_STD_PAL) ? FPV_PAL_SC_HZ : FPV_NTSC_SC_HZ) / FPV_CVBS_FS_HZ;
+
+	for (int i = 0; i < 704; i++) {
+		d->sc_cos[i] = (float)cos(sc_w * (double)i);
+		d->sc_sin[i] = (float)sin(sc_w * (double)i);
+	}
+	d->sc_std = d->detected_std + 1;
+}
+
 /* Rasterize one decoded CVBS line into working YUV420 frame buffer. */
 static void rasterize_line(struct fpv_demod *d, int active_row)
 {
@@ -263,157 +270,132 @@ static void rasterize_line(struct fpv_demod *d, int active_row)
 
 	if (n < 560)
 		return;
+	const float *lb = d->line_buf;
 
 	/* Measure back-porch blanking level (55..85 samples = 5.5..8.5 us after H-sync edge) */
 	float bp_sum = 0.0f;
-	int bp_n = 0;
 
-	for (int i = 55; i < 85 && i < n; i++) {
-		bp_sum += d->line_buf[i];
-		bp_n++;
-	}
-	float blank = (bp_n > 0) ? (bp_sum / (float)bp_n) : d->blank_lvl;
+	for (int i = 55; i < 85; i++)
+		bp_sum += lb[i];
+	d->blank_lvl = 0.90f * d->blank_lvl + 0.10f * (bp_sum * (1.0f / 30.0f));
 
-	d->blank_lvl = 0.90f * d->blank_lvl + 0.10f * blank;
-
-	/* Sync depth gives automatic gain scale (nominal blank - sync = 0.30 V, white - blank = 1.00 V) */
+	/* Sync depth gives automatic gain scale: sync is 40 IRE deep and white 100 IRE above blank */
 	float sync_depth = d->blank_lvl - d->sync_min;
 
 	if (sync_depth < 0.08f)
 		sync_depth = 0.30f;
-	float white_span = sync_depth * (1.0f / 0.30f);
+	float white_span = sync_depth * 2.5f;
+	float inv_white = 1.0f / white_span;
+	float blank = d->blank_lvl;
 
-	/* Active video spans 10.5 us .. 62.0 us (samples 105 .. 620 @ 10 Msps) */
-	const float start_s = 105.0f;
-	const float span_s = 512.0f;
+	/* Active video spans 10.5 us .. 61.7 us: 320 pixels from sample 105 in steps of 1.6 */
 	uint8_t *y_row = d->work_y + active_row * FPV_FRAME_W;
+	float ygain = 219.0f * inv_white;
 
-	/* Optional colorburst phase lock in back porch (samples 53..78 @ 10 Msps) */
+	for (int x = 0; x < FPV_FRAME_W; x++) {
+		int idx = 105 + (x * 8) / 5;
+
+		if (idx >= n - 2)
+			idx = n - 2;
+		/* 3-tap luma average suppresses chroma subcarrier dot-crawl */
+		float raw = 0.25f * lb[idx - 1] + 0.50f * lb[idx] + 0.25f * lb[idx + 1];
+
+		y_row[x] = clamp_u8(16.0f + (raw - blank) * ygain);
+	}
+
+	if (active_row & 1)
+		return;
+	uint8_t *u_row = d->work_u + (active_row / 2) * (FPV_FRAME_W / 2);
+	uint8_t *v_row = d->work_v + (active_row / 2) * (FPV_FRAME_W / 2);
+
+	/* Colorburst phase reference in the back porch (samples 53..78 @ 10 Msps) */
 	int do_color = d->color_mode;
-	double sc_w = 2.0 * M_PI *
-		((d->detected_std == FPV_STD_PAL) ? FPV_PAL_SC_HZ : FPV_NTSC_SC_HZ) / FPV_CVBS_FS_HZ;
 	float ref_cos = 1.0f, ref_sin = 0.0f;
-	float burst_amp = 0.0f;
 
 	if (do_color) {
-		double bi = 0.0, bq = 0.0;
-		int bn = 0;
+		float bi = 0.0f, bq = 0.0f;
 
-		for (int i = 53; i < 78 && i < n; i++) {
-			double v = (double)(d->line_buf[i] - d->blank_lvl);
-			double ang = sc_w * (double)i;
+		sc_tables(d);
+		for (int i = 53; i < 78; i++) {
+			float v = lb[i] - blank;
 
-			bi += v * cos(ang);
-			bq += v * sin(ang);
-			bn++;
+			bi += v * d->sc_cos[i];
+			bq += v * d->sc_sin[i];
 		}
-		if (bn > 0) {
-			bi = (2.0 * bi) / (double)bn;
-			bq = (2.0 * bq) / (double)bn;
-			burst_amp = (float)hypot(bi, bq);
-			/* Color killer: require meaningful burst amplitude relative to sync depth */
-			if (burst_amp > 0.04f * white_span) {
-				/* Colorburst lies along -U (180 deg) in NTSC/PAL; invert to align +U */
-				ref_cos = (float)(-bi / (double)burst_amp);
-				ref_sin = (float)(-bq / (double)burst_amp);
-			} else {
-				do_color = 0;
-			}
+		bi *= 2.0f / 25.0f;
+		bq *= 2.0f / 25.0f;
+		float burst_amp = sqrtf(bi * bi + bq * bq);
+
+		/* Color killer: require meaningful burst amplitude relative to sync depth */
+		if (burst_amp > 0.04f * white_span) {
+			/* Colorburst lies along -U (180 deg) in NTSC/PAL; invert to align +U */
+			ref_cos = -bi / burst_amp;
+			ref_sin = -bq / burst_amp;
 		} else {
 			do_color = 0;
 		}
 	}
+	if (!do_color) {
+		memset(u_row, 128, FPV_FRAME_W / 2);
+		memset(v_row, 128, FPV_FRAME_W / 2);
+		return;
+	}
 
-	uint8_t *u_row = d->work_u + (active_row / 2) * (FPV_FRAME_W / 2);
-	uint8_t *v_row = d->work_v + (active_row / 2) * (FPV_FRAME_W / 2);
-	int update_uv = ((active_row & 1) == 0);
+	float cgain = 0.4f * 224.0f * inv_white;
 
-	for (int x = 0; x < FPV_FRAME_W; x++) {
-		float fpos = start_s + ((float)x * span_s) / (float)FPV_FRAME_W;
-		int idx = (int)fpos;
+	for (int x = 0; x < FPV_FRAME_W; x += 2) {
+		int idx = 105 + (x * 8) / 5;
 
-		if (idx < 1) idx = 1;
-		if (idx >= n - 2) idx = n - 2;
-		/* 3-tap luma box average suppresses chroma subcarrier dot-crawl */
-		float raw = 0.25f * d->line_buf[idx - 1] + 0.50f * d->line_buf[idx] + 0.25f * d->line_buf[idx + 1];
-		float norm_y = (raw - d->blank_lvl) / white_span;
+		if (idx >= n - 3)
+			idx = n - 3;
+		float raw = 0.25f * lb[idx - 1] + 0.50f * lb[idx] + 0.25f * lb[idx + 1];
+		float ci = 0.0f, cq = 0.0f;
 
-		y_row[x] = clamp_u8(16.0f + norm_y * 219.0f);
+		/* 5-sample quadrature chroma demod centered on idx */
+		for (int j = idx - 2; j <= idx + 2; j++) {
+			float cv = lb[j] - raw;
 
-		if (update_uv && (x & 1) == 0) {
-			if (do_color) {
-				/* 4-sample quadrature chroma demod centered on idx */
-				double ci = 0.0, cq = 0.0;
-
-				for (int k = -2; k <= 2; k++) {
-					int j = idx + k;
-
-					if (j < 0 || j >= n)
-						continue;
-					double cv = (double)(d->line_buf[j] - raw);
-					double ang = sc_w * (double)j;
-
-					ci += cv * cos(ang);
-					cq += cv * sin(ang);
-				}
-				ci *= 0.4;
-				cq *= 0.4;
-				/* Rotate by recovered colorburst phase */
-				float u_val = (float)(ci * ref_cos + cq * ref_sin) / white_span;
-				float v_val = (float)(-ci * ref_sin + cq * ref_cos) / white_span;
-
-				u_row[x >> 1] = clamp_u8(128.0f + u_val * 224.0f);
-				v_row[x >> 1] = clamp_u8(128.0f + v_val * 224.0f);
-			} else {
-				u_row[x >> 1] = 128;
-				v_row[x >> 1] = 128;
-			}
+			ci += cv * d->sc_cos[j];
+			cq += cv * d->sc_sin[j];
 		}
+		/* Rotate by recovered colorburst phase; V leads U by 90 deg (burst = -U):
+		 * cv = U*cos(th) - V*sin(th) */
+		u_row[x >> 1] = clamp_u8(128.0f + (ci * ref_cos + cq * ref_sin) * cgain);
+		v_row[x >> 1] = clamp_u8(128.0f + (ci * ref_sin - cq * ref_cos) * cgain);
 	}
 }
 
-/* Feed one 10 Msps CVBS baseband sample through the flywheel H-sync / V-sync PLL. */
-static void cvbs_step(struct fpv_demod *d, float s)
+/*
+ * A field boundary. After an input gap the rows on either side of it come from different
+ * moments, so nothing is shown until a real V-sync has passed (or, for a signal whose
+ * V-sync is never found, a few free-run boundaries).
+ */
+static inline void field_done(struct fpv_demod *d, int vsync)
 {
-	/* Record into rolling H-sync autocorrelation ring */
-	if (d->scan_ring && d->scan_ring_cap > 0) {
-		d->scan_ring[d->scan_ring_pos++] = s;
-		if (d->scan_ring_pos >= d->scan_ring_cap) {
-			d->scan_ring_pos = 0;
-			d->scan_ring_filled = 1;
-		}
+	if (d->resync) {
+		d->resync = vsync ? 0 : d->resync - 1;
+		return;
 	}
+	d->frame_ready = 1;
+	d->frames_decoded++;
+}
 
-	/* Track adaptive sync floor & white ceiling slowly */
-	if (s < d->sync_min)
-		d->sync_min = 0.85f * d->sync_min + 0.15f * s;
-	else
-		d->sync_min += 0.00004f * (s - d->sync_min);
+void fpv_demod_discontinuity(struct fpv_demod *d)
+{
+	if (!d)
+		return;
+	d->resync = 3;
+	d->frame_ready = 0;
+	d->vsync_broad_cnt = 0;
+}
 
-	if (s > d->white_max)
-		d->white_max = 0.90f * d->white_max + 0.10f * s;
-	else
-		d->white_max += 0.00002f * (s - d->white_max);
-
-	/* Rolling AFC centers sync floor near -0.30 V */
-	float target_dc = d->sync_min + 0.30f;
-
-	d->afc_dc = 0.9999f * d->afc_dc + 0.0001f * target_dc;
-
-	float span = d->white_max - d->sync_min;
-
-	if (span < 0.25f)
-		span = 1.30f;
-	float sync_thr = d->sync_min + 0.12f * span;
-
-	int is_sync = (s < sync_thr);
-
-	if (d->line_buf_len < 700)
-		d->line_buf[d->line_buf_len++] = s;
-	d->line_pos++;
-
+/*
+ * Sync edge or flywheel timeout at CVBS sample s: the flywheel H-sync / V-sync PLL.
+ * The caller has already counted s into line_pos, sync_run and the line buffer.
+ */
+static __attribute__((noinline)) void cvbs_event(struct fpv_demod *d, float s, int is_sync)
+{
 	if (is_sync) {
-		d->sync_run++;
 		if (!d->below_sync) {
 			d->below_sync = 1;
 			/* Falling edge into sync: accept if near expected line period (or unlocking) */
@@ -449,8 +431,7 @@ static void cvbs_step(struct fpv_demod *d, float s)
 						((d->detected_std == FPV_STD_PAL) ? 313 : 263);
 
 				if (d->cur_line >= max_field) {
-					d->frame_ready = 1;
-					d->frames_decoded++;
+					field_done(d, 0);
 					d->cur_line = 0;
 				}
 			}
@@ -460,7 +441,7 @@ static void cvbs_step(struct fpv_demod *d, float s)
 			/* Rising edge out of sync: classify broad V-sync pulse (>= 18 us = 180 samples) */
 			if (d->sync_run >= 180) {
 				d->vsync_broad_cnt++;
-				if (d->vsync_broad_cnt >= 2 && d->cur_line > 100) {
+				if (d->vsync_broad_cnt >= 2 && (d->cur_line > 100 || d->resync)) {
 					/* Classify standard from field line count when in AUTO */
 					if (d->req_std == FPV_STD_AUTO) {
 						if (d->field_lines >= 285 && d->field_lines <= 330) {
@@ -474,8 +455,7 @@ static void cvbs_step(struct fpv_demod *d, float s)
 						d->detected_std = d->req_std;
 					}
 					d->vsync_locked = 1;
-					d->frame_ready = 1;
-					d->frames_decoded++;
+					field_done(d, 1);
 					d->cur_line = 0;
 					d->field_lines = 0;
 					d->vsync_broad_cnt = 0;
@@ -508,11 +488,186 @@ static void cvbs_step(struct fpv_demod *d, float s)
 				((d->detected_std == FPV_STD_PAL) ? 313 : 263);
 
 		if (d->cur_line >= max_field) {
-			d->frame_ready = 1;
-			d->frames_decoded++;
+			field_done(d, 0);
 			d->cur_line = 0;
 		}
 	}
+}
+
+
+/*
+ * Feed n 10 Msps CVBS baseband samples. The per-sample work (level trackers, sync slicer,
+ * line buffer) runs on locals; the PLL state machine runs only at sync edges and timeouts.
+ */
+static void cvbs_run(struct fpv_demod *d, const float *x, int n)
+{
+	float sync_min = d->sync_min, white_max = d->white_max, afc_dc = d->afc_dc;
+	int line_pos = d->line_pos, line_buf_len = d->line_buf_len;
+	int below_sync = d->below_sync, sync_run = d->sync_run;
+	int coast = (int)(d->line_period + 30.0f);
+	float *ring = d->scan_ring;
+	int ring_pos = d->scan_ring_pos, ring_cap = d->scan_ring_cap;
+
+	for (int i = 0; i < n; i++) {
+		float s = x[i];
+
+		/* Record into rolling H-sync autocorrelation ring */
+		if (ring && ring_cap > 0) {
+			ring[ring_pos++] = s;
+			if (ring_pos >= ring_cap) {
+				ring_pos = 0;
+				d->scan_ring_filled = 1;
+			}
+		}
+
+		/* Track adaptive sync floor & white ceiling slowly */
+		/* Attack is slew-limited: an FM click (a sample or two, volts deep) must not
+		 * drag the sync floor away and blind the slicer for the next dozens of lines */
+		if (s < sync_min) {
+			float t = 0.85f * sync_min + 0.15f * s;
+
+			sync_min = (t < sync_min - 0.01f) ? sync_min - 0.01f : t;
+		} else {
+			sync_min += 0.00004f * (s - sync_min);
+		}
+		if (s > white_max) {
+			float t = 0.90f * white_max + 0.10f * s;
+
+			white_max = (t > white_max + 0.02f) ? white_max + 0.02f : t;
+		} else {
+			white_max += 0.00002f * (s - white_max);
+		}
+
+		/* Rolling AFC centers sync floor near -0.30 V */
+		afc_dc = 0.9999f * afc_dc + 0.0001f * (sync_min + 0.30f);
+
+		float span = white_max - sync_min;
+
+		if (span < 0.25f)
+			span = 1.30f;
+		int is_sync = (s < sync_min + 0.12f * span);
+
+		if (line_buf_len < 700)
+			d->line_buf[line_buf_len++] = s;
+		line_pos++;
+		sync_run += is_sync;
+		if (is_sync != below_sync || line_pos >= coast) {
+			d->sync_min = sync_min;
+			d->line_pos = line_pos;
+			d->line_buf_len = line_buf_len;
+			d->sync_run = sync_run;
+			cvbs_event(d, s, is_sync);
+			line_pos = d->line_pos;
+			line_buf_len = d->line_buf_len;
+			below_sync = d->below_sync;
+			sync_run = d->sync_run;
+			coast = (int)(d->line_period + 30.0f);
+		}
+	}
+	d->sync_min = sync_min;
+	d->white_max = white_max;
+	d->afc_dc = afc_dc;
+	d->line_pos = line_pos;
+	d->line_buf_len = line_buf_len;
+	d->below_sync = below_sync;
+	d->sync_run = sync_run;
+	d->scan_ring_pos = ring_pos;
+}
+
+/* Branch-free atan2f (< 2e-5 rad error) that the compiler can vectorize. */
+static inline float atan2_bl(float y, float x)
+{
+	float ax = fabsf(x), ay = fabsf(y);
+	float mx = ax > ay ? ax : ay;
+	float mn = ax > ay ? ay : ax;
+	float t = mn / (mx + 1e-20f);
+	float s = t * t;
+	float a = t * (0.9998660f + s * (-0.3302995f + s * (0.1801410f +
+		       s * (-0.0851330f + s * 0.0208351f))));
+
+	a = ay > ax ? 1.57079633f - a : a;
+	a = x < 0.0f ? 3.14159265f - a : a;
+	return y < 0.0f ? -a : a;
+}
+
+#define FPV_FM_CHUNK 1024
+
+/*
+ * One RX path, one chunk: remove the receiver DC offset (it sits mid-channel when the LO
+ * is on the carrier and captures the discriminator once it rivals the signal), measure
+ * power, and discriminate into fm[] (volts). Returns the chunk's mean power (full scale 1).
+ */
+static __attribute__((noinline)) float fm_chunk(struct fpv_demod *d, int ch, const int16_t *iq,
+						 int n, float *fm)
+{
+	float fi[FPV_FM_CHUNK + 1], fq[FPV_FM_CHUNK + 1];
+	int32_t si = 0, sq = 0;
+
+	for (int k = 0; k < n; k++) {
+		si += iq[2 * k];
+		sq += iq[2 * k + 1];
+	}
+	float a = (float)n * FPV_DC_ALPHA;
+
+	if (a > 1.0f)
+		a = 1.0f;
+	d->dc_i[ch] += a * ((float)si / (float)n - d->dc_i[ch]);
+	d->dc_q[ch] += a * ((float)sq / (float)n - d->dc_q[ch]);
+	float dci = d->dc_i[ch], dcq = d->dc_q[ch];
+
+	fi[0] = d->prev_i[ch];
+	fq[0] = d->prev_q[ch];
+	float p = 0.0f;
+
+	for (int k = 0; k < n; k++) {
+		float vi = (float)iq[2 * k] - dci;
+		float vq = (float)iq[2 * k + 1] - dcq;
+
+		fi[k + 1] = vi;
+		fq[k + 1] = vq;
+		p += vi * vi + vq * vq;
+	}
+	d->prev_i[ch] = fi[n];
+	d->prev_q[ch] = fq[n];
+
+	const float inv_rad = 1.0f / FPV_FM_RAD_PER_V;
+	int k = 0;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+	/* The same atan2 as atan2_bl, four samples at a time (reciprocal by Newton steps) */
+	for (; k + 4 <= n; k += 4) {
+		float32x4_t i1 = vld1q_f32(fi + k + 1), i0 = vld1q_f32(fi + k);
+		float32x4_t q1 = vld1q_f32(fq + k + 1), q0 = vld1q_f32(fq + k);
+		float32x4_t re = vmlaq_f32(vmulq_f32(i1, i0), q1, q0);
+		float32x4_t im = vmlsq_f32(vmulq_f32(q1, i0), i1, q0);
+		float32x4_t ax = vabsq_f32(re), ay = vabsq_f32(im);
+		float32x4_t mx = vaddq_f32(vmaxq_f32(ax, ay), vdupq_n_f32(1e-20f));
+		float32x4_t r = vrecpeq_f32(mx);
+
+		r = vmulq_f32(r, vrecpsq_f32(mx, r));
+		r = vmulq_f32(r, vrecpsq_f32(mx, r));
+		float32x4_t t = vmulq_f32(vminq_f32(ax, ay), r);
+		float32x4_t t2 = vmulq_f32(t, t);
+		float32x4_t a4 = vdupq_n_f32(0.0208351f);
+
+		a4 = vmlaq_f32(vdupq_n_f32(-0.0851330f), a4, t2);
+		a4 = vmlaq_f32(vdupq_n_f32(0.1801410f), a4, t2);
+		a4 = vmlaq_f32(vdupq_n_f32(-0.3302995f), a4, t2);
+		a4 = vmlaq_f32(vdupq_n_f32(0.9998660f), a4, t2);
+		a4 = vmulq_f32(a4, t);
+		a4 = vbslq_f32(vcgtq_f32(ay, ax), vsubq_f32(vdupq_n_f32(1.57079633f), a4), a4);
+		a4 = vbslq_f32(vcltzq_f32(re), vsubq_f32(vdupq_n_f32(3.14159265f), a4), a4);
+		a4 = vbslq_f32(vcltzq_f32(im), vnegq_f32(a4), a4);
+		vst1q_f32(fm + k, vmulq_n_f32(a4, inv_rad));
+	}
+#endif
+	for (; k < n; k++) {
+		float re = fi[k + 1] * fi[k] + fq[k + 1] * fq[k];
+		float im = fq[k + 1] * fi[k] - fi[k + 1] * fq[k];
+
+		fm[k] = atan2_bl(im, re) * inv_rad;
+	}
+	return p / ((float)n * 8192.0f * 8192.0f);
 }
 
 void fpv_demod_feed_iq20(struct fpv_demod *d, const int16_t *iq0, const int16_t *iq1,
@@ -520,107 +675,89 @@ void fpv_demod_feed_iq20(struct fpv_demod *d, const int16_t *iq0, const int16_t 
 {
 	if (!d || !iq0 || n_pairs <= 0)
 		return;
+	float fm[FPV_FM_CHUNK], fm1[FPV_FM_CHUNK];
+	int use1 = (diversity && iq1) ? 1 : 0;
 
-	/* Block power estimation for dual-RX diversity selection/MRC */
-	double p0 = 0.0, p1 = 0.0;
+	for (int off = 0; off < n_pairs; off += FPV_FM_CHUNK) {
+		int n = n_pairs - off;
 
-	for (int i = 0; i < n_pairs; i += 4) {
-		float i0 = (float)iq0[2 * i] * (1.0f / 8192.0f);
-		float q0 = (float)iq0[2 * i + 1] * (1.0f / 8192.0f);
+		if (n > FPV_FM_CHUNK)
+			n = FPV_FM_CHUNK;
 
-		p0 += (double)(i0 * i0 + q0 * q0);
-		if (diversity && iq1) {
-			float i1 = (float)iq1[2 * i] * (1.0f / 8192.0f);
-			float q1 = (float)iq1[2 * i + 1] * (1.0f / 8192.0f);
+		/* Block power estimation for dual-RX diversity selection/MRC */
+		float p0 = fm_chunk(d, 0, iq0 + 2 * off, n, fm);
+		float blend = 0.15f * (float)n * (1.0f / FPV_FM_CHUNK);
 
-			p1 += (double)(i1 * i1 + q1 * q1);
+		d->pwr_ema[0] += blend * (p0 - d->pwr_ema[0]);
+		if (use1) {
+			float p1 = fm_chunk(d, 1, iq1 + 2 * off, n, fm1);
+
+			d->pwr_ema[1] += blend * (p1 - d->pwr_ema[1]);
+		} else {
+			d->pwr_ema[1] = 0.0f;
 		}
-	}
-	int ns = (n_pairs + 3) / 4;
+		if (use1 && (d->pwr_ema[0] + d->pwr_ema[1]) > 1e-9f) {
+			float w0 = d->pwr_ema[0] / (d->pwr_ema[0] + d->pwr_ema[1]);
+			float w1 = 1.0f - w0;
 
-	p0 /= (double)(ns > 0 ? ns : 1);
-	p1 /= (double)(ns > 0 ? ns : 1);
-	d->pwr_ema[0] = 0.85f * d->pwr_ema[0] + 0.15f * (float)p0;
-	if (diversity && iq1)
-		d->pwr_ema[1] = 0.85f * d->pwr_ema[1] + 0.15f * (float)p1;
-	else
-		d->pwr_ema[1] = 0.0f;
-
-	float w0 = 1.0f, w1 = 0.0f;
-
-	if (diversity && iq1 && (d->pwr_ema[0] + d->pwr_ema[1]) > 1e-9f) {
-		w0 = d->pwr_ema[0] / (d->pwr_ema[0] + d->pwr_ema[1]);
-		w1 = 1.0f - w0;
-		d->active_ch = (d->pwr_ema[1] > d->pwr_ema[0]) ? 1 : 0;
-	} else {
-		d->active_ch = 0;
-	}
-
-	float inv_rad = 1.0f / FPV_FM_RAD_PER_V;
-
-	for (int i = 0; i < n_pairs; i++) {
-		float i0 = (float)iq0[2 * i];
-		float q0 = (float)iq0[2 * i + 1];
-		float re0 = i0 * d->prev_i[0] + q0 * d->prev_q[0];
-		float im0 = q0 * d->prev_i[0] - i0 * d->prev_q[0];
-
-		d->prev_i[0] = i0;
-		d->prev_q[0] = q0;
-		float fm0 = fast_atan2f(im0, re0) * inv_rad;
-		float fm = fm0;
-
-		if (diversity && iq1) {
-			float i1 = (float)iq1[2 * i];
-			float q1 = (float)iq1[2 * i + 1];
-			float re1 = i1 * d->prev_i[1] + q1 * d->prev_q[1];
-			float im1 = q1 * d->prev_i[1] - i1 * d->prev_q[1];
-
-			d->prev_i[1] = i1;
-			d->prev_q[1] = q1;
-			float fm1 = fast_atan2f(im1, re1) * inv_rad;
-
-			fm = w0 * fm0 + w1 * fm1;
+			d->active_ch = (d->pwr_ema[1] > d->pwr_ema[0]) ? 1 : 0;
+			for (int k = 0; k < n; k++)
+				fm[k] = w0 * fm[k] + w1 * fm1[k];
+		} else {
+			d->active_ch = 0;
 		}
 
 		/* /2 baseband box LPF (20 Msps -> 10 Msps CVBS) */
-		if (d->bb_decim_phase == 0) {
-			d->bb_prev = fm;
-			d->bb_decim_phase = 1;
-		} else {
-			float cvbs = 0.5f * (d->bb_prev + fm);
+		float cvbs[FPV_FM_CHUNK / 2 + 1];
+		int k = 0, nc = 0;
 
+		if (d->bb_decim_phase) {
 			d->bb_decim_phase = 0;
-			cvbs_step(d, cvbs);
+			cvbs[nc++] = 0.5f * (d->bb_prev + fm[0]);
+			k = 1;
+		}
+		for (; k + 1 < n; k += 2)
+			cvbs[nc++] = 0.5f * (fm[k] + fm[k + 1]);
+		cvbs_run(d, cvbs, nc);
+		if (k < n) {
+			d->bb_prev = fm[k];
+			d->bb_decim_phase = 1;
 		}
 	}
 	d->afc_khz = (float)(d->afc_dc * (FPV_FM_DEV_HZ / 1000.0));
 }
 
-/* 7-tap half-band /2 decimator: [-1, 0, 9, 16, 9, 0, -1] / 32 (40 -> 20 Msps). */
+/*
+ * 7-tap half-band /2 decimator: [-1, 0, 9, 16, 9, 0, -1] / 32 (40 -> 20 Msps), at most
+ * FPV_FM_CHUNK pairs a call. hist_i/hist_q[0..5] hold the last six input pairs, oldest first.
+ */
 static int hb_decim2(float hist_i[8], float hist_q[8], int *phase,
 		     const int16_t *in, int n_pairs, int16_t *out)
 {
+	int16_t ext[2 * (6 + FPV_FM_CHUNK)];
 	int out_n = 0;
-	int ph = *phase;
 
-	for (int n = 0; n < n_pairs; n++) {
-		memmove(&hist_i[1], &hist_i[0], 6 * sizeof(float));
-		memmove(&hist_q[1], &hist_q[0], 6 * sizeof(float));
-		hist_i[0] = (float)in[2 * n];
-		hist_q[0] = (float)in[2 * n + 1];
-		ph ^= 1;
-		if (ph == 0) {
-			float oi = (-hist_i[0] + 9.0f * hist_i[2] + 16.0f * hist_i[3] +
-				     9.0f * hist_i[4] - hist_i[6]) * (1.0f / 32.0f);
-			float oq = (-hist_q[0] + 9.0f * hist_q[2] + 16.0f * hist_q[3] +
-				     9.0f * hist_q[4] - hist_q[6]) * (1.0f / 32.0f);
-
-			out[2 * out_n]     = (int16_t)clampf(oi, -32767.0f, 32767.0f);
-			out[2 * out_n + 1] = (int16_t)clampf(oq, -32767.0f, 32767.0f);
-			out_n++;
-		}
+	for (int k = 0; k < 6; k++) {
+		ext[2 * k] = (int16_t)hist_i[k];
+		ext[2 * k + 1] = (int16_t)hist_q[k];
 	}
-	*phase = ph;
+	memcpy(ext + 12, in, (size_t)n_pairs * 2 * sizeof(int16_t));
+
+	/* Input n is ext pair n + 6; an output falls on every second input */
+	for (int n = *phase ? 0 : 1; n < n_pairs; n += 2) {
+		const int16_t *e = ext + 2 * n;
+		int oi = (-e[12] + 9 * e[8] + 16 * e[6] + 9 * e[4] - e[0]) / 32;
+		int oq = (-e[13] + 9 * e[9] + 16 * e[7] + 9 * e[5] - e[1]) / 32;
+
+		out[2 * out_n] = (int16_t)(oi < -32767 ? -32767 : (oi > 32767 ? 32767 : oi));
+		out[2 * out_n + 1] = (int16_t)(oq < -32767 ? -32767 : (oq > 32767 ? 32767 : oq));
+		out_n++;
+	}
+	*phase ^= n_pairs & 1;
+	for (int k = 0; k < 6; k++) {
+		hist_i[k] = (float)ext[2 * (n_pairs + k)];
+		hist_q[k] = (float)ext[2 * (n_pairs + k) + 1];
+	}
 	return out_n;
 }
 
@@ -861,10 +998,12 @@ void fpv_synth_generate_iq20(struct fpv_synth_state *s, int16_t *iq_out, int n_p
 			if (s->color) {
 				double ang = sc_w * (double)p;
 
-				cvbs = lum + u * (float)cos(ang) + v * (float)sin(ang);
+				cvbs = lum + u * (float)cos(ang) - v * (float)sin(ang);
 			} else {
 				cvbs = lum;
 			}
+			/* 100 IRE white over a 40 IRE (0.30 V) sync is 0.75 V */
+			cvbs *= 0.75f;
 		} else {
 			cvbs = 0.0f;
 		}

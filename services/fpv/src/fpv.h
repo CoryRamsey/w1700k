@@ -98,6 +98,10 @@ struct fpv_demod {
 	float bb_prev;
 	int bb_decim_phase;
 	float afc_dc;
+	float dc_i[2], dc_q[2]; /* tracked receiver IQ DC offset per RX path */
+	float sc_cos[704], sc_sin[704]; /* subcarrier reference per line sample */
+	int sc_std;             /* standard the tables hold + 1 (0 = none) */
+	int resync;             /* input gap: drop output until the next field boundary */
 	float afc_khz;
 
 	/* Dual-RX diversity power estimators */
@@ -266,6 +270,8 @@ int fpv_parse_std(const char *s, int *out);
 int fpv_demod_init(struct fpv_demod *d, int req_std, int color_mode);
 void fpv_demod_free(struct fpv_demod *d);
 void fpv_demod_reset(struct fpv_demod *d);
+/* The input skipped samples: show no field that straddles the gap. */
+void fpv_demod_discontinuity(struct fpv_demod *d);
 void fpv_detect_hsync(const float *cvbs, int n, struct fpv_hsync_result *out);
 void fpv_demod_feed_iq20(struct fpv_demod *d, const int16_t *iq0, const int16_t *iq1,
 			 int n_pairs, int diversity);

@@ -149,6 +149,113 @@ static void test_fm_pipeline_std(int std, int color)
 	free(jpg);
 }
 
+/*
+ * Regression: chroma axes against a hand-built NTSC signal (not fpv_synth, so a shared
+ * sign error cannot hide): C = U*sin(wt) + V*cos(wt), burst = -sin(wt). Left half of the
+ * picture carries +V only (red), right half +U only (blue).
+ */
+static void test_ntsc_chroma_axes(void)
+{
+	struct fpv_demod *d = calloc(1, sizeof(*d));
+	struct fpv_frame *fr = calloc(1, sizeof(*fr));
+	int16_t *iq = malloc(1271 * 2 * sizeof(int16_t));
+	const double w = 2.0 * 3.14159265358979323846 * FPV_NTSC_SC_HZ / FPV_FM_FS_HZ;
+	const double rad_per_v = 2.0 * 3.14159265358979323846 * 4000000.0 / FPV_FM_FS_HZ;
+	double ph = 0.0;
+	int got = 0;
+
+	assert(d && fr && iq);
+	assert(fpv_demod_init(d, FPV_STD_NTSC, 1) == 0);
+	for (int field = 0; field < 4; field++) {
+		for (int l = 0; l < 262; l++) {
+			for (int p = 0; p < 1271; p++) {
+				double v = 0.0;
+
+				if (l < 3)
+					v = (p % 635 < 540) ? -0.30 : 0.0;
+				else if (p < 94)
+					v = -0.30;
+				else if (p >= 106 && p < 156)
+					v = -0.15 * sin(w * p);
+				else if (p >= 210 && p < 1234 && l >= 20 && l < 20 + FPV_FRAME_H)
+					v = 0.50 + ((p < 722) ? 0.25 * cos(w * p) : 0.25 * sin(w * p));
+				ph += v * rad_per_v;
+				iq[2 * p] = (int16_t)(4800.0 * cos(ph));
+				iq[2 * p + 1] = (int16_t)(4800.0 * sin(ph));
+			}
+			fpv_demod_feed_iq20(d, iq, NULL, 1271, 0);
+			if (fpv_demod_take_frame(d, fr))
+				got++;
+		}
+	}
+	assert(got >= 2 && d->hsync_locked == 1);
+
+	long lu = 0, lv = 0, ru = 0, rv = 0;
+	int n = 0;
+
+	for (int y = 40; y < 80; y++) {
+		for (int x = 20; x < 60; x++, n++) {
+			lu += fr->u[y * (FPV_FRAME_W / 2) + x];
+			lv += fr->v[y * (FPV_FRAME_W / 2) + x];
+			ru += fr->u[y * (FPV_FRAME_W / 2) + x + 80];
+			rv += fr->v[y * (FPV_FRAME_W / 2) + x + 80];
+		}
+	}
+	lu /= n; lv /= n; ru /= n; rv /= n;
+	assert(lv > 128 + 20 && labs(lu - 128) < 12); /* +V only: red, not green */
+	assert(ru > 128 + 20 && labs(rv - 128) < 12); /* +U only: blue */
+
+	fpv_demod_free(d);
+	free(d);
+	free(fr);
+	free(iq);
+}
+
+/*
+ * Regression: a receiver DC offset stronger than the carrier (LO on the channel centre)
+ * must not capture the discriminator.
+ */
+static void test_dc_offset_rejection(void)
+{
+	struct fpv_demod *d = calloc(1, sizeof(*d));
+	struct fpv_frame *fr = calloc(1, sizeof(*fr));
+	int16_t *iq = malloc(16384 * 2 * sizeof(int16_t));
+	struct fpv_synth_state s;
+	int got = 0;
+
+	assert(d && fr && iq);
+	assert(fpv_demod_init(d, FPV_STD_AUTO, 1) == 0);
+	fpv_synth_init(&s, FPV_STD_NTSC, 1, "R8", 5917);
+	for (int blk = 0; blk < 75; blk++) {
+		fpv_synth_generate_iq20(&s, iq, 16384);
+		for (int i = 0; i < 16384; i++) {
+			iq[2 * i] = (int16_t)(iq[2 * i] + 2500);       /* |DC| = 6500 > 4800 carrier */
+			iq[2 * i + 1] = (int16_t)(iq[2 * i + 1] - 6000);
+		}
+		fpv_demod_feed_iq20(d, iq, NULL, 16384, 0);
+		if (fpv_demod_take_frame(d, fr))
+			got++;
+	}
+	assert(got >= 2);
+	assert(d->hsync_locked == 1);
+	assert(d->vsync_locked == 1);
+
+	long left_sum = 0, right_sum = 0;
+
+	for (int y = 90; y < 110; y++) {
+		for (int x = 10; x < 30; x++)
+			left_sum += fr->y[y * FPV_FRAME_W + x];
+		for (int x = 290; x < 310; x++)
+			right_sum += fr->y[y * FPV_FRAME_W + x];
+	}
+	assert(left_sum > right_sum + 20000);
+
+	fpv_demod_free(d);
+	free(d);
+	free(fr);
+	free(iq);
+}
+
 static void test_negative_noise_and_cw(void)
 {
 	float *buf = calloc(20000, sizeof(float));
@@ -275,6 +382,8 @@ int main(void)
 	test_fm_pipeline_std(FPV_STD_NTSC, 1);
 	test_fm_pipeline_std(FPV_STD_NTSC, 0);
 	test_fm_pipeline_std(FPV_STD_PAL, 1);
+	test_ntsc_chroma_axes();
+	test_dc_offset_rejection();
 	test_negative_noise_and_cw();
 	test_dual_rx_diversity_and_unpack();
 	test_http_control_validation();
